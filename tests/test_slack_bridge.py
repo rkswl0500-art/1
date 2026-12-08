@@ -408,6 +408,17 @@ def test_dopi_task_id_is_validated_before_sending(tmp_path, capsys):
         ledger.close()
 
 
+def test_bad_option_fails_before_the_ledger_is_touched(tmp_path, capsys):
+    """옵션 오타로 안건이 failed 가 되면, 고친 뒤 --retry-failed 로 전부 다시
+    잡아야 합니다. 실행 전에 막습니다."""
+    code = _run_sample(tmp_path, "--quorum", "0.3")
+    err = capsys.readouterr().err
+
+    assert code == 2
+    assert "--quorum" in err
+    assert not (tmp_path / "debates.db").exists()   # 장부조차 열지 않았습니다
+
+
 def test_missing_channel_is_reported_per_agenda(tmp_path, capsys):
     messages = [{"text": "[안건] 채널 없는 안건", "ts": "1765220400.000100"}]
     path = tmp_path / "no-channel.json"

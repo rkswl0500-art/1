@@ -744,6 +744,12 @@ async def cmd_slack_run(args) -> int:
                 f"참가자가 참조하는 프로바이더를 찾을 수 없습니다: {', '.join(missing)}\n"
                 f"  {registry.source_hint()}")
     rounds = args.rounds if args.rounds is not None else 3
+    # 잘못된 옵션은 안건을 실패로 기록하기 **전에** 막습니다. 안건마다 실패가
+    # 쌓이면, 값을 고친 뒤 --retry-failed 로 전부 다시 잡아야 합니다.
+    if not 0.5 <= args.quorum <= 1.0:
+        raise ConfigError(f"--quorum 은 0.5~1.0 사이여야 합니다: {args.quorum}")
+    if rounds < 1:
+        raise ConfigError(f"--rounds 는 1 이상이어야 합니다: {rounds}")
     max_agendas = max(1, args.max_agendas or DEFAULT_MAX_AGENDAS)
     if args.status and not ledger_state_known(args.status):
         print(f"주의: 상태 {args.status!r} 는 원장 상태 어휘가 아닙니다 — "
