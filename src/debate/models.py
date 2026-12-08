@@ -339,6 +339,16 @@ class Consensus:
     finisher_model: str = ""
     votes: tuple[ConsensusVote, ...] = ()
 
+    @property
+    def consensus_summary(self) -> str:
+        """합의안/절충안 본문. DOBBY 인계 문구에서 쓰는 이름.
+
+        속성 이름은 `summary` 하나로 유지하고, 인계 지원용 이름만 더 둡니다 —
+        화면 이벤트(`consensus_check`)와 같은 단어를 쓰면서도 원장 쪽 스키마와
+        맞출 수 있게 합니다.
+        """
+        return self.summary
+
 
 # ── Engine ───────────────────────────────────────────────────────────────────
 

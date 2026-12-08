@@ -180,6 +180,11 @@ class ExportConsensus:
         return sum(1 for v in self.votes if v.stance == "agree")
 
     @property
+    def consensus_summary(self) -> str:
+        """합의안/절충안 본문. json 내보내기에서 인계용 이름으로도 나갑니다."""
+        return self.summary
+
+    @property
     def votes_counter(self) -> int:
         return sum(1 for v in self.votes if v.stance == "counter")
 
@@ -867,6 +872,9 @@ def render_json(record: DebateExport) -> str:
             "reached": record.consensus.reached,
             "round_no": record.consensus.round_no,
             "summary": record.consensus.summary,
+            # 인계 규약이 `consensus_summary` 라는 이름을 써서 같이 넣었습니다.
+            # 값은 같은 문자이고, 새로 생긴 리더가 둘 중 어느 쪽을 읽어도 됩니다.
+            "consensus_summary": record.consensus.consensus_summary,
             "agreed_points": list(record.consensus.agreed_points),
             "remaining_dissents": list(record.consensus.remaining_dissents),
             "finisher": record.consensus.finisher,

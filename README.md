@@ -884,7 +884,8 @@ python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-2026120
 합의 모드 기록은 `verdict` 대신 `consensus` 표에서 읽습니다. md 는 "합의 결과"
 절에 합의문·합의된 항목·남은 이견·참가자별 표를 쓰고, `dopi-done` 은
 `합의 도달 — …` 또는 `최대 R3 라운드까지 미합의 — 최종 절충안: …` 으로 한 줄을
-만들며, json 은 `consensus` 키를 냅니다. 합의 표가 없는 예전 DB 도 그대로
+만들며, json 은 `consensus` 키(인계 도구가 쓰는 `consensus_summary` 도 같은
+값으로 함께)를 냅니다. 합의 표가 없는 예전 DB 도 그대로
 열립니다(그때는 `consensus: null`).
 
 `dopi-done` 은 **브리지의 실제 파서**를 기준으로 맞춰져 있습니다. 필드 이름이

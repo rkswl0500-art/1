@@ -389,6 +389,7 @@ def test_consensus_survives_storage_and_reaches_every_export_format(tmp_path):
     payload = json.loads(render(record, "json"))
     assert payload["consensus"]["reached"] is True
     assert payload["consensus"]["agreed_points"] == ["지표를 나눠 발표한다."]
+    assert payload["consensus"]["consensus_summary"] == payload["consensus"]["summary"]
     assert payload["verdict"] is None
 
 
