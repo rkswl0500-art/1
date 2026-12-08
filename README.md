@@ -878,7 +878,7 @@ python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-2026120
 | 형식 | 내용 |
 |---|---|
 | `md` | 승자·차이·결론(또는 **합의 결과**), 쟁점별 점수, 루브릭 합계, 참가자별 R1 입론과 마지막 라운드, 라운드 지표, 경고 |
-| `dopi-done` | DOBBY OS `dopi-bridge.cjs` 가 파싱하는 `[DOPI-DONE]` 블록. Slack 발송은 하지 않습니다 |
+| `dopi-done` | DOBBY OS `dopi-bridge.cjs` 가 파싱하는 `[DOPI-DONE]` 블록. Slack 발송은 하지 않습니다 — 게시까지 하려면 `debate slack-run --post` |
 | `json` | 위 전부 + 발언 전문·비용. 다른 도구가 읽는 형식 |
 
 합의 모드 기록은 `verdict` 대신 `consensus` 표에서 읽습니다. md 는 "합의 결과"
@@ -900,6 +900,121 @@ python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-2026120
   으로 **보내기 전에** 검증합니다. 기본값은 `DEBATE-<토론ID 꼬리>`.
 - `--status` 기본값은 `잠정 산출물 · 증거 대조 대기`(브리지 기본값과 같음). 원장
   어휘가 아닌 값은 막지 않고 경고만 합니다 — 브리지도 경고만 하기 때문입니다.
+
+## Slack 안건 자동 브리지 — `debate slack-run`
+
+채널에 `[안건] …` 이라고 한 줄 쓰면, 그 안건으로 **합의 수렴 토론**을 돌려 결과를
+그 메시지의 **스레드**에 답합니다. 사람이 읽는 요약과, DOBBY OS 업무 원장으로
+넘길 `[DOPI-DONE]` 블록(옵션)이 한 메시지에 들어갑니다.
+
+```bash
+# 1) 파일 입력 · 토큰 없이 리허설 (가장 먼저 이걸로 확인)
+python -m debate.cli slack-run \
+  --input config/slack_agendas.example.json --fake --fake-latency 1 \
+  --emit-dopi-done --db data/debates.db
+
+# 2) 실모델로, 게시는 하지 않고 회신문만 확인
+python -m debate.cli slack-run --channel C0CPX0X7BAL --limit 50
+
+# 3) 실제로 스레드에 게시 + 원장 블록
+python -m debate.cli slack-run --channel C0CPX0X7BAL --post --emit-dopi-done
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `--input JSON` | Slack 메시지 JSON 파일(`-` 는 표준입력). 배열, `{"messages": [...]}`, `conversations.history` 응답 셋 다 받습니다. 토큰 불필요 |
+| `--channel ID` | `SLACK_BOT_TOKEN` 으로 그 채널의 최근 메시지를 읽습니다 (`--limit`, `--oldest`) |
+| `--post` | `chat.postMessage` 로 안건 메시지의 스레드에 게시. **없으면 dry-run** |
+| `--fake` / `--fake-latency` | 실호출 없이 결정론적 fake 로 리허설. 로스터가 없으면 무료 프리셋 모델 이름 셋을 씁니다 |
+| `--rounds` / `--quorum` | 라운드 상한(기본 3) / 합의 정족수(기본 1.0 = 전원) |
+| `--config` / `--agent` | 참가자 로스터. 기본은 `config/participants.yaml` |
+| `--emit-dopi-done` | `[DOPI-DONE]` 블록을 회신문 끝에 붙입니다 (`--task-id`, `--status`) |
+| `--retry-failed` | 이전에 실패로 기록된 안건만 다시 실행 |
+| `--max-agendas` | 한 실행에서 처리할 안건 수 상한(기본 5). 남은 건 다음 실행 몫 |
+| `--out JSON` | 만든 회신 페이로드를 파일로 저장 |
+
+### 안건으로 인정하는 것
+
+`[안건]` 또는 `[DEBATE]` 가 **문장 첫머리**에 와야 합니다. 본문 중간에 스친 단어는
+안건이 아닙니다 — 대화가 통째로 토론 주제가 되면 안 되기 때문입니다. Slack 글쓰기에
+흔한 앞 장식(`*[안건]*`, `> [안건]`, `<@U…> [안건]`, `[안건]:`)은 건너뜁니다.
+표식만 있고 내용이 없으면 안건이 아닙니다.
+
+### 두 번 돌지 않습니다
+
+`slack_agendas` 표(`data/debates.db`)에 `(channel_id, message_ts)` 를 기본키로
+두고, 토론을 **시작하기 전에** `running` 으로 선점합니다. 끝난 뒤에 기록하면 그
+사이에 죽었을 때 같은 안건으로 또 돌고 스레드에 답이 두 번 달립니다.
+
+| status | 다음 실행에서 |
+|---|---|
+| `running` | 건너뜁니다 (도중에 멈춘 흔적 — 장부를 보고 정리해야 합니다) |
+| `dry_run` / `posted` | 건너뜁니다 |
+| `failed` | 건너뜁니다. `--retry-failed` 를 주면 다시 잡습니다 |
+
+```python
+import sqlite3
+c = sqlite3.connect("data/debates.db"); c.row_factory = sqlite3.Row
+for r in c.execute("select message_ts, status, debate_id, note from slack_agendas"
+                   " order by created_at"):
+    print(dict(r))
+```
+
+### 회신문의 모양
+
+```
+*[AI 합의 토론] 2027 후쿠오카 료칸 캐리어 처리 방식 결정*
+합의 도달 · R2 · 동의 3/3 · 정리 moderator (`gemini-3.6-flash`)
+• 합의문 — …
+• 합의된 항목
+    ◦ …
+*참가자별 표*
+• 참가자 A (`gemini-free/gemini-3.6-flash`) — 동의
+    ↳ 합의안 — …
+
+[DOPI-DONE] AI Debate Room 판정 리포트 — …
+• 업무 ID: DEBATE-9c602e
+• 상태: 잠정 산출물 · 증거 대조 대기
+• 결과: 「…」 합의 도달 — … · R2 · 동의 3/3 · 토론 ID d_9c602e
+• 증거: 토론 ID d_9c602e · 라운드 2 · 발언 6건 · 합의 도달 R2
+```
+
+사람용 요약은 **콜론이 아니라 줄표(—)** 로 씁니다. `dopi-bridge.cjs` 의
+`parseFields` 는 메시지의 **모든 줄**에서 `이름: 값` 을 읽으므로, 요약에
+`• 상태: 합의 도달` 한 줄만 있어도 뒤의 `• 상태: 잠정 산출물 …` 과 합쳐져 원장에
+`합의 도달 잠정 산출물 …` 이 들어갑니다. 그래서 요약을 이렇게 쓰고 테스트가
+지킵니다(`test_human_lines_do_not_look_like_ledger_fields`,
+`test_whole_message_parses_with_only_the_intended_fields`).
+
+`[DOPI-DONE]` 블록은 `debate export --format dopi-done` 과 **같은 함수**가 만듭니다.
+길이 제한에 걸리면 줄어드는 쪽은 요약이고, 블록은 절대 잘리지 않습니다 — 잘린
+블록은 원장에서 무효이기 때문입니다. 업무 ID는 기본 `DEBATE-<토론 ID 꼬리>` 이고
+(`d_9c602e` → `DEBATE-9c602e`), 브리지의 정규식으로 보내기 전에 검증합니다.
+
+회신문은 `[AI 합의 토론]` 으로 시작합니다. `[안건]` 으로 시작하면 다음 실행이 자기
+회신을 새 안건으로 읽습니다.
+
+### Slack 봇 준비
+
+1. Slack 앱에 **Bot Token Scopes** `channels:history`(공개 채널 읽기),
+   `chat:write`(게시)를 넣습니다. 비공개 채널이면 `groups:history`.
+2. 워크스페이스에 설치하고 `xoxb-…` 토큰을 `.env` 의 `SLACK_BOT_TOKEN` 에 넣습니다.
+3. 봇을 채널에 초대합니다 — `/invite @봇` (`not_in_channel` 이 나면 이 단계입니다).
+
+권한이 모자라면 `missing_scope`, 토큰이 틀리면 `invalid_auth` 로 **이유를 문장으로**
+알려 줍니다. 토큰은 로그·예외 메시지에 찍지 않습니다.
+
+### DOBBY OS 와 이어 붙이기
+
+`--emit-dopi-done` 이 만드는 블록은 `dobby-os/dopi-bridge.cjs` 가 그대로 파싱합니다.
+실제 파싱을 손으로 확인하려면 (Node 가 있는 쪽에서):
+
+```bash
+printf '%s' '{"messages":[{"channel":"C0CPX0X7BAL","ts":"1.1","text":"<회신문 붙여넣기>"}]}' \
+  | node dopi-bridge.cjs
+```
+
+`"ok": true` 와 `patches` 안의 `업무 ID` 가 나오면 원장에 쓸 수 있는 회신입니다.
 
 ## 웹 UI
 

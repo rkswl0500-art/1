@@ -1013,6 +1013,17 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_slack_run(args: argparse.Namespace) -> int:
+    """Slack `[안건]` → 합의 토론. 무거운 모듈을 지연 import 합니다.
+
+    `slack_bridge` 는 cli 의 로스터 파서를 지연 import 해 쓰므로, 모듈 레벨에서
+    서로 import 하면 순환이 됩니다. 이 함수 하나를 경계로 두면 그 고리가 끊깁니다.
+    """
+    from .slack_bridge import cmd_slack_run
+
+    return asyncio.run(cmd_slack_run(args))
+
+
 def _cmd_serve(args) -> int:
     """API 서버를 띄웁니다. `DEBATE_HOST` / `DEBATE_PORT` 를 읽는 유일한 경로입니다.
 
@@ -1143,6 +1154,42 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--evidence", help="dopi-done 의 증거 줄 (기본: 토론 ID·라운드·발언 수)")
     ex.add_argument("--out", help="파일로 저장 (기본: 표준출력)")
     ex.set_defaults(fn=_cmd_export, sync=True)
+
+    sl = sub.add_parser(
+        "slack-run",
+        help="Slack [안건] 메시지로 합의 토론을 돌려 스레드 회신문을 만듭니다",
+    )
+    src = sl.add_mutually_exclusive_group(required=True)
+    src.add_argument("--input", metavar="JSON",
+                     help="Slack 메시지 JSON 파일 ('-' 면 표준입력). 토큰 없이 동작")
+    src.add_argument("--channel", help="Slack 채널 ID. SLACK_BOT_TOKEN 으로 최근 메시지를 읽습니다")
+    sl.add_argument("--limit", type=int, default=50,
+                   help="--channel 로 읽을 최근 메시지 수 (기본 50, 최대 200)")
+    sl.add_argument("--oldest", help="이 Slack ts 이후 메시지만 (conversations.history oldest)")
+    sl.add_argument("--post", action="store_true",
+                   help="실제 chat.postMessage 로 안건 스레드에 게시 (기본: dry-run 출력)")
+    sl.add_argument("--fake", action="store_true",
+                   help="실제 모델 대신 결정론적 fake 로 실행 (키 없이 리허설)")
+    sl.add_argument("--fake-latency", type=int, default=800, metavar="MS",
+                   help="fake 참가자의 지연(ms). 테스트/시연에서는 1")
+    sl.add_argument("--rounds", type=int, default=None,
+                   help="라운드 상한 (기본 3). 합의되면 그 라운드에서 끝납니다")
+    sl.add_argument("--quorum", type=float, default=1.0, metavar="0.5~1.0",
+                   help="합의로 인정할 동의 비율 (기본 1.0 = 전원 합의)")
+    sl.add_argument("--config", help="참가자 로스터 yaml (기본: config/participants.yaml)")
+    sl.add_argument("--agent", action="append",
+                   help="'provider/model [| 입장 [| 페르소나]]'. 반복 지정")
+    sl.add_argument("--db", help="기록·장부 DB 경로 (기본: DEBATE_DB_PATH)")
+    sl.add_argument("--retry-failed", action="store_true",
+                   help="이전에 실패한 안건만 다시 실행")
+    sl.add_argument("--emit-dopi-done", action="store_true",
+                   help="[DOPI-DONE] 완료 회신 블록을 함께 붙여 업무 원장 반영에 연결")
+    sl.add_argument("--task-id", help="[DOPI-DONE] 의 업무 ID (기본: DEBATE-<토론ID 꼬리>)")
+    sl.add_argument("--status", help=f"[DOPI-DONE] 의 원장 상태 (기본: {DEFAULT_DONE_STATUS})")
+    sl.add_argument("--max-agendas", type=int, default=5,
+                   help="한 실행에서 처리할 안건 수 상한 (기본 5)")
+    sl.add_argument("--out", metavar="JSON", help="만든 회신 페이로드를 JSON 으로 저장")
+    sl.set_defaults(fn=_cmd_slack_run, sync=True)
 
     args = parser.parse_args(argv)
     try:
