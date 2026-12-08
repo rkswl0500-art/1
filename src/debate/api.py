@@ -10,16 +10,20 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
+import os
 from pathlib import Path
+from typing import Sequence
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .agent import DEFAULT_PERSONA_FALLBACK, split_provider_model
 from .config import (
-    FAKE_PROVIDER, REASONING_POLICIES, PricingTable, Settings, load_provider_slots,
+    FAKE_PROVIDER, REASONING_POLICIES, PricingTable, Settings,
     provider_registry,
 )
 from .config import _NAME_RE as _NAME_OK
@@ -29,12 +33,104 @@ from .envfile import SlotInput, mask_key, save_slots
 from .models import AgentSpec, ConfigError
 from .provider import FakeProvider, build_pool, looks_non_chat
 from .session import (
-    DEFAULT_GATE_TIMEOUT_S, DebateSession, HttpGate, new_debate_id,
+    DebateSession, HttpGate, new_debate_id,
 )
 
 app = FastAPI(title="AI Debate Room")
 _SESSIONS: dict[str, DebateSession] = {}
 _STATIC = Path(__file__).parent / "static"
+
+
+# ── Host / Origin 가드 ──────────────────────────────────────────────────────
+# DNS 리바인딩 대비. 이 서버는 127.0.0.1 에 바인드되지만 **.env 를 쓰는**
+# 엔드포인트(/_config/providers)를 열어 둡니다. 공격자 페이지가 evil.example 을
+# 127.0.0.1 로 풀리게 하면, 브라우저는 그 요청을 **same-origin** 으로 취급해
+# JSON PUT 을 보내고, 서버 쪽에서는 클라이언트 주소가 127.0.0.1 로 보입니다 —
+# _require_local 이 통과하는 경로입니다(실측: `Host: evil.example` 로
+# /config/providers 가 200 으로 응답). 그 뒤 base_url 만 공격자 서버로 바꿔 두면
+# 저장된 API 키가 다음 토론에서 그쪽으로 나갑니다.
+#
+# 그래서 요청의 **이름**을 봅니다. IP 리터럴은 리바인딩에 쓸 수 없으므로 그대로
+# 통과시킵니다 — LAN 에서 IP 로 붙는 구성이 죽지 않습니다.
+
+#: 기본 허용 이름. `*.` 접두사는 접미사 일치(**뒤 점 포함**).
+#:
+#: `*.ts.net` 는 `tailscale serve` 로 붙는 실사용 경로입니다. 그걸 막으면
+#: 다기기 구성이 통째로 막히므로 기본값에 둡니다 — 임의 도메인 리바인딩과는
+#: 다른, 경계가 분명한 이름입니다.
+_DEFAULT_ALLOWED_HOSTS = ("localhost", "*.ts.net")
+
+
+def _host_name(value: str) -> str:
+    """`Host`/`Origin` 에서 호스트 이름만. `127.0.0.1:8000`, `[::1]:8000` 둘 다."""
+    v = (value or "").strip().lower()
+    if not v:
+        return ""
+    if v.startswith("["):                      # [::1]:8000
+        return v[1:].split("]", 1)[0]
+    return v.rsplit(":", 1)[0] if v.count(":") == 1 else v
+
+
+def _is_ip(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def _allowed_host_names(settings: Settings) -> tuple[str, ...]:
+    """허용 이름 목록 = 기본값 + DEBATE_ALLOWED_HOSTS + 바인드 호스트(이름일 때)."""
+    raw = os.environ.get("DEBATE_ALLOWED_HOSTS", "")
+    names = [*_DEFAULT_ALLOWED_HOSTS]
+    names += [h.strip().lower() for h in raw.replace(" ", ",").split(",") if h.strip()]
+    host = (settings.host or "").strip().lower()
+    if host and not _is_ip(host):
+        names.append(host)
+    return tuple(dict.fromkeys(names))
+
+
+def _host_allowed(value: str, names: Sequence[str]) -> bool:
+    name = _host_name(value)
+    if not name:
+        return False          # HTTP/1.0 처럼 Host 가 없는 요청은 받지 않습니다
+    if _is_ip(name):
+        return True           # 리바인딩은 도메인으로만 됩니다
+    for pattern in names:
+        if pattern.startswith("*."):
+            suffix = pattern[1:]                    # '.ts.net'
+            if name == pattern[2:] or name.endswith(suffix):
+                return True
+        elif name == pattern:
+            return True
+    return False
+
+
+def _blocked_host_detail(value: str) -> dict:
+    return {"detail": (
+        f"Host {value!r} 는 허용되지 않습니다. 이 서버는 이름으로 오는 외부 "
+        "요청을 받지 않습니다(DNS 리바인딩 차단). 다른 이름으로 붙어야 하면 "
+        "DEBATE_ALLOWED_HOSTS 에 추가하십시오.")}
+
+
+@app.middleware("http")
+async def _host_origin_guard(request: Request, call_next):
+    """이름이 허용목록에 없으면 400, 다른 출처의 쓰기 요청은 403.
+
+    읽기(GET/HEAD)는 Origin 을 보지 않습니다 — CORS 가 없으므로 남의 페이지가
+    응답을 읽을 수 없고, 막을 이유도 없습니다.
+    """
+    names = _allowed_host_names(Settings())
+    host = request.headers.get("host", "")
+    if not _host_allowed(host, names):
+        return JSONResponse(status_code=400, content=_blocked_host_detail(host))
+
+    origin = request.headers.get("origin")
+    if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
+        if not _host_allowed(urlsplit(origin).netloc, names):
+            return JSONResponse(status_code=403, content={"detail": (
+                f"다른 출처({origin})에서 온 쓰기 요청은 받지 않습니다.")})
+    return await call_next(request)
 
 
 class Participant(BaseModel):

@@ -6,13 +6,12 @@
 
 from __future__ import annotations
 
-import pathlib
 
 import pytest
 from fastapi.testclient import TestClient
 
 from debate import api
-from debate.envfile import BEGIN, SlotInput, mask_key, merge, read_raw, save_slots
+from debate.envfile import BEGIN, SlotInput, mask_key, merge, save_slots
 
 REAL_KEY = "AQ.Ab8RN6Jz-secret-value-here-xQ2"
 
@@ -29,7 +28,7 @@ def env(tmp_path, monkeypatch):
 def client(env):
     # TestClient 기본 클라이언트 주소는 "testclient" 라 가드에 걸립니다.
     # 프로덕션 코드가 그 문자열을 받아주게 하면 안 되므로 테스트에서 맞춥니다.
-    with TestClient(api.app, client=("127.0.0.1", 50000)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as c:
         yield c
 
 
@@ -98,7 +97,7 @@ def test_proxied_requests_are_refused(client, header):
 def test_non_loopback_client_is_refused(env, monkeypatch):
     """바인드 주소로는 판별할 수 없어서(scope['server'] 는 연결의 로컬 주소)
     '이 요청이 외부에서 왔는가'를 막습니다."""
-    with TestClient(api.app, client=("203.0.113.9", 5555)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("203.0.113.9", 5555)) as c:
         checks = [
             c.get("/config/providers"),
             c.put("/config/providers", json={"slots": []}),
@@ -112,14 +111,76 @@ def test_non_loopback_client_is_refused(env, monkeypatch):
 def test_config_ui_can_be_turned_off(env, monkeypatch):
     """여러 기기에서 붙는 구성으로 옮길 때 완전히 닫을 수 있어야 합니다."""
     monkeypatch.setenv("DEBATE_CONFIG_UI", "off")
-    with TestClient(api.app, client=("127.0.0.1", 50000)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as c:
         assert c.get("/config/providers").status_code == 404
 
 
 def test_debate_endpoints_stay_open_to_non_loopback(env):
     """가드는 설정 엔드포인트에만 걸립니다. 토론 조회까지 막을 이유는 없습니다."""
-    with TestClient(api.app, client=("203.0.113.9", 5555)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("203.0.113.9", 5555)) as c:
         assert c.get("/debates/nope").status_code == 404   # 403 이 아니라 404
+
+
+# ── DNS 리바인딩 ────────────────────────────────────────────────────────────
+# 공격자 페이지가 자기 도메인(evil.example)을 127.0.0.1 로 풀리게 하면, 브라우저는
+# 그 요청을 same-origin 으로 취급하고, 서버가 보는 클라이언트 주소는 127.0.0.1
+# 입니다. 클라이언트 주소 검사(_require_local)는 이 경로를 못 막습니다 —
+# 그래서 요청의 이름을 봅니다.
+
+
+def test_a_rebound_domain_is_refused_everywhere(env):
+    with TestClient(api.app, base_url="http://127.0.0.1:8000",
+                    client=("127.0.0.1", 50000)) as c:
+        for path in ("/", "/providers", "/config/providers"):
+            r = c.get(path, headers={"host": "evil.example"})
+            assert r.status_code == 400, path
+            assert "허용되지 않습니다" in r.json()["detail"]
+
+        # 쓰기가 진짜 위험한 경로입니다: .env 의 base_url 을 바꾸면 저장된 키가
+        # 다음 토론에서 그 주소로 나갑니다.
+        r = c.put("/config/providers", headers={"host": "evil.example"},
+                  json={"slots": [{"name": "gemini",
+                                   "base_url": "https://attacker.example/v1"}]})
+        assert r.status_code == 400
+        assert not env.exists()
+
+
+def test_ip_and_tailnet_names_stay_allowed(env):
+    """IP 로 붙는 LAN 과 tailscale serve 는 그대로 동작해야 합니다."""
+    with TestClient(api.app, base_url="http://127.0.0.1:8000",
+                    client=("100.75.85.54", 0)) as c:
+        for host in ("127.0.0.1:8000", "192.168.0.10:8000", "localhost:8000",
+                     "desk.tail1234.ts.net", "[::1]:8000"):
+            assert c.get("/", headers={"host": host}).status_code == 200, host
+
+
+def test_extra_allowed_host_is_configurable(env, monkeypatch):
+    monkeypatch.setenv("DEBATE_ALLOWED_HOSTS", "debate.home.lan,*.example.test")
+    with TestClient(api.app, base_url="http://127.0.0.1:8000",
+                    client=("127.0.0.1", 50000)) as c:
+        assert c.get("/", headers={"host": "debate.home.lan"}).status_code == 200
+        assert c.get("/", headers={"host": "a.example.test"}).status_code == 200
+        assert c.get("/", headers={"host": "notexample.test"}).status_code == 400
+
+
+def test_cross_origin_write_is_refused_but_read_is_allowed(env):
+    body = {"topic": "t", "rounds": 1, "use_fake": True,
+            "participants": [{"provider": "fake", "model": "fa"},
+                             {"provider": "fake", "model": "fb"}]}
+    with TestClient(api.app, base_url="http://127.0.0.1:8000",
+                    client=("127.0.0.1", 50000)) as c:
+        # 읽기는 CORS 가 없어 남의 페이지가 응답을 못 읽습니다 — 막지 않습니다.
+        assert c.get("/providers", headers={"origin": "https://evil.example"}).status_code == 200
+
+        r = c.post("/debates", headers={"origin": "https://evil.example"}, json=body)
+        assert r.status_code == 403
+        assert "다른 출처" in r.json()["detail"]
+
+        r = c.post("/debates", headers={"origin": "null"}, json=body)
+        assert r.status_code == 403          # file:// 페이지
+
+        r = c.post("/debates", headers={"origin": "http://127.0.0.1:8000"}, json=body)
+        assert r.status_code == 200          # 같은 출처는 그대로
 
 
 # ── 검증 ────────────────────────────────────────────────────────────────────
@@ -291,7 +352,7 @@ def test_tailnet_client_is_refused_even_though_the_bind_is_loopback(env):
     점입니다. 바인드 주소로 "밖에서 닿는가"를 판정했다면 통과시켰을 요청을,
     **요청 출처**로 판정하기 때문에 막습니다.
     """
-    with TestClient(api.app, client=("100.75.85.54", 0)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("100.75.85.54", 0)) as c:
         r = c.get("/config/providers")
 
     assert r.status_code == 403
@@ -305,7 +366,7 @@ def test_config_ui_off_refuses_the_tailnet_client_without_looking_at_origin(env,
     그때는 두 번째 방어선이 대신 막고 있는 상태입니다.
     """
     monkeypatch.setenv("DEBATE_CONFIG_UI", "off")
-    with TestClient(api.app, client=("100.75.85.54", 0)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("100.75.85.54", 0)) as c:
         r = c.get("/config/providers")
 
     assert r.status_code == 404
@@ -313,7 +374,7 @@ def test_config_ui_off_refuses_the_tailnet_client_without_looking_at_origin(env,
 
 def test_debate_page_stays_open_to_the_tailnet(env):
     """설정만 막고 토론 화면은 열려야 합니다 — 안 그러면 다기기 자체가 무의미합니다."""
-    with TestClient(api.app, client=("100.75.85.54", 0)) as c:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000", client=("100.75.85.54", 0)) as c:
         assert c.get("/").status_code == 200
 
 
