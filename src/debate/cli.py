@@ -28,6 +28,10 @@ from .config import (
 from .cost import CostMeter, Estimator
 from .context import ContextBuilder
 from .engine import DebateEngine
+from .export import (
+    DEFAULT_DONE_STATUS, EXPORT_FORMATS, ExportError, ledger_state_known,
+    load_export, render,
+)
 from .judge import Judge, family_note, score_contradictions, truncation_advice
 from .session import new_debate_id
 from .storage import SqliteStore
@@ -921,6 +925,36 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     return 0 if result.status == "completed" else 1
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    """저장된 토론 1건을 내보냅니다. LLM 호출도, DB 쓰기도 없습니다.
+
+    `dopi-done` 은 `dobby-os/dopi-bridge.cjs` 가 그대로 파싱하는 완료 회신
+    블록입니다(Slack 발송은 하지 않습니다 — 이 명령은 텍스트만 만듭니다).
+    """
+    settings = Settings()
+    db_path = Path(args.db) if args.db else settings.db_path
+    record = load_export(db_path, args.debate_id)
+    text = render(record, args.format, task_id=args.task_id,
+                  status=args.status, evidence=args.evidence)
+
+    if args.format == "dopi-done":
+        state = args.status or DEFAULT_DONE_STATUS
+        if not ledger_state_known(state):
+            # 브리지는 모르는 상태를 경고만 남기고 쓰므로 막지 않습니다. 대신
+            # 원장에서 서열 밖으로 보인다는 사실을 여기서 알려 줍니다.
+            print(f"주의: 상태 {state!r} 는 원장 상태 어휘가 아닙니다 — "
+                  "dopi-bridge 가 경고를 남기고 그대로 씁니다.", file=sys.stderr)
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"저장: {out} ({len(text):,}자)")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def _cmd_serve(args) -> int:
     """API 서버를 띄웁니다. `DEBATE_HOST` / `DEBATE_PORT` 를 읽는 유일한 경로입니다.
 
@@ -1033,6 +1067,17 @@ def main(argv: list[str] | None = None) -> int:
                          help="기록된 실사용량을 견적 모델과 비교 (벤더별 비교 포함)")
     cal.set_defaults(fn=_cmd_calibrate, sync=True)
 
+    ex = sub.add_parser("export", help="저장된 토론을 md / dopi-done / json 으로 내보내기")
+    ex.add_argument("debate_id", help="토론 ID (run 출력의 debate_id)")
+    ex.add_argument("--format", choices=list(EXPORT_FORMATS), default="md",
+                     help="md(사람이 읽는 리포트) / dopi-done(DOBBY OS 완료 회신) / json")
+    ex.add_argument("--db", help="기록 DB 경로 (기본: DEBATE_DB_PATH, data/debates.db)")
+    ex.add_argument("--task-id", help="dopi-done 의 업무 ID (기본: DEBATE-<토론ID 꼬리>)")
+    ex.add_argument("--status", help=f"dopi-done 의 원장 상태 (기본: {DEFAULT_DONE_STATUS})")
+    ex.add_argument("--evidence", help="dopi-done 의 증거 줄 (기본: 토론 ID·라운드·발언 수)")
+    ex.add_argument("--out", help="파일로 저장 (기본: 표준출력)")
+    ex.set_defaults(fn=_cmd_export, sync=True)
+
     args = parser.parse_args(argv)
     try:
         if getattr(args, "sync", False):
@@ -1040,6 +1085,9 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(args.fn(args))
     except ConfigError as e:
         print(f"ConfigError: {e}", file=sys.stderr)
+        return 2
+    except ExportError as e:
+        print(f"ExportError: {e}", file=sys.stderr)
         return 2
     except ProviderError as e:
         print(f"ProviderError: {e}", file=sys.stderr)
