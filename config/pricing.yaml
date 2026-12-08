@@ -33,9 +33,15 @@ models:
     output_per_1m: 0.0
 
   # ── fake 모드 전용 ────────────────────────────────────────────────────
+  # fake 판정의 모델 ID 는 `fake-judge` 입니다. 여기에 없으면 매 실행마다
+  # "가격 미상" 경고가 뜨는데, 그건 진짜로 단가를 모르는 모델에만 떠야
+  # 의미가 있습니다.
   fake-a:
     input_per_1m: 0.0
     output_per_1m: 0.0
   fake-b:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+  fake-judge:
     input_per_1m: 0.0
     output_per_1m: 0.0
