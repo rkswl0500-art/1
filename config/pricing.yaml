@@ -27,8 +27,19 @@ models:
 
   # ── Groq 무료 티어 (2026-09 실측) ──────────────────────────────────────
   # 모델 ID 에 '/' 가 들어갑니다. 참가자/judge 지정은 첫 '/' 로 프로바이더를
-  # 가르므로 `groq/openai/gpt-oss-120b` 로 씁니다.
+  # 가르므로 `groq-free/openai/gpt-oss-120b` 로 씁니다.
   openai/gpt-oss-120b:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+  llama-3.3-70b-versatile:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+
+  # ── OpenRouter 무료 모델 ──────────────────────────────────────────────
+  # 무료 모델 ID 는 `:free` 로 끝납니다. 여기 없으면 매 실행마다 "가격 미상"
+  # 경고가 뜨는데, 그 경고는 "단가를 모른다"는 뜻이라 무료 모델에도 남으면
+  # 신호 구실을 못 합니다.
+  meta-llama/llama-3.3-70b:free:
     input_per_1m: 0.0
     output_per_1m: 0.0
 
@@ -40,6 +51,9 @@ models:
     input_per_1m: 0.0
     output_per_1m: 0.0
   fake-b:
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+  fake-c:
     input_per_1m: 0.0
     output_per_1m: 0.0
   fake-judge:

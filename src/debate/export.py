@@ -154,6 +154,46 @@ class ExportVerdict:
 
 
 @dataclass(frozen=True, slots=True)
+class ExportConsensusVote:
+    agent_id: str
+    label: str
+    stance: str
+    proposal: str
+    dissent: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExportConsensus:
+    """합의 모드의 결과. `reached=False` 면 summary 는 최종 절충안입니다."""
+
+    reached: bool
+    round_no: int
+    summary: str
+    agreed_points: tuple[str, ...]
+    remaining_dissents: tuple[str, ...]
+    finisher: str
+    finisher_model: str
+    votes: tuple[ExportConsensusVote, ...]
+
+    @property
+    def votes_agree(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "agree")
+
+    @property
+    def consensus_summary(self) -> str:
+        """합의안/절충안 본문. json 내보내기에서 인계용 이름으로도 나갑니다."""
+        return self.summary
+
+    @property
+    def votes_counter(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "counter")
+
+    @property
+    def votes_unknown(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "unknown")
+
+
+@dataclass(frozen=True, slots=True)
 class ExportCost:
     calls: int
     prompt_tokens: int
@@ -180,6 +220,7 @@ class DebateExport:
     verdict: ExportVerdict | None
     cost: ExportCost
     warnings: tuple[str, ...]
+    consensus: ExportConsensus | None = None
     judge_family: str | None = None
     judge_shares_family: bool | None = None
 
@@ -311,6 +352,7 @@ def load_export(db_path: Path | str, debate_id: str) -> DebateExport:
                 (debate_id,))
         )
         verdict = _load_verdict(conn, debate_id)
+        consensus = _load_consensus(conn, debate_id)
         cost = _load_cost(conn, debate_id)
     finally:
         conn.close()
@@ -328,9 +370,41 @@ def load_export(db_path: Path | str, debate_id: str) -> DebateExport:
         verdict=verdict,
         cost=cost,
         warnings=tuple(_json_or([], row["warnings"])),
+        consensus=consensus,
         judge_family=row["judge_family"],
         judge_shares_family=(None if row["judge_shares_family"] is None
                              else bool(row["judge_shares_family"])),
+    )
+
+
+def _load_consensus(conn: sqlite3.Connection, debate_id: str) -> ExportConsensus | None:
+    """합의 표는 나중에 생겼습니다. 예전 DB 에는 테이블이 없으므로 그때는 None."""
+    try:
+        row = conn.execute(
+            "SELECT * FROM consensus WHERE debate_id = ?", (debate_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    votes = tuple(
+        ExportConsensusVote(
+            agent_id=str(v.get("agent_id", "")),
+            label=str(v.get("label", "")),
+            stance=str(v.get("stance", "unknown")),
+            proposal=str(v.get("proposal") or ""),
+            dissent=str(v.get("dissent") or ""),
+        )
+        for v in _json_or([], row["votes"]) if isinstance(v, Mapping)
+    )
+    return ExportConsensus(
+        reached=bool(row["reached"]),
+        round_no=int(row["round_no"] or 0),
+        summary=row["summary"] or "",
+        agreed_points=tuple(str(x) for x in _json_or([], row["agreed_points"])),
+        remaining_dissents=tuple(str(x) for x in _json_or([], row["remaining_dissents"])),
+        finisher=row["finisher"] or "",
+        finisher_model=row["finisher_model"] or "",
+        votes=votes,
     )
 
 
@@ -467,6 +541,7 @@ def render_markdown(record: DebateExport) -> str:
         out.append("")
 
     out += _markdown_verdict(record, verdict)
+    out += _markdown_consensus(record.consensus)
     out += _markdown_arguments(record)
     out += _markdown_metrics(record)
 
@@ -480,6 +555,9 @@ def render_markdown(record: DebateExport) -> str:
 
 def _verdict_line(record: DebateExport) -> str:
     verdict = record.verdict
+    if verdict is None and record.consensus is not None:
+        state = ("합의 도달" if record.consensus.reached else "미합의 — 최종 절충안")
+        return f"없음 (합의 모드: R{record.consensus.round_no} {state})"
     if verdict is None:
         return "없음 (심판을 쓰지 않았거나 판정 전에 끝남)"
     if not verdict.ok:
@@ -493,7 +571,13 @@ def _markdown_verdict(record: DebateExport,
                       verdict: ExportVerdict | None) -> list[str]:
     out: list[str] = ["## 판정", ""]
     if verdict is None:
-        out += ["심판 판정이 저장되지 않았습니다. 토론 발언과 비용만 기록되어 있습니다.", ""]
+        if record.consensus is not None:
+            # 합의 모드에서는 승자 채점을 하지 않습니다. "판정 없음"만 적으면
+            # 실패로 읽히므로, 대신 무엇을 얻었는지 가리킵니다.
+            out += ["이 토론은 합의 수렴 모드입니다. 승자 채점 대신 합의 결과를 "
+                    "아래에 적습니다.", ""]
+        else:
+            out += ["심판 판정이 저장되지 않았습니다. 토론 발언과 비용만 기록되어 있습니다.", ""]
         return out
     if not verdict.ok:
         if verdict.truncated:
@@ -540,6 +624,41 @@ def _markdown_verdict(record: DebateExport,
             row = verdict.rubric[label]
             cells = " | ".join(str(row.get(axis, "—")) for axis in axes)
             out.append(f"| {_cell(label)} | {cells} | {verdict.totals.get(label, '—')} |")
+        out.append("")
+    return out
+
+
+def _markdown_consensus(consensus: ExportConsensus | None) -> list[str]:
+    if consensus is None:
+        return []
+    out: list[str] = ["## 합의 결과", ""]
+    state = ("합의 도달" if consensus.reached else "미합의 — 최종 절충안")
+    who = consensus.finisher or "votes"
+    if consensus.finisher_model:
+        who += f" ({consensus.finisher_model})"
+    out += [
+        f"- **상태**: {state}",
+        f"- **라운드**: R{consensus.round_no}",
+        f"- **정리**: {who}",
+        f"- **동의/이견**: {consensus.votes_agree} / {consensus.votes_counter}"
+        + (f" (판단 불명 {consensus.votes_unknown})" if consensus.votes_unknown else ""),
+        f"- **합의문**: {_one_line(consensus.summary) or '—'}",
+        "",
+    ]
+    if consensus.agreed_points:
+        out += ["합의된 항목:", ""]
+        out += [f"- {_one_line(p)}" for p in consensus.agreed_points]
+        out.append("")
+    if consensus.remaining_dissents:
+        out += ["남은 이견:", ""]
+        out += [f"- {_one_line(d)}" for d in consensus.remaining_dissents]
+        out.append("")
+    if consensus.votes:
+        out += ["| 참가자 | 판단 | 합의안 | 잔여 이견 |", "| --- | --- | --- | --- |"]
+        for vote in consensus.votes:
+            out.append(
+                f"| {_cell(vote.label)} | {_cell(vote.stance)} | "
+                f"{_cell(vote.proposal)} | {_cell(vote.dissent)} |")
         out.append("")
     return out
 
@@ -636,14 +755,27 @@ def render_dopi_done(record: DebateExport, *, task_id: str | None = None,
 def _default_evidence(record: DebateExport) -> str:
     verdict = record.verdict
     judge = f" · 심판 {verdict.judge_model}" if verdict and verdict.ok else ""
+    consensus = ""
+    if record.consensus is not None:
+        state = "합의 도달" if record.consensus.reached else "미합의"
+        consensus = f" · {state} R{record.consensus.round_no}"
     return (f"토론 ID {record.debate_id} · 라운드 {record.rounds} · "
-            f"발언 {sum(1 for u in record.utterances if u.status == 'ok')}건{judge}")
+            f"발언 {sum(1 for u in record.utterances if u.status == 'ok')}건{judge}{consensus}")
 
 
 def _done_result(record: DebateExport) -> str:
     """한 줄 결과. 브리지는 이 값을 원장 `다음 행동 / 결과` 에 `도피 완료: ` 로 붙입니다."""
-    verdict = record.verdict
     head = f"「{_clip(record.topic, 60)}」"
+    consensus = record.consensus
+    if consensus is not None:
+        tail = (f" · R{consensus.round_no} · 동의 {consensus.votes_agree}/"
+                f"{len(consensus.votes)} · 토론 ID {record.debate_id}")
+        if consensus.reached:
+            body = _clip(consensus.summary, 240)
+            return f"{head} 합의 도달 — {body}{tail}"
+        body = _clip(consensus.summary, 240)
+        return f"{head} 최대 R{consensus.round_no} 라운드까지 미합의 — 최종 절충안: {body}{tail}"
+    verdict = record.verdict
     if verdict is None:
         return (f"{head} 토론 완료({record.status}) — 판정 없음. "
                 f"쟁점 {len(record.issues)}개 · 라운드 {record.rounds} · "
@@ -735,6 +867,23 @@ def render_json(record: DebateExport) -> str:
             "finish_reason": verdict.finish_reason,
             "parse_attempts": verdict.parse_attempts,
             "truncated": verdict.truncated,
+        },
+        "consensus": None if record.consensus is None else {
+            "reached": record.consensus.reached,
+            "round_no": record.consensus.round_no,
+            "summary": record.consensus.summary,
+            # 인계 규약이 `consensus_summary` 라는 이름을 써서 같이 넣었습니다.
+            # 값은 같은 문자이고, 새로 생긴 리더가 둘 중 어느 쪽을 읽어도 됩니다.
+            "consensus_summary": record.consensus.consensus_summary,
+            "agreed_points": list(record.consensus.agreed_points),
+            "remaining_dissents": list(record.consensus.remaining_dissents),
+            "finisher": record.consensus.finisher,
+            "finisher_model": record.consensus.finisher_model,
+            "votes": [
+                {"agent_id": v.agent_id, "label": v.label, "stance": v.stance,
+                 "proposal": v.proposal, "dissent": v.dissent}
+                for v in record.consensus.votes
+            ],
         },
         "cost": {
             "calls": record.cost.calls,

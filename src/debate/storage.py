@@ -4,6 +4,10 @@
 없이 완료 시점에 한 번 씁니다. 그래서 스키마도 진행 상태가 아니라 결과를 담는
 모양입니다.
 
+`slack_agendas` 는 성격이 다릅니다 — 토론 결과가 아니라 **실행 장부**이고, 완료
+시점이 아니라 시작 전에 씁니다(중복 실행 방지). 표 정의만 여기 두고 쓰기는
+`slack_bridge.SlackAgendaLedger` 가 합니다.
+
 **anon_label 매핑은 여기에만 있습니다.** 어느 라벨이 어느 모델인지는 참가자
 테이블에 기록되지만 프롬프트에는 절대 들어가지 않습니다. judge_prompt 컬럼에
 실제로 보낸 프롬프트를 그대로 넣어두는 것도 그 사실을 grep 으로 증명하기
@@ -21,6 +25,22 @@ from typing import Protocol
 from .cost import CostMeter
 from .judge import FamilyNote, Verdict
 from .models import DebateResult
+
+#: `debate slack-run` 의 중복 방지 장부. `SlackAgendaLedger`(slack_bridge.py)가 같은
+#: 표를 직접 쓰므로 정의를 여기 한 곳에 두고 둘 다 이 문자열을 씁니다 — 두 벌로
+#: 나누면 한쪽만 고쳐져서 표 모양이 어긋납니다.
+#:
+#: `(channel_id, message_ts)` 가 기본키입니다. 토론을 시작하기 **전에**
+#: `running` 으로 선점해야 같은 안건에 두 번 답하지 않습니다.
+SLACK_AGENDA_SCHEMA = """
+CREATE TABLE IF NOT EXISTS slack_agendas (
+    channel_id TEXT NOT NULL, message_ts TEXT NOT NULL, debate_id TEXT,
+    status TEXT NOT NULL, topic TEXT, note TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT,
+    PRIMARY KEY (channel_id, message_ts)
+);
+CREATE INDEX IF NOT EXISTS idx_agendas_status ON slack_agendas(status, created_at);
+"""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS debates (
@@ -66,8 +86,13 @@ CREATE TABLE IF NOT EXISTS verdicts (
     prompt_tokens INTEGER, finish_reason TEXT, parse_attempts INTEGER,
     judge_prompt TEXT, raw TEXT
 );
+CREATE TABLE IF NOT EXISTS consensus (
+    debate_id TEXT PRIMARY KEY, reached INTEGER NOT NULL, round_no INTEGER,
+    summary TEXT, agreed_points TEXT, remaining_dissents TEXT,
+    finisher TEXT, finisher_model TEXT, votes TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_calls_debate ON llm_calls(debate_id, purpose);
-"""
+""" + SLACK_AGENDA_SCHEMA
 
 
 class Store(Protocol):
@@ -156,6 +181,21 @@ class SqliteStore:
                      json.dumps(verdict.totals(), ensure_ascii=False),
                      verdict.prompt_tokens, verdict.finish_reason, verdict.parse_attempts,
                      verdict.prompt_text, verdict.raw),
+                )
+            if result.consensus is not None:
+                # 합의 모드는 verdict 가 없습니다. 같은 토론의 결과가 어느 표에
+                # 들어가는지가 모드에 따라 다를 뿐, 읽는 쪽(export)은 둘 다 봅니다.
+                c = result.consensus
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO consensus VALUES (?,?,?,?,?,?,?,?,?)",
+                    (result.debate_id, int(c.reached), c.round_no, c.summary,
+                     json.dumps(list(c.agreed_points), ensure_ascii=False),
+                     json.dumps(list(c.remaining_dissents), ensure_ascii=False),
+                     c.finisher, c.finisher_model,
+                     json.dumps([{"agent_id": v.agent_id, "label": v.label,
+                                  "stance": v.stance, "proposal": v.proposal,
+                                  "dissent": v.dissent} for v in c.votes],
+                                ensure_ascii=False)),
                 )
 
     def close(self) -> None:

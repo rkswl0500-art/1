@@ -1,0 +1,28 @@
+{
+  "channel": "C0CPX0X7BAL",
+  "note": "debate slack-run --input 예제. Slack conversations.history 응답을 그대로 저장한 모양입니다. ts 는 중복 방지 키라 반드시 있어야 하고, (channel_id, message_ts) 가 같으면 두 번 돌지 않습니다.",
+  "ok": true,
+  "messages": [
+    {
+      "type": "message",
+      "user": "U0A0PARKJ",
+      "user_name": "박정렬",
+      "text": "[안건] 2027 후쿠오카 료칸 캐리어 처리 방식 결정 — 6인 가족, 2박, 료칸은 짐 보관이 되지만 택배 수령은 안 됨",
+      "ts": "1765220400.000100"
+    },
+    {
+      "type": "message",
+      "user": "U0A0PARKJ",
+      "user_name": "박정렬",
+      "text": "*[DEBATE]* 후쿠오카 여행 날짜를 1월 9일 출발로 확정할지, 1월 16일로 미룰지",
+      "ts": "1765224000.000200"
+    },
+    {
+      "type": "message",
+      "user": "U0A0PARKJ",
+      "user_name": "박정렬",
+      "text": "료칸 견적서 다시 보내드릴게요. [안건] 은 다음에 정리하죠",
+      "ts": "1765224300.000300"
+    }
+  ]
+}
