@@ -19,6 +19,7 @@ from typing import Any
 
 from .agent import Agent, Anonymizer, Moderator
 from .config import PricingTable, Settings
+from .consensus import ConsensusWriter
 from .context import ContextBuilder
 from .cost import CostEstimate, CostMeter
 from .engine import DebateEngine
@@ -26,7 +27,8 @@ from .judge import (
     Judge, Verdict, family_note, score_contradictions, truncation_advice,
 )
 from .models import (
-    AgentDropped, AgentSpec, DebateCompleted, DebateConfig, DebateResult,
+    AgentDropped, AgentSpec, Consensus, ConsensusCheck, ConsensusReached,
+    DebateCompleted, DebateConfig, DebateResult,
     DebateStarted, DebateState, Directive, IssuesExtracted, RoundCompleted,
     RoundStarted, RoundSummarized, UtteranceCompleted, UtteranceStarted,
 )
@@ -77,11 +79,41 @@ def event_to_dict(event: Any) -> dict:
                 "wall_ms": r.wall_ms, "sum_latency_ms": r.sum_latency_ms,
                 "max_latency_ms": r.max_latency_ms, "waves": r.waves,
                 "ok": r.ok_count, "failed": r.failed_count}
+    if isinstance(event, ConsensusCheck):
+        t = event.tally
+        return {"type": "consensus_check", "round_no": t.round_no,
+                "agree": t.agree, "counter": t.counter, "unknown": t.unknown,
+                "total": t.total, "needed": t.needed,
+                "threshold": t.threshold, "reached": t.reached,
+                "votes": [{"agent_id": v.agent_id, "label": v.label,
+                           "stance": v.stance, "proposal": v.proposal,
+                           "dissent": v.dissent} for v in t.votes]}
+    if isinstance(event, ConsensusReached):
+        return {"type": "consensus_reached", **consensus_to_dict(event.consensus)}
     if isinstance(event, DebateCompleted):
         r = event.result
-        return {"type": "debate_completed", "status": r.status,
-                "dropped": list(r.dropped), "warnings": list(r.warnings)}
+        payload = {"type": "debate_completed", "status": r.status,
+                   "dropped": list(r.dropped), "warnings": list(r.warnings)}
+        if r.consensus is not None:
+            payload["consensus"] = consensus_to_dict(r.consensus)
+        return payload
     return {"type": "unknown"}
+
+
+def consensus_to_dict(consensus: Consensus) -> dict:
+    """합의 결과의 전송 형태. SSE·완료 이벤트·화면이 같은 모양을 씁니다."""
+    return {
+        "reached": consensus.reached,
+        "round_no": consensus.round_no,
+        "summary": consensus.summary,
+        "agreed_points": list(consensus.agreed_points),
+        "remaining_dissents": list(consensus.remaining_dissents),
+        "finisher": consensus.finisher,
+        "finisher_model": consensus.finisher_model,
+        "votes": [{"agent_id": v.agent_id, "label": v.label,
+                   "stance": v.stance, "proposal": v.proposal,
+                   "dissent": v.dissent} for v in consensus.votes],
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,10 +258,14 @@ class DebateSession:
                 for s in self.specs
             ]
             engine = DebateEngine(agents, builder, moderator, anonymizer,
-                                  gate=self.gate, sink=self.emit)
+                                  gate=self.gate, sink=self.emit,
+                                  consensus_writer=self._consensus_writer())
             self.result = await engine.run(self.config)
 
-            if self.judge_spec and self._has_content():
+            # 합의 모드에서는 승자 채점을 하지 않습니다. 결과는 판정이 아니라
+            # 합의안이고, 심판 모델은 미합의 시 **절충안 작성자**로 이미 쓰였습니다.
+            if (self.judge_spec and self._has_content()
+                    and self.config.mode != "consensus"):
                 await self._judge(anonymizer)
 
             self.status = "completed"
@@ -262,6 +298,22 @@ class DebateSession:
             "waited_s": round(self.gate.total_waited_s, 1),
         }))
         await self._safe(self.pool.aclose())
+
+    def _consensus_writer(self) -> ConsensusWriter | None:
+        """합의문 작성자. 심판이 있으면 심판 모델, 없으면 사회자 모델.
+
+        호스트가 다르면 같은 토론에서도 호출이 다른 엔드포인트로 나뉩니다 —
+        무료 티어에서 429 를 맞았을 때 폴백이 다른 곳으로 가는 장점도 있습니다.
+        """
+        if self.config.mode != "consensus":
+            return None
+        provider, model = (self.judge_spec if self.judge_spec
+                           else (self.specs[0].provider, self.specs[0].model))
+        return ConsensusWriter(
+            self.pool.get(provider), model,
+            finisher="judge" if self.judge_spec else "moderator",
+            timeout_s=self.settings.request_timeout_s,
+        )
 
     def _has_content(self) -> bool:
         """성공한 발언이 하나도 없으면 채점할 게 없습니다."""

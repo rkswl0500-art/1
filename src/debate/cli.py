@@ -25,6 +25,7 @@ from .agent import (
 from .config import (
     FAKE_PROVIDER, PricingTable, Settings, provider_registry,
 )
+from .consensus import ConsensusWriter
 from .cost import CostMeter, Estimator
 from .context import ContextBuilder
 from .engine import DebateEngine
@@ -36,7 +37,8 @@ from .judge import Judge, family_note, score_contradictions, truncation_advice
 from .session import new_debate_id
 from .storage import SqliteStore
 from .models import (
-    AgentDropped, AgentSpec, ConfigError, DebateConfig, DebateResult,
+    AgentDropped, AgentSpec, ConfigError, Consensus, ConsensusCheck, ConsensusReached,
+    DebateConfig, DebateResult,
     IssuesExtracted, RoundStarted, RoundSummarized, UtteranceCompleted,
     UtteranceStarted,
 )
@@ -214,6 +216,16 @@ class _Progress:
         elif isinstance(event, AgentDropped):
             print(f"  {self._labels.get(event.agent_id, event.agent_id)} 드롭 — "
                   f"{event.reason}", flush=True)
+        elif isinstance(event, ConsensusCheck):
+            t = event.tally
+            mark = "합의 도달" if t.reached else "계속"
+            extra = f" · 판단 불명 {t.unknown}" if t.unknown else ""
+            print(f"  [합의 판정 R{t.round_no}] 동의 {t.agree}/{t.total} "
+                  f"(필요 {t.needed}) 이견 {t.counter}{extra} → {mark}", flush=True)
+        elif isinstance(event, ConsensusReached):
+            c = event.consensus
+            print(f"  ★ R{c.round_no} 전원 합의 — 이후 라운드를 돌리지 않습니다. "
+                  f"({c.finisher})", flush=True)
 
 
 def _make_dump(dump_dir: str | None):
@@ -355,6 +367,28 @@ def _print_verdict(verdict) -> None:
     for note in score_contradictions(verdict):
         # 점수 필드는 정확합니다. 산문만 틀렸으므로 표를 믿으라고 알려줍니다.
         print(f"  ⚠ {note}\n     위 표의 점수가 정확합니다.")
+
+
+def _print_consensus(consensus: Consensus) -> None:
+    """합의 모드의 결과. 판정(승자) 대신 이 블록이 헤드라인입니다."""
+    state = "합의 도달" if consensus.reached else "미합의 — 최종 절충안"
+    who = consensus.finisher + (f" ({consensus.finisher_model})" if consensus.finisher_model else "")
+    print(f"\n{'─' * 60}\n합의 결과 — {state} · R{consensus.round_no} · 정리: {who}")
+    print(f"  합의문: {consensus.summary}")
+    if consensus.agreed_points:
+        print("  합의된 항목:")
+        for point in consensus.agreed_points:
+            print(f"    - {point}")
+    if consensus.remaining_dissents:
+        print("  남은 이견:")
+        for dissent in consensus.remaining_dissents:
+            print(f"    - {dissent}")
+    if consensus.votes:
+        said = "  ".join(f"{v.label} {v.stance.upper()}" for v in consensus.votes)
+        print(f"  표: {said}")
+    if not consensus.reached:
+        print("  ⚠ 전원 합의 없이 라운드 상한에서 마감했습니다 — "
+              "남은 이견을 결과와 함께 읽으십시오.")
 
 
 def _print_result(result: DebateResult, meter: CostMeter) -> None:
@@ -789,6 +823,9 @@ def _collect_specs(args, fake: bool) -> tuple[str, int, list[AgentSpec]]:
 async def _cmd_run(args: argparse.Namespace) -> int:
     settings = Settings()
     fake = args.provider_override == FAKE_PROVIDER
+    if not 0.5 <= args.consensus_quorum <= 1.0:
+        raise ConfigError(
+            f"--consensus-quorum 은 0.5~1.0 사이여야 합니다: {args.consensus_quorum}")
 
     topic, rounds, specs = _collect_specs(args, fake)
     judge_spec = _resolve_judge(args, specs, settings)
@@ -839,12 +876,17 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         rounds=rounds,
         max_concurrency=concurrency,
         round_timeout_s=args.round_timeout or settings.round_timeout_s,
+        mode="consensus" if args.consensus else "adversarial",
+        consensus_quorum=args.consensus_quorum,
     )
+    quorum = ("" if not args.consensus
+              else f" | 합의 모드 (정족수 {args.consensus_quorum:.2f})")
 
     print(f"주제: {topic}")
     print(
         f"참가자 {len(specs)}명 | 라운드 {rounds} | 동시성 {concurrency} | "
         f"프로바이더 {'fake' if fake else ', '.join(sorted({s.provider for s in specs}))}"
+        + quorum
     )
     estimate = Estimator(pricing, settings.ko_tokens_per_char).estimate(
         participants=specs, rounds=rounds,
@@ -867,20 +909,34 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         _preview_context(builder, specs, cfg)
 
     progress = _Progress({s.id: s.label for s in specs}, concurrency)
+    # 합의 모드에서는 심판 모델이 채점자가 아니라 **합의문/절충안 작성자**입니다.
+    # 심판이 없으면 사회자 모델이 씁니다 — 무료 프리셋처럼 심판을 따로 두지 않는
+    # 구성에서도 합의 모드는 동작해야 합니다.
+    consensus_writer = None
+    if cfg.mode == "consensus":
+        cp, cm = judge_spec if judge_spec else (specs[0].provider, specs[0].model)
+        consensus_writer = ConsensusWriter(
+            pool.get(cp), cm,
+            finisher="judge" if judge_spec else "moderator",
+            timeout_s=settings.request_timeout_s,
+        )
     verdict = None
     # 풀은 **판정까지 끝난 뒤에** 닫습니다. 심판도 같은 풀을 쓰므로 여기서
     # 먼저 닫으면 실제 HTTP 클라이언트가 "client has been closed" 로 죽습니다.
     # fake 프로바이더는 aclose() 가 no-op 이라 fake 검증으로는 안 잡힙니다.
     try:
         result = await DebateEngine(
-            agents, builder, moderator, anonymizer, sink=progress
+            agents, builder, moderator, anonymizer, sink=progress,
+            consensus_writer=consensus_writer,
         ).run(cfg)
 
         anon_transcript = tuple(
             anonymizer.to_anon(u)
             for r in result.rounds for u in r.utterances if u.status == "ok"
         )
-        if judge_spec and anon_transcript:
+        # 합의 모드에서는 승자 채점을 하지 않습니다 — 결과는 판정이 아니라 합의안이고,
+        # 심판 모델은 이미 절충안 작성자로 쓰였습니다.
+        if judge_spec and anon_transcript and cfg.mode != "consensus":
             judge = Judge(pool.get(judge_spec[0]), judge_spec[1],
                           max_tokens=settings.judge_max_tokens or None,
                           reasoning_effort=settings.judge_reasoning_effort or None,
@@ -899,6 +955,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         await pool.aclose()
 
     _print_result(result, meter)
+    if result.consensus is not None:
+        _print_consensus(result.consensus)
     if verdict is not None:
         _print_verdict(verdict)
 
@@ -1043,9 +1101,17 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--moderator", help="쟁점 추출·요약에 쓸 모델 (기본: 첫 참가자)")
     r.add_argument("--fail-agent", help="fake 모드 장애 주입: '모델' 또는 '모델@round2'")
     r.add_argument("--fail-mode", default="500", choices=["500", "429", "timeout", "fatal"])
+    r.add_argument("--dump-raw", metavar="DIR",
+                   help="프로바이더 원본 JSON 응답을 이 디렉터리에 저장 (헤더/키는 저장 안 함)",
+    )
     r.add_argument(
-        "--dump-raw", metavar="DIR",
-        help="프로바이더 원본 JSON 응답을 이 디렉터리에 저장 (헤더/키는 저장 안 함)",
+        "--consensus", action="store_true",
+        help="합의 수렴 모드. 매 라운드 끝에 참가자가 동의/이견을 명시하고, "
+             "정족수에 닿으면 그 라운드에서 끝냅니다. 판정 대신 합의안을 저장합니다.",
+    )
+    r.add_argument(
+        "--consensus-quorum", type=float, default=1.0, metavar="0.5~1.0",
+        help="합의로 인정할 동의 비율 (기본 1.0 = 전원 합의)",
     )
     r.set_defaults(fn=_cmd_run)
 

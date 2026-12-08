@@ -17,9 +17,14 @@ import time
 from typing import Awaitable, Callable, Protocol, Sequence
 
 from .agent import Agent, Anonymizer, Moderator
+from .consensus import ConsensusWriter, collect_votes, outcome_for, tally_votes
 from .context import ContextBuilder
 from .models import (
     AgentDropped,
+    Consensus,
+    ConsensusCheck,
+    ConsensusReached,
+    ConsensusTally,
     DebateCompleted,
     DebateConfig,
     DebateEvent,
@@ -72,6 +77,7 @@ class DebateEngine:
         *,
         gate: InterventionGate | None = None,
         sink: EventSink | None = None,
+        consensus_writer: ConsensusWriter | None = None,
     ) -> None:
         if len(agents) < 2:
             raise ValueError("참가자는 최소 2명이어야 합니다")
@@ -81,11 +87,13 @@ class DebateEngine:
         self._anon = anonymizer
         self._gate = gate or NoIntervention()
         self._sink = sink or _noop_sink
+        #: 합의 모드의 최종문 작성자. 없으면 표만으로 정리합니다(결정론적).
+        self._writer = consensus_writer
 
     async def run(self, cfg: DebateConfig) -> DebateResult:
         debate_id = cfg.debate_id
         specs = tuple(a.spec for a in self._agents)
-        state = DebateState(topic=cfg.topic)
+        state = DebateState(topic=cfg.topic, mode=cfg.mode)
         warnings: list[str] = []
         dropped: list[str] = []
         alive = list(self._agents)
@@ -120,10 +128,74 @@ class DebateEngine:
                     status="aborted_insufficient_participants",
                 )
 
+            if cfg.mode == "consensus":
+                # 라운드가 끝났으니 참가자 자신의 판단을 셉니다. 정족수를 넘었으면
+                # **다음 라운드를 돌리지 않고** 여기서 끝냅니다 — 합의 뒤에 한
+                # 라운드를 더 돌리면 이미 합의한 안을 서로 공격하게 됩니다.
+                tally = await self._check_consensus(round_no, result, cfg)
+                state.consensus_checks.append(tally)
+                if tally.reached:
+                    consensus = await self._write_consensus(
+                        cfg, state, reached=True, round_no=round_no,
+                        warnings=warnings,
+                    )
+                    await self._sink(ConsensusReached(consensus))
+                    return await self._finish(
+                        debate_id, cfg, specs, state, dropped, warnings,
+                        consensus=consensus,
+                    )
+
             if round_no < cfg.rounds:
                 await self._between_rounds(round_no, state, warnings)
 
-        return await self._finish(debate_id, cfg, specs, state, dropped, warnings)
+        consensus = None
+        if cfg.mode == "consensus":
+            # 최대 라운드까지 미합의 — 기한을 더 늘리지 않고 절충안으로 마감합니다.
+            consensus = await self._write_consensus(
+                cfg, state, reached=False, round_no=state.round_no,
+                warnings=warnings,
+            )
+        return await self._finish(
+            debate_id, cfg, specs, state, dropped, warnings, consensus=consensus,
+        )
+
+    async def _check_consensus(
+        self, round_no: int, result: RoundResult, cfg: DebateConfig,
+    ) -> ConsensusTally:
+        """이 라운드 발언에서 동의/이견을 모아 판정합니다(추가 LLM 호출 없음)."""
+        votes = collect_votes(
+            result, self._anon.label_of,
+            scrub=lambda text: self._anon.scrub(text).text,
+        )
+        tally = tally_votes(round_no, votes, cfg.consensus_quorum)
+        await self._sink(ConsensusCheck(tally))
+        return tally
+
+    async def _write_consensus(
+        self, cfg: DebateConfig, state: DebateState, *,
+        reached: bool, round_no: int, warnings: list[str],
+    ) -> Consensus:
+        """합의문/절충안. 작성자가 실패해도 토론 결과는 남깁니다.
+
+        호출이 한 번 더 들어가므로 무료 티어에서는 429 를 맞을 수 있습니다.
+        그 때 토론 전체를 버리는 건 과잉입니다 — 표에는 이미 누가 무엇에
+        동의했는지가 있으므로, 그걸 이어 붙인 문장으로 마감하고 경고를 남깁니다.
+        """
+        if self._writer is not None:
+            try:
+                return await self._writer.finish(
+                    topic=cfg.topic, issues=state.issues,
+                    history=state.consensus_checks,
+                    reached=reached, round_no=round_no,
+                )
+            except Exception as e:                      # noqa: BLE001
+                warnings.append(
+                    f"합의문 작성 실패 ({type(e).__name__}: {e}). "
+                    "참가자 표에서 기계적으로 정리했습니다."
+                )
+        return outcome_for(
+            topic=cfg.topic, history=state.consensus_checks, reached=reached,
+        )
 
     async def _between_rounds(
         self, round_no: int, state: DebateState, warnings: list[str]
@@ -165,7 +237,8 @@ class DebateEngine:
             )
 
     async def _finish(
-        self, debate_id, cfg, specs, state, dropped, warnings, *, status="completed",
+        self, debate_id, cfg, specs, state, dropped, warnings, *,
+        status="completed", consensus: Consensus | None = None,
     ) -> DebateResult:
         out = DebateResult(
             debate_id=debate_id,
@@ -176,6 +249,7 @@ class DebateEngine:
             dropped=tuple(dropped),
             issues=state.issues,
             warnings=tuple(warnings),
+            consensus=consensus,
         )
         await self._sink(DebateCompleted(out))
         return out

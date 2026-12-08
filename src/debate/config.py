@@ -31,6 +31,62 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 FAKE_PROVIDER = "fake"
 
 
+# ── 무료 팀 프리셋 ───────────────────────────────────────────────────────────
+#
+# 세 곳 모두 무료 티어로 토론 하나를 끝낼 수 있습니다. 유료 키 없이 멀티모델을
+# 돌려 보는 것이 이 프로젝트의 기본 진입로라, 프리셋을 코드에 두고 .env.example·
+# README·웹 UI 가 같은 목록을 보게 합니다.
+#
+# 키는 비워 둡니다. `api_key_env` 가 가리키는 환경변수를 읽는 것이 기본값이고,
+# 그래서 이미 `GEMINI_API_KEY` 같은 변수를 쓰던 사람이 값을 복사하지 않아도
+# 됩니다(DEBATE_PROVIDER_n_API_KEY 가 있으면 그쪽이 우선합니다).
+
+
+@dataclass(frozen=True, slots=True)
+class FreePreset:
+    #: 슬롯 NAME. `--agent gemini-free/gemini-3.6-flash` 처럼 이 이름을 씁니다.
+    name: str
+    base_url: str
+    #: 슬롯 API_KEY 가 비었을 때 읽을 환경변수 이름.
+    api_key_env: str
+    key_url: str
+    #: 무료 티어에서 실제로 돌아간다고 확인된 모델(ID 는 응답과 같거나 접두사만
+    #: 다를 수 있습니다 — PricingTable 이 마지막 구간으로 맞춥니다).
+    models: tuple[str, ...]
+    note: str
+
+
+FREE_TIER_PRESETS: tuple[FreePreset, ...] = (
+    FreePreset(
+        name="gemini-free",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key_env="GEMINI_API_KEY",
+        key_url="https://aistudio.google.com/apikey",
+        models=("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+        note="Google AI Studio 무료 티어. OpenAI 호환 엔드포인트를 씁니다.",
+    ),
+    FreePreset(
+        name="openrouter-free",
+        base_url="https://openrouter.ai/api/v1",
+        api_key_env="OPENROUTER_API_KEY",
+        key_url="https://openrouter.ai/keys",
+        models=("meta-llama/llama-3.3-70b:free",),
+        note="무료 모델은 모델 ID 가 :free 로 끝납니다. 레이트리밋이 빡빡합니다.",
+    ),
+    FreePreset(
+        name="groq-free",
+        base_url="https://api.groq.com/openai/v1",
+        api_key_env="GROQ_API_KEY",
+        key_url="https://console.groq.com/keys",
+        models=("openai/gpt-oss-120b", "llama-3.3-70b-versatile"),
+        note="Groq 무료 티어. 모델 ID 에 / 가 있어 참가자 지정은 groq-free/openai/gpt-oss-120b.",
+    ),
+)
+
+#: 웹 UI 가 한 번에 추가하는 묶음의 이름.
+FREE_TEAM_NAME = "무료 팀 프리셋 (Gemini + OpenRouter + Groq)"
+
+
 #: 슬롯별 `reasoning_effort` 전송 정책.
 #:
 #:   auto  알려진 지원 모델에만 보냅니다(provider.supports_reasoning_effort).
@@ -48,6 +104,9 @@ class ProviderSlot:
     base_url: str
     api_key: SecretStr | None
     reasoning: str = "auto"
+    #: API_KEY 가 비었을 때 키를 읽어 온 환경변수 이름. 화면이 이 값을 보존해야
+    #: 무료 프리셋을 저장했다고 키 연결이 끊기지 않습니다.
+    key_env: str | None = None
 
     @property
     def has_key(self) -> bool:
@@ -261,6 +320,12 @@ def load_provider_slots(
         name = (merged.get(f"DEBATE_PROVIDER_{n}_NAME") or "").strip().lower()
         base_url = (merged.get(f"DEBATE_PROVIDER_{n}_BASE_URL") or "").strip()
         raw_key = (merged.get(f"DEBATE_PROVIDER_{n}_API_KEY") or "").strip()
+        # 키를 슬롯에 복사하지 않고 이름으로 가리킬 수 있게 합니다 — 무료 프리셋이
+        # 이미 쓰던 GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY 를 그대로
+        # 읽기 위해서입니다. 슬롯 키가 있으면 그쪽이 이깁니다.
+        key_env = (merged.get(f"DEBATE_PROVIDER_{n}_API_KEY_ENV") or "").strip()
+        if not raw_key and key_env:
+            raw_key = (merged.get(key_env) or "").strip()
         reasoning = (merged.get(f"DEBATE_PROVIDER_{n}_REASONING") or "auto").strip().lower()
 
         if not name and not base_url:
@@ -291,6 +356,7 @@ def load_provider_slots(
             base_url=base_url.rstrip("/"),
             api_key=SecretStr(raw_key) if raw_key else None,
             reasoning=reasoning,
+            key_env=key_env or None,
         )
 
     return ProviderRegistry(slots=slots, env_file=resolved, env_file_found=found)
@@ -305,6 +371,25 @@ def provider_registry(settings: "Settings | None" = None) -> ProviderRegistry:
     """
     s = settings or Settings()
     return load_provider_slots(env_file=s.env_path)
+
+
+def env_value(key: str, env_file: Path | str = DEFAULT_ENV_FILE) -> str:
+    """이름 하나를 os.environ → .env 순으로 읽습니다.
+
+    무료 프리셋의 연결 테스트가 저장 전에 `GEMINI_API_KEY` 같은 변수를 찾는 데
+    씁니다. 셸에 export 하지 않고 .env 에만 적어 둔 경우가 흔하기 때문에 둘 다
+    봐야 합니다.
+    """
+    name = (key or "").strip()
+    if not name:
+        return ""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    path = Path(env_file)
+    if not path.is_file():
+        return ""
+    return (dotenv_values(path, encoding="utf-8-sig").get(name) or "").strip()
 
 
 # ── 가격표 ───────────────────────────────────────────────────────────────────

@@ -30,7 +30,7 @@ import httpx
 from .config import FAKE_PROVIDER, ProviderRegistry, ProviderSlot, Settings
 from .cost import CostMeter, estimate_tokens
 from .models import (
-    RUBRIC_KEYS, AgentSpec, ChatRequest, ChatResponse, ConfigError, Usage,
+    CONSENSUS_MARKER, RUBRIC_KEYS, AgentSpec, ChatRequest, ChatResponse, ConfigError, Usage,
 )
 
 # ── 모델 용도 추정 ───────────────────────────────────────────────────────────
@@ -337,6 +337,15 @@ class FakeBehavior:
     #: 이 라운드들에서만 실패시킵니다. dropout 이 이후 라운드에 미치는 영향을
     #: 검증하려면 "R2 에서만 죽는" 참가자가 필요합니다.
     fail_rounds: frozenset[int] = frozenset()
+    #: 합의 모드에서 낼 판단.
+    #:
+    #:   late     R1 COUNTER → R2 부터 AGREE (기본). 합의는 보통 R2 에 생깁니다.
+    #:   agree    항상 AGREE
+    #:   counter  항상 COUNTER (미합의 → 절충안 경로)
+    #:   unknown  판단 블록을 아예 쓰지 않음 (형식 위반이 합의를 만들지 않는지)
+    #:
+    #: 대립 모드에서는 쓰이지 않습니다 — 합의 지시가 프롬프트에 있을 때만 붙습니다.
+    consensus: str = "late"
 
 
 _FAKE_OPENERS = (
@@ -396,6 +405,66 @@ _FAKE_CLOSERS = (
     "이 지점이 해소되기 전까지 결론을 유보해야 합니다.",
 )
 
+#: fake 합의안·잔여 이견. 지시 블록의 **문구**를 그대로 씁니다 — 파서가 읽는
+#: 형식과 fake 가 내는 형식이 갈라지면 fake 검증이 의미를 잃습니다.
+_FAKE_PROPOSALS = (
+    "측정 지표를 도입하되 직군별로 분리해 발표하는 조건으로 받아들일 수 있습니다.",
+    "전환 비용은 6개월 시범 기간으로 한정하고, 그 뒤 성과로 재검토하는 선에서 합의합니다.",
+    "정의를 먼저 합의하고 수치 해석은 그 정의에 묶는 조건이면 동의합니다.",
+)
+_FAKE_DISSENTS = (
+    "온보딩 비용을 누가 부담하는지는 아직 정해지지 않았습니다.",
+    "표본이 특정 직군에 치우친 문제는 해소되지 않았습니다.",
+)
+
+
+def _fake_stance(behavior: FakeBehavior, round_no: int | None) -> str:
+    mode = (behavior.consensus or "late").lower()
+    if mode == "agree":
+        return "AGREE"
+    if mode == "counter":
+        return "COUNTER"
+    if mode == "unknown":
+        return ""
+    return "AGREE" if (round_no or 1) >= 2 else "COUNTER"
+
+
+def _fake_consensus_block(behavior: FakeBehavior, req: ChatRequest, text: str) -> str:
+    """합의 지시가 있을 때만 판단 블록을 붙입니다.
+
+    대립 모드 프롬프트에도 붙이면 기존 테스트·출력이 전부 달라집니다. 모드를
+    프롬프트로 판별하는 것이 fake 의 책임 범위입니다.
+    """
+    stance = _fake_stance(behavior, req.round_no)
+    if not stance:
+        return text
+    digest = hashlib.sha256(f"{req.model}|{stance}|{req.round_no}".encode()).digest()
+    proposal = _FAKE_PROPOSALS[digest[0] % len(_FAKE_PROPOSALS)]
+    dissent = ("없음" if stance == "AGREE"
+               else _FAKE_DISSENTS[digest[1] % len(_FAKE_DISSENTS)])
+    return (f"{text}\n\n"
+            f"[합의 판단] {stance}\n"
+            f"[합의안] {proposal}\n"
+            f"[잔여 이견] {dissent}")
+
+
+def _fake_consensus(prompt_text: str) -> str:
+    """fake 합의문/절충안. 프롬프트의 라벨과 상태를 그대로 반영합니다."""
+    digest = hashlib.sha256(prompt_text.encode()).digest()
+    labels = sorted(set(re.findall(r"참가자 [A-Z]", prompt_text)))
+    reached = "합의 도달" in prompt_text
+    agreed = _FAKE_PROPOSALS[digest[0] % len(_FAKE_PROPOSALS)]
+    dissent = _FAKE_DISSENTS[digest[1] % len(_FAKE_DISSENTS)]
+    if reached:
+        summary = (f"{', '.join(labels) or '참가자 A, 참가자 B'} 가 "
+                   f"측정 지표를 분리해 발표하는 조건에 합의했습니다.")
+        return json.dumps({"summary": summary, "agreed_points": [agreed],
+                           "remaining_dissents": []}, ensure_ascii=False)
+    summary = ("전원 합의에는 이르지 못했지만, 시범 기간을 두고 성과로 재검토하는 "
+               "절충안으로 마감합니다.")
+    return json.dumps({"summary": summary, "agreed_points": [agreed],
+                       "remaining_dissents": [dissent]}, ensure_ascii=False)
+
 
 class FakeProvider:
     """결정론적 가짜 프로바이더.
@@ -438,6 +507,10 @@ class FakeProvider:
             text = self._compose_summary(req, prompt_text)
         elif req.purpose == "judge":
             text = _fake_verdict(prompt_text)
+        elif req.purpose == "consensus":
+            text = _fake_consensus(prompt_text)
+        elif CONSENSUS_MARKER in prompt_text:
+            text = _fake_consensus_block(b, req, text)
         return ChatResponse(
             text=text,
             model=req.model,

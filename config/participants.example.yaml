@@ -1,39 +1,49 @@
-# 참가자 로스터 예제.
+# 참가자 로스터 예제 — 무료 팀 프리셋 (Gemini + OpenRouter + Groq)
 #
 #   cp config/participants.example.yaml config/participants.yaml
+#   python -m debate.cli run --config config/participants.yaml --consensus
 #
 # provider 는 .env 의 DEBATE_PROVIDER_*_NAME 을 가리킵니다. 참가자마다 다른
 # 엔드포인트를 쓸 수 있습니다 — 게이트웨이 한 개를 경유하지 않고 각 프로바이더를
 # 직접 호출합니다. 여기 없는 이름을 쓰면 LLM 을 부르기 전에 ConfigError 로
 # 죽습니다.
 #
+# 세 슬롯 모두 무료 티어입니다. 키는 .env 에서 비워 두고
+# DEBATE_PROVIDER_n_API_KEY_ENV=GEMINI_API_KEY 처럼 환경변수를 가리킵니다
+# (.env.example 의 "무료 팀 프리셋" 구역).
+#
 # label 은 적지 마세요. 실행 시 참가자 A/B/C... 로 자동 배정됩니다. 모델명이
 # Judge 프롬프트에 새지 않게 하려는 것이라 수동 지정을 막아둡니다.
+#
+# `--consensus` 를 주면 이 로스터가 승자를 가리는 대신 합의안을 만듭니다.
+# 참가자는 매 라운드 끝에 [합의 판단] AGREE/COUNTER 블록을 쓰고, 전원 동의하면
+# 그 라운드에서 끝납니다. 미합의면 judge 모델이 최종 절충안을 정리합니다.
 
 topic: "원격근무는 팀 생산성을 높이는가"
-rounds: 3          # 슬라이스 1 은 1 만 지원. 다라운드는 슬라이스 2.
+rounds: 3
 
 participants:
   - id: p1
-    provider: openai            # .env 슬롯 1
-    model: REPLACE_ME           # 예: gpt-4o-mini
+    provider: gemini-free        # .env 슬롯 1 — GEMINI_API_KEY
+    model: gemini-3.6-flash
     persona: "데이터와 측정 방법론을 중시하는 실증주의자"
     stance: "찬성"
 
   - id: p2
-    provider: groq              # .env 슬롯 2
-    model: REPLACE_ME
+    provider: openrouter-free    # .env 슬롯 2 — OPENROUTER_API_KEY
+    model: meta-llama/llama-3.3-70b:free
     persona: "조직 문화와 암묵지 전수를 중시하는 현장주의자"
     stance: "반대"
 
   - id: p3
-    provider: openrouter        # .env 슬롯 3
-    model: REPLACE_ME
+    provider: groq-free          # .env 슬롯 3 — GROQ_API_KEY
+    model: openai/gpt-oss-120b
     persona: "비용과 트레이드오프를 따지는 경제학적 회의주의자"
-    stance: null                # 입장 미지정 — 스스로 정합니다
+    stance: null                 # 입장 미지정 — 스스로 정합니다
 
-# Judge 는 참가자 풀에서 제외됩니다. 참가자와 같은 모델을 쓰면 실행 전에
-# ConfigError 로 거부합니다(자기편애로 점수가 오염되므로). 슬라이스 3 범위.
+# Judge 는 합의 모드에서 **미합의 시 최종 절충안을 쓰는 역할**입니다.
+# 대립 모드에서는 승자를 채점합니다. 참가자와 같은 모델은 실행 전에 거부됩니다
+# (자기편애로 점수가 오염되므로). --allow-judge-overlap 으로 명시 허용 가능.
 judge:
-  provider: openai
-  model: REPLACE_ME
+  provider: gemini-free
+  model: gemini-3.5-flash-lite

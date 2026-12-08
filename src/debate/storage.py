@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS verdicts (
     prompt_tokens INTEGER, finish_reason TEXT, parse_attempts INTEGER,
     judge_prompt TEXT, raw TEXT
 );
+CREATE TABLE IF NOT EXISTS consensus (
+    debate_id TEXT PRIMARY KEY, reached INTEGER NOT NULL, round_no INTEGER,
+    summary TEXT, agreed_points TEXT, remaining_dissents TEXT,
+    finisher TEXT, finisher_model TEXT, votes TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_calls_debate ON llm_calls(debate_id, purpose);
 """
 
@@ -156,6 +161,21 @@ class SqliteStore:
                      json.dumps(verdict.totals(), ensure_ascii=False),
                      verdict.prompt_tokens, verdict.finish_reason, verdict.parse_attempts,
                      verdict.prompt_text, verdict.raw),
+                )
+            if result.consensus is not None:
+                # 합의 모드는 verdict 가 없습니다. 같은 토론의 결과가 어느 표에
+                # 들어가는지가 모드에 따라 다를 뿐, 읽는 쪽(export)은 둘 다 봅니다.
+                c = result.consensus
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO consensus VALUES (?,?,?,?,?,?,?,?,?)",
+                    (result.debate_id, int(c.reached), c.round_no, c.summary,
+                     json.dumps(list(c.agreed_points), ensure_ascii=False),
+                     json.dumps(list(c.remaining_dissents), ensure_ascii=False),
+                     c.finisher, c.finisher_model,
+                     json.dumps([{"agent_id": v.agent_id, "label": v.label,
+                                  "stance": v.stance, "proposal": v.proposal,
+                                  "dissent": v.dissent} for v in c.votes],
+                                ensure_ascii=False)),
                 )
 
     def close(self) -> None:

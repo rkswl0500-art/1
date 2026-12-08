@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal, Union
@@ -16,8 +17,8 @@ from typing import Literal, Union
 
 Role = Literal["system", "user", "assistant"]
 
-#: LLM 호출의 용도. 비용 원장에서 토론/쟁점추출/요약/판정을 구분합니다.
-CallPurpose = Literal["debate", "issues", "summary", "judge"]
+#: LLM 호출의 용도. 비용 원장에서 토론/쟁점추출/요약/합의정리/판정을 구분합니다.
+CallPurpose = Literal["debate", "issues", "summary", "consensus", "judge"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +165,9 @@ class ContextPack:
     last_round: tuple[AnonUtterance, ...] = ()
     #: 이번 라운드에 한해 적용되는 사람의 지시. 슬라이스 4 에서 채워집니다.
     directives: tuple[Directive, ...] = ()
+    #: 합의 수렴 모드면 차례 지시가 '반박'이 아니라 '합의 판단'이 됩니다.
+    #: 같은 프롬프트로 두 모드를 돌리면 합의 모드에서도 반박만 하다 끝납니다.
+    consensus: bool = False
 
     def render(self) -> tuple[Message, ...]:
         parts: list[str] = []
@@ -187,7 +191,39 @@ class ContextPack:
                 f"[사회자 지시] 이번 라운드에 한해 아래를 반드시 반영하십시오.\n{listed}"
             )
 
-        if self.round_no == 1:
+        if self.consensus:
+            if self.round_no == 1:
+                parts.append(
+                    "[당신의 차례] 제1라운드입니다. 이 토론의 목적은 승자가 아니라 "
+                    "**합의안**입니다.\n"
+                    "- 당신의 입장과 가장 강한 근거를 제시하십시오.\n"
+                    "- 반대편이 제기할 가장 유력한 반론 하나를 스스로 짚고 답하십시오.\n"
+                    "- 발언 끝에 아래 판단 블록을 **형식 그대로** 붙이십시오. "
+                    "이 블록이 합의 판정의 유일한 근거입니다.\n"
+                    "  [합의 판단] AGREE 또는 COUNTER\n"
+                    "  [합의안] 당신이 받아들일 수 있는 절충안 (한두 문장)\n"
+                    "  [잔여 이견] 아직 남는 쟁점 (없으면 \"없음\")\n"
+                    "- 지금 동의할 수 없으면 COUNTER 로 쓰고, [합의안] 에 "
+                    "**무엇이 바뀌면 동의하는지** 쓰십시오."
+                )
+            else:
+                parts.append(
+                    f"[당신의 차례] 제{self.round_no}라운드입니다. "
+                    "이 라운드의 목적은 **합의**입니다.\n"
+                    "- 직전 라운드에서 당신과 생각이 다른 주장 하나를 지목하고, "
+                    "어디가 왜 약한지 반박하십시오.\n"
+                    "- 상대의 합의안 문구를 인용해 **받아들일 부분과 못 받아들일 부분**을 "
+                    "갈라 쓰십시오.\n"
+                    "- 양보할 수 있는 지점을 스스로 밝히십시오. 같은 주장의 반복은 "
+                    "합의를 막습니다.\n"
+                    "- 발언 끝에 아래 판단 블록을 형식 그대로 붙이십시오:\n"
+                    "  [합의 판단] AGREE 또는 COUNTER\n"
+                    "  [합의안] 당신이 받아들일 수 있는 절충안\n"
+                    "  [잔여 이견] 아직 남는 쟁점 (없으면 \"없음\")\n"
+                    "- 실제로 동의한다면 AGREE 로 명확히 쓰십시오. "
+                    "동의를 숨기고 같은 말을 반복하지 마십시오."
+                )
+        elif self.round_no == 1:
             parts.append(
                 "[당신의 차례] 제1라운드 입론을 작성하십시오.\n"
                 "- 당신의 입장을 분명히 밝히고, 가장 강한 근거부터 제시하십시오.\n"
@@ -220,7 +256,99 @@ class ContextPack:
         return (Message("system", self.header), Message("user", "\n\n".join(parts)))
 
 
+# ── Consensus ────────────────────────────────────────────────────────────────
+
+ConsensusStance = Literal["agree", "counter", "unknown"]
+
+
+@dataclass(frozen=True, slots=True)
+class ConsensusVote:
+    """한 참가자가 한 라운드 끝에 낸 합의 판단.
+
+    stance 가 `unknown` 이면 판단 블록을 쓰지 않았거나 읽을 수 없었다는 뜻입니다.
+    이것을 동의로 세면 형식을 무시한 모델이 합의를 만들어 버리므로, 동의로
+    세지 않고 따로 표시합니다.
+    """
+
+    agent_id: str
+    label: str
+    stance: ConsensusStance
+    proposal: str = ""
+    dissent: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ConsensusTally:
+    """한 라운드의 합의 판정. 왜 멈췄는지/안 멈췄는지가 이 숫자에 있습니다."""
+
+    round_no: int
+    votes: tuple[ConsensusVote, ...]
+    #: 합의로 인정하는 동의 비율(1.0 = 만장일치).
+    threshold: float = 1.0
+
+    @property
+    def total(self) -> int:
+        return len(self.votes)
+
+    @property
+    def agree(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "agree")
+
+    @property
+    def counter(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "counter")
+
+    @property
+    def unknown(self) -> int:
+        return sum(1 for v in self.votes if v.stance == "unknown")
+
+    @property
+    def needed(self) -> int:
+        """필요 동의 수. 정족수 1.0이면 전원. 0 이면 아무도 동의하지 않아도 '도달'. """
+        return max(1, math.ceil(self.threshold * self.total))
+
+    @property
+    def reached(self) -> bool:
+        return self.total > 0 and self.agree >= self.needed
+
+    @property
+    def unanimous(self) -> bool:
+        return self.total > 0 and self.agree == self.total
+
+    def labels_for(self, stance: ConsensusStance) -> tuple[str, ...]:
+        return tuple(v.label for v in self.votes if v.stance == stance)
+
+
+@dataclass(frozen=True, slots=True)
+class Consensus:
+    """합의 모드의 최종 산출물. 대립 모드의 verdict 에 해당합니다.
+
+    reached=False 이면 최대 라운드까지 미합의로 끝나고, summary 는 합의안이
+    아니라 **최종 절충안**입니다(finisher 가 누가 썼는지 말합니다).
+    """
+
+    reached: bool
+    #: 합의한 라운드. 미합의면 마지막으로 진행한 라운드.
+    round_no: int
+    summary: str
+    agreed_points: tuple[str, ...] = ()
+    remaining_dissents: tuple[str, ...] = ()
+    #: 누가 최종문을 정리했는가 — participants(참가자 합의), judge(심판 절충),
+    #: moderator(심판이 없어 사회자 모델이 대신), votes(LLM 없이 표만으로).
+    finisher: str = "votes"
+    finisher_model: str = ""
+    votes: tuple[ConsensusVote, ...] = ()
+
+
 # ── Engine ───────────────────────────────────────────────────────────────────
+
+
+#: 토론 방식.
+#:
+#:   adversarial  승자를 가리는 토론. 라운드마다 반박하고, 끝나면 Judge 가 채점합니다.
+#:   consensus    합의 수렴. 매 라운드 끝에 참가자가 동의/이견을 명시하고,
+#:                전원(또는 정족수) 동의면 조기 종료합니다.
+DebateMode = Literal["adversarial", "consensus"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +362,12 @@ class DebateConfig:
     rounds: int = 3
     max_concurrency: int = 3
     round_timeout_s: float = 180.0
+    mode: DebateMode = "adversarial"
+    #: 합의로 인정할 동의 비율. 1.0 이면 전원 합의(unanimous).
+    #:
+    #: 정족수를 낮추면 소수 이견을 남긴 채로 마감할 수 있습니다. 그때는
+    #: remaining_dissents 가 비어 있지 않은 것이 정상이고, '만장일치'가 아닙니다.
+    consensus_quorum: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +423,10 @@ class DebateState:
     directives: tuple[Directive, ...] = ()
     #: 요약본에 흔적으로 남길 지시 이력 (라운드번호, 요지).
     directive_trace: list[tuple[int, str]] = field(default_factory=list)
+    #: 합의 수렴 모드. ContextPack 이 차례 지시를 고르는 근거입니다.
+    mode: str = "adversarial"
+    #: 라운드별 합의 판정 기록. 왜 멈췄는지 사후에 읽을 수 있어야 합니다.
+    consensus_checks: list["ConsensusTally"] = field(default_factory=list)
 
     @property
     def last_round(self) -> RoundResult | None:
@@ -310,6 +448,8 @@ class DebateResult:
     #: 치명적이지 않은 문제들(쟁점 추출 실패 등). 토론은 계속되지만 조용히
     #: 넘어가면 안 되는 것들입니다.
     warnings: tuple[str, ...] = ()
+    #: 합의 모드의 결과. 대립 모드에서는 None 입니다.
+    consensus: "Consensus | None" = None
 
 
 # ── 이벤트 ───────────────────────────────────────────────────────────────────
@@ -352,6 +492,25 @@ class UtteranceCompleted:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsensusCheck:
+    """한 라운드가 끝난 뒤의 합의 판정(SSE `consensus_check`)."""
+
+    tally: "ConsensusTally"
+
+
+@dataclass(frozen=True, slots=True)
+class ConsensusReached:
+    """전원/정족수 합의로 조기 종료했음을 알립니다(SSE `consensus_reached`).
+
+    최대 라운드까지 미합의로 끝난 경우에는 나가지 않습니다 — 이름이 '도달'인데
+    미도달 결과를 실으면 화면이 거짓말을 합니다. 그 결과는 DebateCompleted 와
+    저장 기록에 담깁니다.
+    """
+
+    consensus: "Consensus"
+
+
+@dataclass(frozen=True, slots=True)
 class AgentDropped:
     agent_id: str
     round_no: int
@@ -387,6 +546,8 @@ DebateEvent = Union[
     AgentDropped,
     IssuesExtracted,
     RoundSummarized,
+    ConsensusCheck,
+    ConsensusReached,
     RoundCompleted,
     DebateCompleted,
 ]
@@ -437,8 +598,27 @@ DEBATE_RULES = """[규칙]
 - 당신이 어떤 모델인지, 어느 회사가 만들었는지 절대 언급하지 마십시오.
   자기소개, 서명, "AI로서" 같은 표현도 쓰지 마십시오."""
 
+#: 합의 수렴 모드의 판단 블록. 파서(consensus.parse_consensus_block)가 이
+#: 문구를 찾습니다. 프롬프트와 파서가 **같은 상수**를 보게 해서, 문구를 고칠 때
+#: 한쪽만 고쳐 합의가 조용히 집계되지 않는 일을 막습니다.
+CONSENSUS_MARKER = "[합의 판단]"
+CONSENSUS_PROPOSAL = "[합의안]"
+CONSENSUS_DISSENT = "[잔여 이견]"
 
-def build_header(spec: AgentSpec, topic: str) -> str:
+CONSENSUS_RULES = f"""[규칙]
+- 한국어로 답하십시오.
+- 근거를 먼저 제시하고 주장을 뒤에 두십시오.
+- 상대를 인신공격하지 말고 주장만 다투십시오.
+- 판단 블록을 포함해 900자 이내로 쓰십시오.
+- 발언 끝에 판단 블록을 붙이십시오. 문구를 바꾸면 합의로 집계되지 않습니다:
+  {CONSENSUS_MARKER} AGREE 또는 COUNTER
+  {CONSENSUS_PROPOSAL} ...
+  {CONSENSUS_DISSENT} ... (없으면 "없음")
+- 당신이 어떤 모델인지, 어느 회사가 만들었는지 절대 언급하지 마십시오.
+  자기소개, 서명, "AI로서" 같은 표현도 쓰지 마십시오."""
+
+
+def build_header(spec: AgentSpec, topic: str, mode: str = "adversarial") -> str:
     """참가자별 고정 헤더. 라운드가 바뀌어도 이 부분은 안 바뀝니다."""
     lines = [
         f"당신은 토론 참가자 «{spec.label}» 입니다.",
@@ -447,7 +627,14 @@ def build_header(spec: AgentSpec, topic: str) -> str:
     ]
     if spec.stance:
         lines.append(f"[당신의 입장] {spec.stance}")
-    lines.append(DEBATE_RULES)
+    if mode == "consensus":
+        lines.append(
+            "[토론 방식] 이 토론은 승자를 가리지 않습니다. "
+            "참가자 전원이 받아들일 수 있는 합의안을 만드는 것이 목적입니다."
+        )
+        lines.append(CONSENSUS_RULES)
+    else:
+        lines.append(DEBATE_RULES)
     return "\n\n".join(lines)
 
 

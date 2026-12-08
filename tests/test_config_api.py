@@ -277,8 +277,56 @@ def test_masking(key, expected):
 
 
 def test_presets_cover_the_providers_we_documented(client):  # noqa: D103
-    names = {p["name"] for p in client.get("/config/providers").json()["presets"]}
-    assert names == {"gemini", "groq", "openrouter"}
+    presets = {p["name"]: p for p in client.get("/config/providers").json()["presets"]}
+
+    # 무료 팀 세 곳이 기본 진입로입니다. 하나라도 빠지면 .env.example · README 와
+    # 화면이 서로 다른 말을 하게 됩니다.
+    assert {"gemini-free", "openrouter-free", "groq-free"} <= set(presets)
+    assert presets["gemini-free"]["base_url"].endswith("/v1beta/openai")
+    assert presets["openrouter-free"]["base_url"] == "https://openrouter.ai/api/v1"
+    assert presets["groq-free"]["base_url"] == "https://api.groq.com/openai/v1"
+    # 키는 비워 두고 환경변수 이름만 가리킵니다.
+    assert presets["gemini-free"]["api_key_env"] == "GEMINI_API_KEY"
+    assert presets["groq-free"]["api_key_env"] == "GROQ_API_KEY"
+    assert all(p.get("api_key") is None for p in presets.values())
+
+
+def test_free_team_preset_bundles_the_three_slots(client):
+    """화면의 '무료 팀 프리셋' 칩은 슬롯 하나가 아니라 세 개를 넣습니다.
+
+    묶음 이름(`free-team`)이 슬롯 이름으로 저장되면 base_url 이 빈 슬롯이 생기고,
+    저장 순간 ConfigError 로 죽습니다. 그래서 slots[] 로 펼칩니다.
+    """
+    presets = {p["name"]: p for p in client.get("/config/providers").json()["presets"]}
+    bundle = presets["free-team"]
+
+    assert bundle["bundle"] is True
+    assert "Gemini" in bundle["label"] and "Groq" in bundle["label"]
+    assert [s["name"] for s in bundle["slots"]] == [
+        "gemini-free", "openrouter-free", "groq-free"]
+    assert all(s["base_url"] for s in bundle["slots"])
+
+
+def test_saving_free_preset_keeps_key_in_env_and_not_in_file(client, env, monkeypatch):
+    """키가 환경변수에 있으면 .env 에는 **이름만** 적힙니다.
+
+    해석된 키를 파일에 복사하면 사용자가 일부러 환경변수에만 둔 뜻이 사라지고,
+    키가 저장소 근처 파일로 옮겨집니다.
+    """
+    monkeypatch.setenv("GEMINI_API_KEY", REAL_KEY)
+
+    client.put("/config/providers", json={"slots": [
+        {"name": "gemini-free",
+         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+         "api_key": "", "api_key_env": "GEMINI_API_KEY"}]})
+
+    text = env.read_text(encoding="utf-8")
+    assert "DEBATE_PROVIDER_1_API_KEY_ENV=GEMINI_API_KEY" in text
+    assert REAL_KEY not in text
+    # 화면에는 키가 있는 것으로 보입니다(해석은 서버가 합니다).
+    slots = client.get("/config/providers").json()["slots"]
+    assert slots[0]["has_key"] is True
+    assert slots[0]["api_key_env"] == "GEMINI_API_KEY"
 
 
 def test_models_endpoint_classifies_without_hiding(client):

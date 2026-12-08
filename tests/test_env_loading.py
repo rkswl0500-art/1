@@ -142,3 +142,67 @@ def test_api_key_from_file_is_not_exposed_in_hint(tmp_path, monkeypatch):
     assert "key-from-file" not in registry.source_hint()
     assert "key-from-file" not in repr(registry.get("gemini"))
     assert isinstance(registry, ProviderRegistry)
+
+
+# ── 무료 프리셋: 키를 환경변수로 가리키기 ─────────────────────────────────────
+
+
+def test_api_key_env_points_at_an_existing_variable(tmp_path, monkeypatch):
+    """`DEBATE_PROVIDER_1_API_KEY_ENV=GEMINI_API_KEY` 는 그 변수를 읽습니다.
+
+    무료 프리셋이 키를 .env 에 복사하지 않고 이미 쓰던 변수를 그대로 쓰는 경로입니다.
+    """
+    _write(
+        tmp_path / ".env",
+        "DEBATE_PROVIDER_1_NAME=gemini-free\n"
+        "DEBATE_PROVIDER_1_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai\n"
+        "DEBATE_PROVIDER_1_API_KEY=\n"
+        "DEBATE_PROVIDER_1_API_KEY_ENV=GEMINI_API_KEY\n",
+        bom=False,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key-from-shell")
+
+    slot = load_provider_slots().get("gemini-free")
+
+    assert slot.has_key
+    assert slot.api_key is not None
+    assert slot.api_key.get_secret_value() == "gemini-key-from-shell"
+    assert slot.key_env == "GEMINI_API_KEY"
+    # 키 값은 진단 문구에 나가지 않습니다.
+    assert "gemini-key-from-shell" not in repr(slot)
+
+
+def test_slot_api_key_wins_over_api_key_env(tmp_path, monkeypatch):
+    """둘 다 있으면 슬롯 키가 이깁니다 — 명시가 암시를 이기는 일반규칙."""
+    _write(
+        tmp_path / ".env",
+        "DEBATE_PROVIDER_1_NAME=gemini-free\n"
+        "DEBATE_PROVIDER_1_BASE_URL=https://x.test/v1\n"
+        "DEBATE_PROVIDER_1_API_KEY=explicit-key\n"
+        "DEBATE_PROVIDER_1_API_KEY_ENV=GEMINI_API_KEY\n",
+        bom=False,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key")
+
+    slot = load_provider_slots().get("gemini-free")
+    assert slot.api_key is not None
+    assert slot.api_key.get_secret_value() == "explicit-key"
+
+
+def test_missing_env_variable_leaves_the_slot_keyless(tmp_path, monkeypatch):
+    """가리킨 변수가 없으면 키 없는 슬롯입니다 — 추측하거나 죽지 않습니다."""
+    _write(
+        tmp_path / ".env",
+        "DEBATE_PROVIDER_1_NAME=groq-free\n"
+        "DEBATE_PROVIDER_1_BASE_URL=https://api.groq.com/openai/v1\n"
+        "DEBATE_PROVIDER_1_API_KEY_ENV=GROQ_API_KEY\n",
+        bom=False,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+    slot = load_provider_slots().get("groq-free")
+    assert not slot.has_key
+    assert slot.key_env == "GROQ_API_KEY"
