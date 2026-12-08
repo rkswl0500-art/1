@@ -11,7 +11,7 @@ import pytest
 from debate.config import PricingTable, ProviderSlot, load_provider_slots
 from debate.cost import CostMeter
 from debate.models import (
-    AgentSpec, ChatRequest, ChatResponse, ConfigError, Message, Usage,
+    AgentSpec, ChatRequest, ConfigError, Message, Usage,
 )
 from debate.provider import (
     FakeBehavior,

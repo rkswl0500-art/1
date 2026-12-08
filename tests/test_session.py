@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 
-import pytest
 
 from debate.models import DebateState
 from debate.session import DEFAULT_GATE_TIMEOUT_S, AwaitingDirective, HttpGate

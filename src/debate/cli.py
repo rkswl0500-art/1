@@ -23,7 +23,7 @@ from .agent import (
     Agent, Anonymizer, Moderator, parse_participant_line, split_provider_model,
 )
 from .config import (
-    FAKE_PROVIDER, PricingTable, Settings, load_provider_slots, provider_registry,
+    FAKE_PROVIDER, PricingTable, Settings, provider_registry,
 )
 from .cost import CostMeter, Estimator
 from .context import ContextBuilder
@@ -253,7 +253,7 @@ def _preview_context(builder, specs, cfg) -> None:
     라운드 내 블라인드는 눈으로 확인할 수 있어야 믿을 수 있습니다 — 테스트는
     불변식을 지키지만, 프롬프트가 실제로 어떻게 보이는지는 사람이 봐야 합니다.
     """
-    from .models import AnonUtterance, DebateState, Issue, RoundResult, Usage, Utterance
+    from .models import DebateState, Issue, RoundResult, Usage, Utterance
 
     state = DebateState(topic=cfg.topic, round_no=cfg.rounds)
     state.issues = tuple(Issue(f"i{n}", f"<쟁점 {n} 자리>") for n in range(1, 4))

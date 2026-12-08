@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
 
 from debate.agent import Agent, Anonymizer, Moderator
 from debate.config import PricingTable
@@ -16,7 +15,7 @@ from debate.context import ContextBuilder
 from debate.cost import CostMeter, estimate_tokens
 from debate.engine import DebateEngine
 from debate.models import (
-    AgentSpec, DebateConfig, DebateState, Directive, Issue, RoundResult, Usage, Utterance,
+    AgentSpec, DebateConfig, DebateState, Directive, RoundResult, Usage, Utterance,
 )
 from debate.provider import FakeBehavior, FakeProvider, MeteredProvider, RetryingProvider
 
