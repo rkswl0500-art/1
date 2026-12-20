@@ -518,6 +518,7 @@ async def run_consensus(
     settings: Settings,
     db_path: Path,
     store: bool = True,
+    pool_factory=None,
     fake_latency_ms: int = 800,
     sink: Callable[[Any], Any] | None = None,
 ) -> ConsensusRun:
@@ -540,7 +541,8 @@ async def run_consensus(
         if fake else None
     )
     registry = None if fake else provider_registry(settings)
-    pool = build_pool(specs, registry, meter, settings, fake=fake_provider)
+    pool = (pool_factory(meter) if pool_factory else
+            build_pool(specs, registry, meter, settings, fake=fake_provider))
     print(f"  토론 {debate_id} · 참가자 {len(specs)}명 · 라운드 {rounds} · "
           f"정족수 {quorum:.2f} · {'fake' if fake else '실모델'}", flush=True)
 

@@ -84,6 +84,9 @@ FREE_TIER_PRESETS: tuple[FreePreset, ...] = (
 )
 
 #: 웹 UI 가 한 번에 추가하는 묶음의 이름.
+OLLAMA = FreePreset("ollama", "http://127.0.0.1:11434/v1", "OLLAMA_API_KEY",
+                    "https://ollama.com", ("qwen2.5:14b", "llama3.1:8b"), "로컬 서버, 키 불필요")
+
 FREE_TEAM_NAME = "무료 팀 프리셋 (Gemini + OpenRouter + Groq)"
 
 

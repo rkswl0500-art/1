@@ -9,3 +9,6 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+
+state/
+logs/

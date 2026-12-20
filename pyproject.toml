@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "여러 AI가 다라운드 토론하고 별도 Judge AI가 평가하는 멀티 에이전트 시스템"
 requires-python = ">=3.11"
 dependencies = [
+    "filelock>=3.16",
     "httpx>=0.27",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
@@ -20,6 +21,7 @@ dev = ["pytest>=8.2", "pytest-asyncio>=0.23"]
 
 [project.scripts]
 debate = "debate.cli:main"
+jarvis-daemon = "debate.jarvis:main"
 
 [build-system]
 requires = ["hatchling"]

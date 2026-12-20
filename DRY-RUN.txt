@@ -1,0 +1,16 @@
+  토론 d_d0c0a8 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 완료 — 상태 completed · 호출 6회 · 토큰 5,354 · $0.0000
+[TOKEN-LOG]
+ollama/qwen2.5:14b debate 505+212 tokens USD 0
+ollama/llama3.1:8b debate 507+204 tokens USD 0
+ollama/qwen2.5:14b issues 599+92 tokens USD 0
+ollama/qwen2.5:14b debate 1083+178 tokens USD 0
+ollama/llama3.1:8b debate 1086+182 tokens USD 0
+ollama/qwen2.5:14b consensus 627+79 tokens USD 0
+[DOPI-DONE] 토론 종료 — 합의 도달
+• 업무 ID: JARVIS-1733700000000100
+• 상태: 잠정 산출물 · 증거 대조 대기
+• 결과: JV1733700000000100 합의 도달 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
+DOBBY dry-run JARVIS-1733700000000100 {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
+DOBBY dry-run JARVIS-11 {'tagged': 1, 'requests': 1, 'done': 0, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 6 writes 0
+PASS — 2 polls / 1 processed
