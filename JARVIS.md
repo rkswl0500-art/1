@@ -1,6 +1,8 @@
-# jarvis-daemon v3 운영 안내
+# jarvis-daemon v4 운영 안내
 
-AI Debate Room 80339dd 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 `dobby-os` 원본과 맞춘 `ledger.gs`·`dopi-bridge.cjs`·`runner.cjs`(러너는 `SHEET_ID` 환경변수화와 batch-update 절대경로만 다름)를 포함한다. 인증 정보는 포함하지 않는다.
+클라우드 및 하이브리드 운영은 [CLOUD.md](CLOUD.md)를 참고한다. 아래 로컬 설정은 EXECUTION_MODE=local 기준이다.
+
+AI Debate Room b92b86d 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 `dobby-os` 원본과 맞춘 `ledger.gs`·`dopi-bridge.cjs`·`runner.cjs`(러너는 `SHEET_ID` 환경변수화와 batch-update 절대경로만 다름)를 포함한다. 인증 정보는 포함하지 않는다.
 
 ## 설치와 격리 테스트
 

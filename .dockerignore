@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!src/
+!src/**
+!dobby/
+!dobby/**
+**/__pycache__/
+!config/
+!config/pricing.yaml

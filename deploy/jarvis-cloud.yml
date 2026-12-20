@@ -1,0 +1,100 @@
+name: Jarvis cloud
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      initialize:
+        description: 'Allow first run without saved state'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: jarvis-cloud
+  cancel-in-progress: false
+jobs:
+  poll:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pip install .
+      - name: Install compatible gog and restore file keyring
+        env:
+          URL: ${{ secrets.GOG_URL }}
+          SHA: ${{ secrets.GOG_SHA256 }}
+          CONFIG: ${{ secrets.GOG_CONFIG_B64 }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/bin" "$HOME/.config/gogcli"
+          curl -fsSL --proto '=https' "$URL" -o "$RUNNER_TEMP/bin/gog"
+          echo "$SHA  $RUNNER_TEMP/bin/gog" | sha256sum -c -
+          chmod 700 "$RUNNER_TEMP/bin/gog"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          printf %s "$CONFIG" | base64 -d | tar xz -C "$HOME/.config/gogcli"
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.gpg
+          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: jarvis-v4-
+      - name: Restore checkpoint
+        env:
+          PASS: ${{ secrets.STATE_PASSWORD }}
+          INIT: ${{ inputs.initialize }}
+        run: |
+          test -n "$PASS"
+          if test -f state.gpg; then
+            printf '%s\n' "$PASS" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 -o saved.tar -d state.gpg
+            tar xf saved.tar
+            test -s state/processed.json && test -s state/budget.json || exit 1
+          elif test "$INIT" != true; then
+            echo 'Restore the latest artifact before resuming.'
+            exit 1
+          fi
+      - name: Poll
+        id: poll
+        timeout-minutes: 22
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL: ${{ secrets.SLACK_CHANNEL }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          GOG_KEYRING_BACKEND: file
+          GOG_KEYRING_PASSWORD: ${{ secrets.GOG_KEYRING_PASSWORD }}
+          GOG_ACCOUNT: ${{ secrets.GOG_ACCOUNT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          WATCH_GMAIL: ${{ vars.WATCH_GMAIL || '0' }}
+          WATCH_CALENDAR: ${{ vars.WATCH_CALENDAR || '0' }}
+        run: |
+          test -n "$SLACK_CHANNEL"
+          jarvis-daemon --once --cloud
+      - name: Encrypt checkpoint
+        id: save
+        if: always() && steps.poll.outcome != 'skipped'
+        env:
+          PASS: ${{ secrets.STATE_PASSWORD }}
+        run: |
+          tar cf checkpoint.tar state/processed.json state/budget.json
+          printf '%s\n' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o state.gpg checkpoint.tar
+      - uses: actions/cache/save@v4
+        if: always() && steps.save.outcome == 'success'
+        with:
+          path: state.gpg
+          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.save.outcome == 'success'
+        with:
+          name: jarvis-${{ github.run_id }}-${{ github.run_attempt }}
+          path: state.gpg
+          retention-days: 7

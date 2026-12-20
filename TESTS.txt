@@ -1,36 +1,23 @@
-/tmp/v/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+/workspace/1/.venv/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
 The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
 
   warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
 ........................................................................ [ 16%]
 ........................................................................ [ 33%]
 ........................................................................ [ 50%]
-........................................................................ [ 67%]
-........................................................................ [ 84%]
-.................................................................        [100%]
+........................................................................ [ 66%]
+........................................................................ [ 83%]
+........................................................................ [100%]
 =============================== warnings summary ===============================
-../../tmp/v/lib/python3.12/site-packages/fastapi/testclient.py:1
-  /tmp/v/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+../../workspace/1/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1
+  /workspace/1/.venv/lib/python3.12/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
     from starlette.testclient import TestClient as TestClient  # noqa
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-425 passed, 1 warning in 17.95s
+432 passed, 1 warning in 24.23s
 All checks passed!
-✔ exports the full dobby-os ledger API (1.274357ms)
-✔ stateStage ranks the full status vocabulary and leaves unknown states unranked (0.882306ms)
-✔ isDowngrade treats lower tiers and unranked states over progress as regressions (0.460532ms)
-✔ planLedger plans forward transitions and skips unchanged values (1.581382ms)
-✔ planLedger accepts unranked states over planned rows but not over provisional or done rows (0.638415ms)
-✔ allowDowngrade is the only way to write an older state (0.262789ms)
-✔ planLedger applies several patches and appends a new ID after the last non-empty row (0.454373ms)
-✔ numeric cells compare strictly and only strings or finite numbers are accepted (0.708169ms)
-✔ planLedger fails closed on headers, duplicate grid IDs and invalid patches (0.958059ms)
-✔ syncWith defaults to a dry run and only writes when dryRun is false (1.368306ms)
-ℹ tests 10
-ℹ suites 0
-ℹ pass 10
-ℹ fail 0
-ℹ cancelled 0
-ℹ skipped 0
-ℹ todo 0
-ℹ duration_ms 122.00573
+
+Docker build and container dry-run (--cloud)
+cloud ['groq-free', 'groq-free']
+PASS — 2 polls / 3 debates / 1 ad filtered / 1 status / 1 night briefing
+actionlint passed

@@ -13,7 +13,7 @@ async def ollama_health(transport=None):
         async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=2) as client:
             response = await client.get(OLLAMA.base_url.removesuffix("/v1") + "/api/tags")
             models = response.raise_for_status().json()["models"]
-            if isinstance(models, list):
+            if isinstance(models, list) and models:
                 return f"정상 ({len(models)}개 모델)"
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         pass
@@ -31,10 +31,10 @@ def usage(budget):
     )
 
 
-def render(watchers, health, budget, done):
+def render(watchers, health, budget, done, *, mode="local", route="로컬", fallback="없음"):
     flags = " · ".join(f"WATCH_{name}={'ON' if active else 'OFF'}" for name, active in watchers.items())
     recent = " → ".join(escape(key[:100], quote=False) for key in reversed(done[-5:]))
     return (
-        f"*Jarvis 상태*\n{flags}\nOllama · {health}\n{usage(budget)}\n"
+        f"*Jarvis 상태*\n모드 · {mode} / {route} · 폴백 · {fallback}\n{flags}\nOllama · {health}\n{usage(budget)}\n"
         f"processed.json · 누적 {len(done):,}건\n최근 처리 (최신순) · {recent or '없음'}"
     )

@@ -469,3 +469,11 @@ class PricingTable:
     @property
     def unpriced_models(self) -> tuple[str, ...]:
         return tuple(sorted(self._unpriced))
+
+
+def execution_mode(env):
+    """Keep existing installations local until cloud processing is opted into."""
+    mode = env.get("EXECUTION_MODE", "local").strip().lower()
+    if mode not in {"local", "hybrid", "cloud"}:
+        raise ValueError("EXECUTION_MODE must be local, hybrid or cloud")
+    return mode
