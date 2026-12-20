@@ -240,12 +240,11 @@ async def test_engine_uses_the_debate_id_it_was_given():
 
 def test_sse_stream_honours_last_event_id():
     """서버 계약: id 필드를 붙이고, Last-Event-ID 이후만 보냅니다."""
-    import httpx
     from fastapi.testclient import TestClient
 
     from debate import api
 
-    with TestClient(api.app) as client:
+    with TestClient(api.app, base_url="http://127.0.0.1:8000") as client:
         r = client.post("/debates", json={
             "topic": "T",
             "participants": [{"provider": "fake", "model": "fa"},

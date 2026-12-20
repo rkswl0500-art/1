@@ -14,11 +14,11 @@ from typing import Sequence
 
 from .config import PricingTable
 from .models import (
-    DEBATE_RULES, build_header,  # 재수출: 기존 import 경로 유지
+    DEBATE_RULES, build_header,  # noqa: F401 — 재수출: 기존 import 경로 유지
     AgentSpec, AnonUtterance, ChatRequest, ContextPack, Issue, Message,
     Usage, Utterance,
 )
-from .provider import ChatProvider, ProviderError
+from .provider import ChatProvider
 
 #: 모든 참가자에게 공통으로 붙는 규칙. 마지막 항목이 익명화의 1차 방어선입니다
 #: (2차는 슬라이스 2 의 Anonymizer.scrub). 문체 기반 추정까지는 못 막습니다.
@@ -59,16 +59,6 @@ def split_provider_model(raw: str, default_provider: str) -> tuple[str, str]:
     if not sep:
         return default_provider, head
     return (head or default_provider), tail
-
-def _make_fake(body: CreateDebate) -> FakeProvider:
-    from .provider import FakeBehavior
-
-    lat = body.fake_latency_ms or {}
-    return FakeProvider({m: FakeBehavior(latency_ms=ms) for m, ms in lat.items()})
-
-
-
-
 
 
 class Agent:

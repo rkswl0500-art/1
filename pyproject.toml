@@ -8,6 +8,9 @@ dependencies = [
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
     "PyYAML>=6.0",
+    # config.load_provider_slots 가 직접 import 합니다. pydantic-settings 를
+    # 거쳐 들어오긴 하지만, 그건 우연이지 우리 의존성이 아닙니다.
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -28,3 +31,17 @@ packages = ["src/debate"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+# 린트는 **버그를 잡는 규칙만** 켭니다. 스타일 규칙까지 켜면 기존 코드가
+# 수백 건 걸려서 게이트가 무의미해집니다(실측: 기본 규칙 74건, E9/F 19건).
+#   E9  문법 오류
+#   F   pyflakes — 미정의 이름(F821)·중복 인자·미사용 import
+# F821 은 실제로 잡을 값이 있었습니다: agent.py 에 호출 불가능한 데드코드
+# (_make_fake)가 남아 있었고, `from __future__ import annotations` 때문에
+# import 시점에는 조용했습니다.
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F"]

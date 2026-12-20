@@ -20,7 +20,7 @@ from typing import Any
 from .agent import Agent, Anonymizer, Moderator
 from .config import PricingTable, Settings
 from .context import ContextBuilder
-from .cost import CostEstimate, CostMeter, Estimator
+from .cost import CostEstimate, CostMeter
 from .engine import DebateEngine
 from .judge import (
     Judge, Verdict, family_note, score_contradictions, truncation_advice,

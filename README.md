@@ -759,6 +759,37 @@ for r in c.execute("select purpose, count(*), sum(in_tok), sum(out_tok)"
 재개(resume)는 지원하지 않습니다. 사후 기록만 필요하다는 결정에 따라 체크포인트
 없이 완료 시점에 한 번 씁니다.
 
+### 내보내기 — `debate export`
+
+끝난 토론을 다시 읽거나 다른 도구로 넘기려면 `export` 를 씁니다. **LLM 호출도,
+DB 쓰기도 없습니다**(`mode=ro` 로 엽니다).
+
+```bash
+python -m debate.cli export d_8ca5f6                     # md (기본)
+python -m debate.cli export d_8ca5f6 --out report.md     # 파일로
+python -m debate.cli export d_8ca5f6 --format json       # 구조화 (발언 전문 포함)
+python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-20261209-01
+```
+
+| 형식 | 내용 |
+|---|---|
+| `md` | 승자·차이·결론, 쟁점별 점수, 루브릭 합계, 참가자별 R1 입론과 마지막 라운드, 라운드 지표, 경고 |
+| `dopi-done` | DOBBY OS `dopi-bridge.cjs` 가 파싱하는 `[DOPI-DONE]` 블록. Slack 발송은 하지 않습니다 |
+| `json` | 위 전부 + 발언 전문·비용. 다른 도구가 읽는 형식 |
+
+`dopi-done` 은 **브리지의 실제 파서**를 기준으로 맞춰져 있습니다. 필드 이름이
+`README` 규약 문구와 다른 부분이 하나 있습니다:
+
+- 결과 줄은 `• 결과:` 입니다. 브리지의 별칭표(`FIELD_ALIASES`)가 `결과`·`산출물`·
+  `완료내용`·`회신` 만 `result` 로 보기 때문에, `• 결과 요약:` 으로 쓰면
+  `missing_result` 로 **무효**가 됩니다.
+- `• 증거:` 는 별칭표에 없는 줄이라 브리지가 `extras` 로 담고 무시합니다.
+  원장 패치에는 영향이 없고, 기록을 읽는 사람에게만 의미가 있습니다.
+- `--task-id` 는 브리지의 업무 ID 정규식(`^[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+){1,6}$`)
+  으로 **보내기 전에** 검증합니다. 기본값은 `DEBATE-<토론ID 꼬리>`.
+- `--status` 기본값은 `잠정 산출물 · 증거 대조 대기`(브리지 기본값과 같음). 원장
+  어휘가 아닌 값은 막지 않고 경고만 합니다 — 브리지도 경고만 하기 때문입니다.
+
 ## 웹 UI
 
 ```
@@ -1118,11 +1149,52 @@ fake 토론을 판정까지 끝낸 상태에서 측정했습니다. **가로 오
 `지시 보내고 진행`, `지시 없이 바로 진행`, 지시 입력창. `fake 모드` 체크박스 같은
 설정 요소까지 키우면 폰에서 설정 패널이 한 화면을 넘어갑니다.
 
+## 로컬 서버 보안 — Host/Origin 가드
+
+이 서버는 `127.0.0.1` 에 바인드되지만 **`.env` 를 쓰는** 엔드포인트
+(`PUT /config/providers`)를 열어 둡니다. 그런데 루프백 바인드와 클라이언트 주소
+검사(`_require_local`)만으로는 **DNS 리바인딩**을 막지 못합니다.
+
+1. 공격자 페이지가 `evil.example` 을 `127.0.0.1` 로 풀리게 합니다.
+2. 브라우저는 `http://evil.example:8000` 을 **자기 출처**로 보고 JSON PUT 을 보냅니다.
+3. 서버가 보는 클라이언트 주소는 `127.0.0.1` 이므로 `_require_local` 이 통과합니다.
+4. `base_url` 만 공격자 주소로 바꿔 저장하면, **키는 비워 보내므로 기존 키가
+   유지되고**, 다음 토론부터 그 키가 공격자 서버로 나갑니다.
+
+실측(수정 전): `Host: evil.example` 로 `GET /config/providers` 가 **200** 으로
+응답했습니다.
+
+그래서 요청의 **이름**을 봅니다(`api._host_origin_guard`).
+
+| 요청 | 결과 |
+|---|---|
+| `Host` 가 IP 리터럴 (`127.0.0.1:8000`, `192.168.0.10`, `[::1]`) | 통과 — 리바인딩은 도메인으로만 됩니다 |
+| `Host` 가 `localhost`, `*.ts.net`, 바인드 호스트, `DEBATE_ALLOWED_HOSTS` | 통과 |
+| 그 밖의 이름 | **400** (읽기·쓰기 모두) |
+| 쓰기(POST/PUT) 인데 `Origin` 이 허용 이름이 아님 (`null` 포함) | **403** |
+| 읽기(GET/HEAD) 인데 `Origin` 이 다름 | 통과 — CORS 가 없으니 남의 페이지가 응답을 못 읽습니다 |
+
+```bash
+# tailscale serve 로 폰에서 붙는 구성은 기본값으로 그대로 됩니다
+# 다른 이름(예: 공유기 DDNS)으로 붙으려면
+DEBATE_ALLOWED_HOSTS=debate.home.lan,*.example.test python -m debate.cli serve
+```
+
+이 가드는 **이름으로 오는 접근**만 끊습니다. `DEBATE_HOST=0.0.0.0` 으로 띄우면
+같은 네트워크의 누구든 `/debates` 로 당신의 쿼터를 태울 수 있고, 그건 여전히
+바인드 주소를 고른 사람의 책임입니다(기동 시 경고가 나옵니다).
+
 ## 테스트
 
 ```bash
-python -m pytest tests/ -q
+python -m pytest tests/ -q          # 289건, 약 9초, 키 불필요
+ruff check src tests                # E9/F 만 (문법·미정의 이름·미사용 import)
 ```
+
+CI 는 `.github/workflows/ci.yml` 이 담당합니다 — Python 3.11/3.12/3.13 에서
+테스트, `fake` 모드 CLI 스모크(토론 → 쟁점 → 판정, 저장 생략), 린트. **비밀값이
+필요 없습니다.** fake 모드가 1급 실행 모드라 판정까지 결정론적으로 돌기 때문에
+API 키 없이 실제 코드 경로가 검증됩니다.
 
 ## 종료 코드
 

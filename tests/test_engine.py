@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import time
 
-import pytest
 
 from debate.agent import DEBATE_RULES, Agent, Anonymizer, Moderator, build_header
 from debate.context import ContextBuilder
