@@ -387,27 +387,65 @@ wall 3,501ms | sum(ok=2) 3,302ms | max 1,801ms | failed=1 | waves 1
 ## 실제 프로바이더 붙이기
 
 ```bash
-cp .env.example .env      # PowerShell: copy .env.example .env
-                          # 슬롯 3개(openai / groq / openrouter)에 키를 채우세요
+cp .env.example .env      # 슬롯 3개가 **무료 팀 프리셋**으로 채워져 있습니다
 ```
+
+### 무료 팀 프리셋 (Gemini + OpenRouter + Groq)
+
+`.env.example` 의 기본값이 무료 팀입니다. 키를 `.env` 에 붙이지 않아도 됩니다 —
+슬롯이 `DEBATE_PROVIDER_n_API_KEY_ENV` 로 **이미 쓰던 환경변수**를 가리킵니다.
+`GEMINI_API_KEY` 를 셸에 export 했든 `.env` 에 적어 두었든 그대로 읽습니다.
+
+```dotenv
+DEBATE_PROVIDER_1_NAME=gemini-free
+DEBATE_PROVIDER_1_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+DEBATE_PROVIDER_1_API_KEY=
+DEBATE_PROVIDER_1_API_KEY_ENV=GEMINI_API_KEY
+
+DEBATE_PROVIDER_2_NAME=openrouter-free
+DEBATE_PROVIDER_2_BASE_URL=https://openrouter.ai/api/v1
+DEBATE_PROVIDER_2_API_KEY_ENV=OPENROUTER_API_KEY
+
+DEBATE_PROVIDER_3_NAME=groq-free
+DEBATE_PROVIDER_3_BASE_URL=https://api.groq.com/openai/v1
+DEBATE_PROVIDER_3_API_KEY_ENV=GROQ_API_KEY
+```
+
+| 슬롯 | base_url | 키 발급 | 무료 모델 예 |
+|---|---|---|---|
+| `gemini-free` | `.../v1beta/openai` | https://aistudio.google.com/apikey | `gemini-3.6-flash`, `gemini-3.5-flash-lite` |
+| `openrouter-free` | `https://openrouter.ai/api/v1` | https://openrouter.ai/keys | `meta-llama/llama-3.3-70b:free` |
+| `groq-free` | `https://api.groq.com/openai/v1` | https://console.groq.com/keys | `openai/gpt-oss-120b` |
+
+`DEBATE_PROVIDER_n_API_KEY` 에 값을 직접 넣으면 환경변수보다 **우선**합니다.
+가리킨 변수가 없으면 키 없는 슬롯이 될 뿐 실행 전에 죽지 않고, 그 키가 필요한
+호출에서 401 로 드러납니다.
+
+웹 UI 의 프로바이더 설정 패널에 **"무료 팀 프리셋 (Gemini + OpenRouter + Groq)"**
+칩이 있습니다. 한 번 누르면 세 슬롯이 한꺼번에 들어가고, 각 슬롯의 *키 환경변수*
+칸이 `GEMINI_API_KEY` 등으로 채워집니다. 저장해도 키 값은 파일에 복사되지 않고
+이름만 남습니다 — 서버가 읽을 때 해석합니다.
 
 게이트웨이 하나를 경유하지 않고 **참가자마다 다른 엔드포인트를 직접 호출**합니다.
 `.env` 의 슬롯에 이름을 붙이고, 참가자가 그 이름을 참조합니다:
 
 ```yaml
-# config/participants.yaml
+# config/participants.example.yaml (무료 팀)
 participants:
   - id: p1
-    provider: openai        # → DEBATE_PROVIDER_1_*
-    model: gpt-4o-mini
+    provider: gemini-free        # → DEBATE_PROVIDER_1_*
+    model: gemini-3.6-flash
   - id: p2
-    provider: groq          # → DEBATE_PROVIDER_2_*
-    model: llama-3.3-70b-versatile
+    provider: openrouter-free    # → DEBATE_PROVIDER_2_*
+    model: meta-llama/llama-3.3-70b:free
+  - id: p3
+    provider: groq-free          # → DEBATE_PROVIDER_3_*
+    model: openai/gpt-oss-120b
 ```
 
 ```bash
-python -m debate.cli models --provider openai   # 모델 ID 확인
-python -m debate.cli run --config config/participants.yaml --rounds 1
+python -m debate.cli models --provider gemini-free   # 모델 ID 확인
+python -m debate.cli run --config config/participants.example.yaml --rounds 1
 ```
 
 슬롯은 1..9 까지 스캔합니다. `.env.example` 이 3개를 보여줄 뿐 코드가 3개로
@@ -427,8 +465,10 @@ pip install -e ".[api]"
 python -m uvicorn debate.api:app --host 127.0.0.1 --port 8000
 ```
 
-http://localhost:8000 → **프로바이더 설정** 패널에서 프리셋(gemini / groq /
-openrouter)을 고르고 키만 붙여넣으면 `.env` 가 만들어집니다. 저장 전에
+http://localhost:8000 → **프로바이더 설정** 패널에서 프리셋 — 기본값인
+**무료 팀 (gemini-free / openrouter-free / groq-free)** 또는 유료 `openai` — 을
+고르고 키를 붙여넣으면 `.env` 가 만들어집니다. 무료 팀 칩은 세 슬롯을 한 번에
+넣고 키는 환경변수 이름으로 연결합니다. 저장 전에
 **연결 테스트**로 모델 목록이 실제로 오는지 확인할 수 있습니다.
 
 PowerShell 로 `.env` 를 손으로 만들다 BOM·따옴표·한글 인코딩으로 실패하던 단계를
@@ -734,6 +774,62 @@ Judge 는 참가자 수와 무관하게 **단일 패스**입니다. 대신 `prom
 `finish_reason` 을 기록해서 실제로 잘리는 시점을 관측만 합니다 — 5명에서 잘리는
 게 확인되면 그때 map-reduce 로 가릅니다.
 
+## 합의 수렴 모드 — `--consensus`
+
+기본값은 **대립**(adversarial, 승자를 가림)입니다. `--consensus` 를 주면 토론의
+목적이 승자가 아니라 **받아들일 수 있는 합의안**이 됩니다.
+
+매 라운드가 끝나면 각 참가자가 발언 끝에 붙인 판단 블록을 읽습니다.
+
+```
+[합의 판단] AGREE 또는 COUNTER
+[합의안] ...
+[잔여 이견] ... (없으면 "없음")
+```
+
+- 전원 동의(또는 `--consensus-quorum` 정족수)에 닿으면 **그 라운드에서 끝냅니다.**
+  이미 합의한 안을 다음 라운드에서 서로 공격하게 만들지 않습니다.
+- 판단 블록을 쓰지 않은 참가자는 `unknown` 으로 세고 **동의로 치지 않습니다.**
+  형식을 무시한 모델이 합의를 만들어 내는 것이 이 기능의 가장 나쁜 실패입니다.
+- 최대 라운드까지 미합의면 **최종 절충안**과 남은 이견으로 마감합니다. `--judge`
+  를 주면 그 모델이 절충안을 쓰고(`finisher=judge`), 없으면 사회자 모델이
+  씁니다(`finisher=moderator`).
+- 합의문 작성 호출은 토론 전체에 **한 번**입니다. 라운드마다 부르지 않으므로 무료
+  티어에서 호출 수가 거의 늘지 않습니다. 그 한 번이 429 로 실패하면 표에서
+  기계적으로 정리하고(`finisher=votes`) 경고를 남깁니다 — 토론 기록은 잃지
+  않습니다.
+
+```bash
+python -m debate.cli run --consensus --rounds 4 \
+  --topic "원격근무는 팀 생산성을 높이는가" \
+  --agent "gemini-free/gemini-3.6-flash | 찬성" \
+  --agent "openrouter-free/meta-llama/llama-3.3-70b:free | 반대"
+
+# 3명 중 2명이면 마감 (소수 이견은 남깁니다)
+python -m debate.cli run --consensus --consensus-quorum 0.66 ...
+```
+
+API 는 `POST /debates` 에 `"mode": "consensus"`, `"consensus_quorum": 1.0` 을
+실어 보냅니다. 웹 UI 에는 `방식` 선택과 `합의 정족수` 칸이 있고, 합의 결과는
+`합의 결과` 패널에 그려집니다.
+
+SSE 이벤트:
+
+| type | 내용 |
+|---|---|
+| `consensus_check` | 라운드별 판정 — `agree / counter / unknown / total / needed / threshold / reached` 와 참가자별 표 |
+| `consensus_reached` | 합의로 조기 종료. `summary`, `agreed_points`, `remaining_dissents`, `finisher` |
+| `debate_completed` | 미합의로 끝난 경우 `consensus` 에 절충안이 함께 실립니다 |
+
+`consensus_reached` 는 **도달했을 때만** 나갑니다. 이름이 '도달'인데 미도달
+결과를 실으면 화면이 거짓말을 하므로, 절충안은 `debate_completed` 로 갑니다.
+
+합의 모드에서는 **승자 채점을 하지 않습니다.** 결과가 판정이 아니라 합의안이기
+때문입니다(`--judge` 는 절충안 작성자로 쓰입니다). 저장은 `consensus` 표에
+`reached · round_no · summary · agreed_points · remaining_dissents ·
+finisher · finisher_model · votes` 로 들어가고, `debate export` 세 형식 모두
+이 표를 읽습니다.
+
 ## 저장된 기록 보기
 
 `data/debates.db` (sqlite). `sqlite3` CLI 가 없으면 파이썬으로 보면 됩니다:
@@ -759,6 +855,14 @@ for r in c.execute("select purpose, count(*), sum(in_tok), sum(out_tok)"
 재개(resume)는 지원하지 않습니다. 사후 기록만 필요하다는 결정에 따라 체크포인트
 없이 완료 시점에 한 번 씁니다.
 
+합의 모드로 돌린 토론은 `verdict` 대신 `consensus` 표에 결과가 들어갑니다:
+
+```python
+for r in c.execute("select reached, round_no, summary, finisher from consensus"):
+    print(tuple(r))
+print(c.execute("select agreed_points, remaining_dissents from consensus").fetchall())
+```
+
 ### 내보내기 — `debate export`
 
 끝난 토론을 다시 읽거나 다른 도구로 넘기려면 `export` 를 씁니다. **LLM 호출도,
@@ -773,9 +877,16 @@ python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-2026120
 
 | 형식 | 내용 |
 |---|---|
-| `md` | 승자·차이·결론, 쟁점별 점수, 루브릭 합계, 참가자별 R1 입론과 마지막 라운드, 라운드 지표, 경고 |
-| `dopi-done` | DOBBY OS `dopi-bridge.cjs` 가 파싱하는 `[DOPI-DONE]` 블록. Slack 발송은 하지 않습니다 |
+| `md` | 승자·차이·결론(또는 **합의 결과**), 쟁점별 점수, 루브릭 합계, 참가자별 R1 입론과 마지막 라운드, 라운드 지표, 경고 |
+| `dopi-done` | DOBBY OS `dopi-bridge.cjs` 가 파싱하는 `[DOPI-DONE]` 블록. Slack 발송은 하지 않습니다 — 게시까지 하려면 `debate slack-run --post` |
 | `json` | 위 전부 + 발언 전문·비용. 다른 도구가 읽는 형식 |
+
+합의 모드 기록은 `verdict` 대신 `consensus` 표에서 읽습니다. md 는 "합의 결과"
+절에 합의문·합의된 항목·남은 이견·참가자별 표를 쓰고, `dopi-done` 은
+`합의 도달 — …` 또는 `최대 R3 라운드까지 미합의 — 최종 절충안: …` 으로 한 줄을
+만들며, json 은 `consensus` 키(인계 도구가 쓰는 `consensus_summary` 도 같은
+값으로 함께)를 냅니다. 합의 표가 없는 예전 DB 도 그대로
+열립니다(그때는 `consensus: null`).
 
 `dopi-done` 은 **브리지의 실제 파서**를 기준으로 맞춰져 있습니다. 필드 이름이
 `README` 규약 문구와 다른 부분이 하나 있습니다:
@@ -790,6 +901,121 @@ python -m debate.cli export d_8ca5f6 --format dopi-done --task-id DEBATE-2026120
 - `--status` 기본값은 `잠정 산출물 · 증거 대조 대기`(브리지 기본값과 같음). 원장
   어휘가 아닌 값은 막지 않고 경고만 합니다 — 브리지도 경고만 하기 때문입니다.
 
+## Slack 안건 자동 브리지 — `debate slack-run`
+
+채널에 `[안건] …` 이라고 한 줄 쓰면, 그 안건으로 **합의 수렴 토론**을 돌려 결과를
+그 메시지의 **스레드**에 답합니다. 사람이 읽는 요약과, DOBBY OS 업무 원장으로
+넘길 `[DOPI-DONE]` 블록(옵션)이 한 메시지에 들어갑니다.
+
+```bash
+# 1) 파일 입력 · 토큰 없이 리허설 (가장 먼저 이걸로 확인)
+python -m debate.cli slack-run \
+  --input config/slack_agendas.example.json --fake --fake-latency 1 \
+  --emit-dopi-done --db data/debates.db
+
+# 2) 실모델로, 게시는 하지 않고 회신문만 확인
+python -m debate.cli slack-run --channel C0CPX0X7BAL --limit 50
+
+# 3) 실제로 스레드에 게시 + 원장 블록
+python -m debate.cli slack-run --channel C0CPX0X7BAL --post --emit-dopi-done
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `--input JSON` | Slack 메시지 JSON 파일(`-` 는 표준입력). 배열, `{"messages": [...]}`, `conversations.history` 응답 셋 다 받습니다. 토큰 불필요 |
+| `--channel ID` | `SLACK_BOT_TOKEN` 으로 그 채널의 최근 메시지를 읽습니다 (`--limit`, `--oldest`) |
+| `--post` | `chat.postMessage` 로 안건 메시지의 스레드에 게시. **없으면 dry-run** |
+| `--fake` / `--fake-latency` | 실호출 없이 결정론적 fake 로 리허설. 로스터가 없으면 무료 프리셋 모델 이름 셋을 씁니다 |
+| `--rounds` / `--quorum` | 라운드 상한(기본 3) / 합의 정족수(기본 1.0 = 전원) |
+| `--config` / `--agent` | 참가자 로스터. 기본은 `config/participants.yaml` |
+| `--emit-dopi-done` | `[DOPI-DONE]` 블록을 회신문 끝에 붙입니다 (`--task-id`, `--status`) |
+| `--retry-failed` | 이전에 실패로 기록된 안건만 다시 실행 |
+| `--max-agendas` | 한 실행에서 처리할 안건 수 상한(기본 5). 남은 건 다음 실행 몫 |
+| `--out JSON` | 만든 회신 페이로드를 파일로 저장 |
+
+### 안건으로 인정하는 것
+
+`[안건]` 또는 `[DEBATE]` 가 **문장 첫머리**에 와야 합니다. 본문 중간에 스친 단어는
+안건이 아닙니다 — 대화가 통째로 토론 주제가 되면 안 되기 때문입니다. Slack 글쓰기에
+흔한 앞 장식(`*[안건]*`, `> [안건]`, `<@U…> [안건]`, `[안건]:`)은 건너뜁니다.
+표식만 있고 내용이 없으면 안건이 아닙니다.
+
+### 두 번 돌지 않습니다
+
+`slack_agendas` 표(`data/debates.db`)에 `(channel_id, message_ts)` 를 기본키로
+두고, 토론을 **시작하기 전에** `running` 으로 선점합니다. 끝난 뒤에 기록하면 그
+사이에 죽었을 때 같은 안건으로 또 돌고 스레드에 답이 두 번 달립니다.
+
+| status | 다음 실행에서 |
+|---|---|
+| `running` | 건너뜁니다 (도중에 멈춘 흔적 — 장부를 보고 정리해야 합니다) |
+| `dry_run` / `posted` | 건너뜁니다 |
+| `failed` | 건너뜁니다. `--retry-failed` 를 주면 다시 잡습니다 |
+
+```python
+import sqlite3
+c = sqlite3.connect("data/debates.db"); c.row_factory = sqlite3.Row
+for r in c.execute("select message_ts, status, debate_id, note from slack_agendas"
+                   " order by created_at"):
+    print(dict(r))
+```
+
+### 회신문의 모양
+
+```
+*[AI 합의 토론] 2027 후쿠오카 료칸 캐리어 처리 방식 결정*
+합의 도달 · R2 · 동의 3/3 · 정리 moderator (`gemini-3.6-flash`)
+• 합의문 — …
+• 합의된 항목
+    ◦ …
+*참가자별 표*
+• 참가자 A (`gemini-free/gemini-3.6-flash`) — 동의
+    ↳ 합의안 — …
+
+[DOPI-DONE] AI Debate Room 판정 리포트 — …
+• 업무 ID: DEBATE-9c602e
+• 상태: 잠정 산출물 · 증거 대조 대기
+• 결과: 「…」 합의 도달 — … · R2 · 동의 3/3 · 토론 ID d_9c602e
+• 증거: 토론 ID d_9c602e · 라운드 2 · 발언 6건 · 합의 도달 R2
+```
+
+사람용 요약은 **콜론이 아니라 줄표(—)** 로 씁니다. `dopi-bridge.cjs` 의
+`parseFields` 는 메시지의 **모든 줄**에서 `이름: 값` 을 읽으므로, 요약에
+`• 상태: 합의 도달` 한 줄만 있어도 뒤의 `• 상태: 잠정 산출물 …` 과 합쳐져 원장에
+`합의 도달 잠정 산출물 …` 이 들어갑니다. 그래서 요약을 이렇게 쓰고 테스트가
+지킵니다(`test_human_lines_do_not_look_like_ledger_fields`,
+`test_whole_message_parses_with_only_the_intended_fields`).
+
+`[DOPI-DONE]` 블록은 `debate export --format dopi-done` 과 **같은 함수**가 만듭니다.
+길이 제한에 걸리면 줄어드는 쪽은 요약이고, 블록은 절대 잘리지 않습니다 — 잘린
+블록은 원장에서 무효이기 때문입니다. 업무 ID는 기본 `DEBATE-<토론 ID 꼬리>` 이고
+(`d_9c602e` → `DEBATE-9c602e`), 브리지의 정규식으로 보내기 전에 검증합니다.
+
+회신문은 `[AI 합의 토론]` 으로 시작합니다. `[안건]` 으로 시작하면 다음 실행이 자기
+회신을 새 안건으로 읽습니다.
+
+### Slack 봇 준비
+
+1. Slack 앱에 **Bot Token Scopes** `channels:history`(공개 채널 읽기),
+   `chat:write`(게시)를 넣습니다. 비공개 채널이면 `groups:history`.
+2. 워크스페이스에 설치하고 `xoxb-…` 토큰을 `.env` 의 `SLACK_BOT_TOKEN` 에 넣습니다.
+3. 봇을 채널에 초대합니다 — `/invite @봇` (`not_in_channel` 이 나면 이 단계입니다).
+
+권한이 모자라면 `missing_scope`, 토큰이 틀리면 `invalid_auth` 로 **이유를 문장으로**
+알려 줍니다. 토큰은 로그·예외 메시지에 찍지 않습니다.
+
+### DOBBY OS 와 이어 붙이기
+
+`--emit-dopi-done` 이 만드는 블록은 `dobby-os/dopi-bridge.cjs` 가 그대로 파싱합니다.
+실제 파싱을 손으로 확인하려면 (Node 가 있는 쪽에서):
+
+```bash
+printf '%s' '{"messages":[{"channel":"C0CPX0X7BAL","ts":"1.1","text":"<회신문 붙여넣기>"}]}' \
+  | node dopi-bridge.cjs
+```
+
+`"ok": true` 와 `patches` 안의 `업무 ID` 가 나오면 원장에 쓸 수 있는 회신입니다.
+
 ## 웹 UI
 
 ```
@@ -799,6 +1025,11 @@ python -m uvicorn debate.api:app --port 8000   # 동등하지만 DEBATE_HOST 는
 ```
 
 http://localhost:8000 — 단일 HTML, 빌드 도구 없음.
+
+상단의 **방식**에서 `대립 — 승자 판정` / `합의 — 합의안 도출` 을 고릅니다. 합의
+모드에서는 `합의 정족수`(1.0 = 전원)가 함께 보이고, 결과는 판정 패널 대신
+**합의 결과** 패널(합의문·합의된 항목·남은 이견·참가자별 표)에 그려집니다.
+대립 모드에서는 그 칸이 비활성됩니다 — 쓰이지 않는 값을 보여주지 않습니다.
 
 다른 기기에서 열려면 [다른 기기에서 쓰기 (Tailscale)](#다른-기기에서-쓰기-tailscale) 을 보십시오.
 
@@ -1187,7 +1418,7 @@ DEBATE_ALLOWED_HOSTS=debate.home.lan,*.example.test python -m debate.cli serve
 ## 테스트
 
 ```bash
-python -m pytest tests/ -q          # 289건, 약 9초, 키 불필요
+python -m pytest tests/ -q          # 355건, 약 10초, 키 불필요
 ruff check src tests                # E9/F 만 (문법·미정의 이름·미사용 import)
 ```
 

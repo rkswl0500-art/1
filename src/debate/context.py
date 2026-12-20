@@ -33,12 +33,13 @@ class ContextBuilder:
             )
 
         return ContextPack(
-            header=build_header(spec, state.topic),
+            header=build_header(spec, state.topic, state.mode),
             round_no=state.round_no,
             issues=state.issues,
             prior_digest=state.prior_digest,
             last_round=last_anon,
             directives=self._scrub_directives(state.directives),
+            consensus=state.mode == "consensus",
         )
 
     def _scrub_directives(self, directives: tuple[Directive, ...]) -> tuple[Directive, ...]:

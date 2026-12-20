@@ -173,6 +173,18 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}
       <div style="width:90px">
         <label>라운드</label><input id="rounds" type="number" value="3" min="1" max="10">
       </div>
+      <div style="width:160px">
+        <label>방식</label>
+        <select id="mode">
+          <option value="adversarial">대립 — 승자 판정</option>
+          <option value="consensus">합의 — 합의안 도출</option>
+        </select>
+      </div>
+      <div style="width:120px" id="quorum-wrap">
+        <label>합의 정족수</label>
+        <input id="quorum" type="number" value="1.0" min="0.5" max="1" step="0.05"
+               title="1.0 = 전원 합의. 낮추면 소수 이견을 남긴 채 마감합니다.">
+      </div>
       <div style="width:150px">
         <label>개입 대기(초)</label><input id="gatesec" type="number" value="300" min="0" max="1800">
       </div>
@@ -243,6 +255,11 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}
     <strong>판정</strong><div id="verdict"></div>
   </div>
 
+  <!-- 합의 모드: 판정 대신 이 패널이 결과입니다 -->
+  <div class="panel" id="consensus-panel" style="display:none">
+    <strong>합의 결과</strong><div id="consensus"></div>
+  </div>
+
   <div class="panel"><strong style="font-size:12px;color:var(--muted)">이벤트 로그</strong>
     <div id="log"></div></div>
 </div>
@@ -275,13 +292,23 @@ async function cfgLoad(){
   cfgPresets = j.presets;
   $('cfg-path').textContent = `.env: ${j.env_path}${j.env_exists ? '' : ' (아직 없음 — 저장하면 생성됩니다)'}`;
   $('cfg-presets').innerHTML = cfgPresets
-    .map((p,i)=>`<button class="chip" data-preset="${i}">${p.name}</button>`).join(' ');
+    .map((p,i)=>`<button class="chip" data-preset="${i}">${esc(p.label || p.name)}</button>`).join(' ');
   $('cfg-presets').querySelectorAll('[data-preset]').forEach(b => b.onclick = () => {
     const p = cfgPresets[+b.dataset.preset];
-    cfgSlots.push({name:p.name, base_url:p.base_url, api_key:'', key_masked:'', has_key:false});
+    // 묶음(free-team)은 슬롯 세 개를 한 번에 넣습니다. 묶음 이름을 슬롯 이름으로
+    // 넣으면 base_url 이 빈 슬롯이 생겨 저장할 수 없습니다.
+    const entries = p.bundle ? (p.slots || []) : [p];
+    entries.forEach(s => addPresetSlot(s));
     cfgRender();
   });
   cfgRender();
+}
+
+function addPresetSlot(p){
+  if(cfgSlots.some(s => s.name === p.name)) return;   // 이미 있으면 건너뜁니다
+  cfgSlots.push({name:p.name, base_url:p.base_url, api_key:'', key_masked:'',
+                 has_key:false, api_key_env:p.api_key_env || '',
+                 reasoning:'auto'});
 }
 
 function cfgRender(){
@@ -296,8 +323,11 @@ function cfgRender(){
             ? `<span class="mask">현재: ${s.key_masked}</span> — 비우면 유지`
             : '<span class="mask">미설정</span>'}</label>
           <input data-i="${i}" data-k="api_key" type="password"
-                 placeholder="${s.has_key ? '변경할 때만 입력' : '키 붙여넣기'}"
+                 placeholder="${s.has_key ? '변경할 때만 입력' : '키 붙여넣기 또는 비워 두고 환경변수 사용'}"
                  value="${s.api_key}"></div>
+        <div class="f"><label title="키를 이 환경변수에서 읽습니다. 슬롯 키가 있으면 그쪽이 이깁니다.">키 환경변수</label>
+          <input data-i="${i}" data-k="api_key_env" value="${s.api_key_env || ''}"
+                 placeholder="예: GEMINI_API_KEY"></div>
         <div class="f"><label title="심판 호출에 reasoning_effort 를 실어 보낼지">사고 수준 전송</label>
           <select data-i="${i}" data-k="reasoning">
             ${[['auto','자동 (지원 모델만)'],['on','항상'],['off','안 함 (모델 기본값)']]
@@ -324,7 +354,8 @@ function cfgRender(){
     out.textContent = '연결 확인 중…';
     try{
       const j = await post('/config/providers/test',
-        {name:s.name, base_url:s.base_url, api_key:s.api_key});
+        {name:s.name, base_url:s.base_url, api_key:s.api_key,
+         api_key_env:s.api_key_env || ''});
       out.innerHTML = j.ok
         ? `<span class="ok">연결됨 · 모델 ${j.count}개</span>` +
           `${j.used_stored_key ? ' (저장된 키 사용)' : ''}<br>` +
@@ -351,6 +382,7 @@ $('cfg-save') && ($('cfg-save').onclick = async () => {
       method:'PUT', headers:{'content-type':'application/json'},
       body: JSON.stringify({slots: cfgSlots.map(s =>
         ({name:s.name, base_url:s.base_url, api_key:s.api_key,
+          api_key_env:s.api_key_env || '',
           reasoning:s.reasoning || 'auto'}))}),
     });
     const j = await r.json();
@@ -472,6 +504,15 @@ function handle(ev){
       ev.issues.forEach(i => issueTitles[i.id] = i.title);
       $('issues').innerHTML = ev.issues.map(i=>`<li>${esc(i.title)}</li>`).join('');
       break;
+    case 'consensus_check':
+      showConsensusCheck(ev); break;
+    case 'consensus_reached':
+      showConsensus(ev); break;
+    case 'debate_completed':
+      // 합의 모드에서 미합의로 끝나면 consensus_reached 가 나가지 않습니다
+      // (이름이 '도달'인데 미도달을 실으면 거짓말이 됩니다). 절출안은 여기로 옵니다.
+      if(ev.consensus) showConsensus(ev.consensus);
+      break;
     case 'awaiting_directive':
       $('status-line').textContent = `제${ev.round_no}라운드 시작 전 — 지시 대기 중`;
       openGate(ev.round_no, ev.timeout_s); break;
@@ -538,6 +579,46 @@ function openGate(round, timeout){
   }, 200);
 }
 function closeGate(){ $('gate').classList.remove('on'); clearInterval(gateTick); }
+
+// ── 합의 모드 표시 ────────────────────────────────────────────────────────
+// 라운드가 끝날 때마다 한 줄씩 남깁니다. 왜 조기 종료됐는지(또는 왜 안 됐는지)가
+// 이 숫자들에 있으므로, 숫자를 숨기면 화면이 결과만 보여주는 블랙박스가 됩니다.
+function showConsensusCheck(ev){
+  const line = document.getElementById('rm'+ev.round_no);
+  const extra = ` · 합의 동의 ${ev.agree}/${ev.total}` +
+    (ev.unknown ? ` (판단 불명 ${ev.unknown})` : '') +
+    (ev.reached ? ' → 합의' : '');
+  if(line) line.textContent += extra;
+  else log(`R${ev.round_no} 합의 동의 ${ev.agree}/${ev.total}`);
+  if(ev.reached) $('status-line').textContent = `R${ev.round_no} 합의 도달 — 조기 종료`;
+}
+
+function showConsensus(c){
+  $('consensus-panel').style.display = 'block';
+  const state = c.reached
+    ? '<span class="ok">합의 도달</span>'
+    : '<span class="warn-t">미합의 — 최종 절충안</span>';
+  const who = esc(c.finisher || 'votes') +
+    (c.finisher_model ? ` (${esc(c.finisher_model)})` : '');
+  let h = `<div style="margin:6px 0"><strong>${state}</strong>` +
+    ` · R${c.round_no} · 정리 ${who}</div>` +
+    `<div style="margin:6px 0"><strong>합의문:</strong> ${esc(c.summary)}</div>`;
+  if((c.agreed_points || []).length)
+    h += `<div class="note"><strong>합의된 항목</strong>` +
+      c.agreed_points.map(x=>`<div>· ${esc(x)}</div>`).join('') + `</div>`;
+  if((c.remaining_dissents || []).length)
+    h += `<div class="note"><strong>남은 이견</strong>` +
+      c.remaining_dissents.map(x=>`<div>· ${esc(x)}</div>`).join('') + `</div>`;
+  if((c.votes || []).length)
+    h += `<table><tr><th>참가자</th><th>판단</th><th>합의안</th><th>잔여 이견</th></tr>` +
+      c.votes.map(v=>`<tr><td>${esc(v.label)}</td><td>${esc(v.stance)}</td>` +
+        `<td>${esc(v.proposal || '—')}</td><td>${esc(v.dissent || '—')}</td></tr>`).join('') +
+      `</table>`;
+  if(!c.reached)
+    h += `<div class="warn">전원 합의 없이 라운드 상한에서 마감했습니다 — ` +
+      `남은 이견을 결과와 함께 읽으십시오.</div>`;
+  $('consensus').innerHTML = h;
+}
 
 // 판정은 사고형 모델이면 몇 분 걸립니다. debate_completed 뒤로 화면이 조용하면
 // 멈춘 건지 도는 건지 구분되지 않으므로 경과 시간을 계속 돌립니다.
@@ -861,6 +942,9 @@ document.querySelectorAll('.chip[data-fill]').forEach(btn => btn.onclick = () =>
   renderRows(); renderJudge();
 });
 
+$('mode').onchange = () => { $('quorum').disabled = $('mode').value !== 'consensus'; };
+$('quorum').disabled = true;          // 대립 모드에서는 쓰이지 않습니다
+
 $('btn-create').onclick = async () => {
   $('setup-msg').textContent = '견적 계산 중…';
   try{
@@ -876,12 +960,15 @@ $('btn-create').onclick = async () => {
       topic:$('topic').value, participants:agents, rounds:+$('rounds').value,
       judge: $('judge').value.trim() || null, use_fake: $('usefake').checked,
       gate_timeout_s: +$('gatesec').value,
+      mode: $('mode').value, consensus_quorum: +$('quorum').value,
     });
     debateId = j.debate_id;
     closeStream(); lastSeq = -1;
     issueTitles = {};
     $('transcript').innerHTML = ''; $('log').textContent = '';
     $('verdict-panel').style.display = 'none';
+    $('consensus-panel').style.display = 'none';
+    $('consensus').innerHTML = '';
     $('issues-panel').style.display = 'none';
     const e = j.estimate;
     $('m-est').innerHTML = `견적: 호출 <strong>${n(e.calls)}</strong>회 ·

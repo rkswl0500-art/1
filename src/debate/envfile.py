@@ -28,7 +28,7 @@ END = "# <<< debate: providers"
 #: 1 부터 다시 매기므로, 구역 밖에 `_1_REASONING` 이 남으면 **다른 슬롯에**
 #: 붙어버립니다.
 _SLOT_LINE = re.compile(
-    r"^\s*DEBATE_PROVIDER_\d+_(NAME|BASE_URL|API_KEY|REASONING)\s*=", re.I)
+    r"^\s*DEBATE_PROVIDER_\d+_(NAME|BASE_URL|API_KEY|API_KEY_ENV|REASONING)\s*=", re.I)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +38,9 @@ class SlotInput:
     api_key: str = ""
     #: reasoning_effort 전송 정책(auto/on/off). 기본값이면 줄을 쓰지 않습니다.
     reasoning: str = "auto"
+    #: API_KEY 가 비었을 때 읽을 환경변수. 무료 프리셋이 GEMINI_API_KEY 같은
+    #: 기존 변수를 그대로 가리키는 데 씁니다.
+    api_key_env: str = ""
 
 
 def mask_key(key: str | None) -> str:
@@ -63,6 +66,8 @@ def render_slots(slots: list[SlotInput]) -> str:
         lines.append(f"DEBATE_PROVIDER_{i}_NAME={slot.name}")
         lines.append(f"DEBATE_PROVIDER_{i}_BASE_URL={slot.base_url}")
         lines.append(f"DEBATE_PROVIDER_{i}_API_KEY={slot.api_key}")
+        if slot.api_key_env:
+            lines.append(f"DEBATE_PROVIDER_{i}_API_KEY_ENV={slot.api_key_env}")
         if slot.reasoning and slot.reasoning != "auto":
             lines.append(f"DEBATE_PROVIDER_{i}_REASONING={slot.reasoning}")
     lines.append(END)
