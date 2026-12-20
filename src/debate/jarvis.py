@@ -15,7 +15,7 @@ from pydantic import SecretStr
 
 from . import briefing, status
 from .budget import Budget, Guard, atomic
-from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings
+from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
 from .models import AgentSpec
 from .provider import FakeBehavior, FakeProvider, MeteredProvider, OpenAICompatProvider, ProviderPool
@@ -95,17 +95,32 @@ class Daemon:
         self.gmail = (gmail_source or gmail.GogGmail()) if enabled(env, "gmail") else None
         self.local_filter = local_filter
         self.filter_model = env.get("GMAIL_MODEL", OLLAMA.models[0])
-        if self.gmail and self.filter_model not in OLLAMA.models:
+        if execution_mode(env) != "cloud" and self.gmail and self.filter_model not in OLLAMA.models:
             raise ValueError("GMAIL_MODEL")
         self.root, self.web, self.ledger, self.fake = root, web, ledger, fake
         self.channel = env.get("SLACK_CHANNEL", "C0CPX0X7BAL")
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
-        self.specs = team(env.get("MODELS", LOCAL))
+        self.mode = execution_mode(env)
+        configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
+        local = [m for m in configured if m.startswith("ollama/")]
+        remote = [m for m in configured if not m.startswith("ollama/")]
+        self.local_team = team(",".join(configured if self.mode == "local" else local) or LOCAL)
+        self.cloud_team = []
+        if self.mode != "local":
+            available = [p for p in FREE_TIER_PRESETS if env.get(p.api_key_env, "").strip()]
+            choices = [m for m in remote if any(m.startswith(p.name + "/") for p in available)]
+            if not choices:
+                choices = [p.name + "/" + p.models[0] for p in available]
+            if choices:
+                self.cloud_team = team(",".join(choices))
+        self.specs = self.cloud_team if self.mode == "cloud" else self.local_team
+        self.health = "미사용"
+        self.fallback = "없음"
         self.slots = {}
         rates = json.loads(env.get("RATES", "{}"))
         if self.gmail:
             rates["ollama/" + self.filter_model] = [0, 0]
-        for spec in self.specs:
+        for spec in self.local_team + self.cloud_team:
             p = PRESETS[spec.provider]
             key = env.get(p.api_key_env)
             if not fake and p != OLLAMA and not key:
@@ -114,6 +129,8 @@ class Daemon:
             model = p.name + "/" + spec.model
             if p == OLLAMA:
                 rates[model] = [0, 0]
+            elif self.mode != "local":
+                rates.setdefault(model, [0, 0])
             a, b = rates[model]
             if not (0 <= float(a) < float("inf") and 0 <= float(b) < float("inf")):
                 raise ValueError("invalid rates")
@@ -136,7 +153,8 @@ class Daemon:
     async def brain(self, ts, job, rows):
         def factory(meter):
             providers = {}
-            for name, slot in self.slots.items():
+            for name in {spec.provider for spec in self.specs}:
+                slot = self.slots[name]
                 inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
                 providers[name] = MeteredProvider(Guard(name, inner, self.budget, ts, rows), meter)
             return ProviderPool(providers)
@@ -169,11 +187,15 @@ class Daemon:
         if job.get("sending"):
             raise RuntimeError("ambiguous post")
         if job.get("notice") == "status":
-            health = "모의 정상" if self.fake else await status.ollama_health()
+            health = self.health
+            if self.mode == "local":
+                health = "모의 정상" if self.fake else await status.ollama_health()
+            route = ", ".join(dict.fromkeys(spec.provider for spec in self.specs)) or "규칙 필터 · 토론 대기"
             flags = dict(SLACK=self.watch_slack, CALENDAR=self.calendar, GMAIL=self.gmail)
-            job["body"] = status.render(flags, health, self.budget, self.state["done"])
+            job["body"] = status.render(flags, health, self.budget, self.state["done"],
+                                        mode=self.mode, route=route, fallback=self.fallback)
         if "body" not in job and not job.get("log"):
-            if self.budget.data["paused"]:
+            if not self.specs or self.budget.data["paused"]:
                 return
             rows = []
             try:
@@ -203,23 +225,39 @@ class Daemon:
         self.save()
 
     async def filter_mail(self, key, mail):
-        inner = self.local_filter
+        if self.specs is self.cloud_team:
+            decision = gmail.rule_label(mail)
+            if decision or not self.specs:
+                return gmail.topic(decision or "DROP", mail)
+            spec = self.specs[0]
+            # Minimize mail data sent to the free provider.
+            mail = {k: mail[k] for k in ("subject", "labels")}
+            name, model = spec.provider, spec.model
+        else:
+            name, model = "ollama", self.filter_model
+        inner = self.local_filter if name == "ollama" or self.fake else None
         if inner is None:
             if self.fake:
                 raise ValueError("mock filter required")
-            inner = OpenAICompatProvider(
+            inner = OpenAICompatProvider(self.slots[name]) if name != "ollama" else OpenAICompatProvider(
                 ProviderSlot("ollama", OLLAMA.base_url, None, "off"),
                 transport=httpx.AsyncHTTPTransport(trust_env=False),
             )
-        guard = Guard("ollama", inner, self.budget, key, self.state.setdefault("filter_logs", []))
+        guard = Guard(name, inner, self.budget, key, self.state.setdefault("filter_logs", []))
         try:
-            return await gmail.classify(guard, self.filter_model, mail)
+            return await gmail.classify(guard, model, mail)
         finally:
             self.save()
-            if self.local_filter is None:
+            if inner is not self.local_filter:
                 await guard.aclose()
 
     async def tick(self, now=None):
+        if self.mode == "hybrid":
+            self.health = "정상 (모의)" if self.fake else await status.ollama_health()
+            self.specs = self.local_team if self.health.startswith("정상") else self.cloud_team
+            self.fallback = "없음" if self.specs is self.local_team else "Ollama 미응답 → 클라우드"
+        if not self.specs:
+            self.fallback = "무료 키 없음 → 규칙 필터"
         now = now.astimezone(calendar.KST) if now else datetime.now(calendar.KST)
         events = []
         mail = ["조회 실패" if self.gmail else "감지 꺼짐"]
@@ -315,6 +353,9 @@ class Demo:
 
 
 async def run(args):
+    if not args.dry_run:
+        load_dotenv(".env", encoding="utf-8-sig")
+    mode = "cloud" if getattr(args, "cloud", False) else execution_mode(os.environ)
     if args.dry_run:
         with tempfile.TemporaryDirectory() as d:
             from .models import ChatResponse, Usage
@@ -345,7 +386,7 @@ async def run(args):
                 Path(d),
                 DemoWeb(),
                 Ledger(Path(d), dry=True),
-                {"OLDEST": "0", "WATCH_CALENDAR": "1", "WATCH_GMAIL": "1", "DAILY_TOKENS": "500000"},
+                {"EXECUTION_MODE": mode, "GROQ_API_KEY": "mock", "OLDEST": "0", "WATCH_CALENDAR": "1", "WATCH_GMAIL": "1", "DAILY_TOKENS": "500000"},
                 True,
                 calendar_source=calendar.MockCalendar([event("나이트", -11, 1), event("회의", 1, 2)]),
                 gmail_source=gmail.MockGmail([dict(id="ad", subject="광고메일"), dict(id="api", subject="API 한도")]),
@@ -363,9 +404,10 @@ async def run(args):
 
             action(job, "1.1", Consensus(True, 1, "조회 요청"), app.channel, {"demo"})
             app.ledger.sync(app.channel, job)
+            print(mode, [spec.provider for spec in app.specs])
             print("PASS — 2 polls / 3 debates / 1 ad filtered / 1 status / 1 night briefing")
         return
-    load_dotenv(".env", encoding="utf-8-sig")
+    Path("state").mkdir(exist_ok=True)
     interval = int(os.getenv("INTERVAL", "300"))
     if not 300 <= interval <= 600:
         raise ValueError("INTERVAL")
@@ -374,7 +416,7 @@ async def run(args):
             raise ValueError("SLACK_BOT_TOKEN")
         web = SlackWeb(os.environ["SLACK_BOT_TOKEN"])
         try:
-            app = Daemon(Path.cwd(), web, Ledger(Path.cwd()), os.environ)
+            app = Daemon(Path.cwd(), web, Ledger(Path.cwd()), dict(os.environ, EXECUTION_MODE=mode))
             while True:
                 try:
                     await app.tick()
@@ -392,6 +434,7 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--once", action="store_true")
     asyncio.run(run(parser.parse_args()))
 
