@@ -1,7 +1,21 @@
+*Jarvis 상태*
+WATCH_SLACK=ON · WATCH_CALENDAR=ON · WATCH_GMAIL=ON
+Ollama · 모의 정상
+오늘 2026-12-21 KST · 사용 0 토큰 / USD 0
+잔여 500,000 토큰 / USD 1
+processed.json · 누적 0건
+최근 처리 (최신순) · 없음
 [TOKEN-LOG]
 ollama/qwen2.5:14b gmail_filter 100+1 tokens USD 0
 ollama/qwen2.5:14b gmail_filter 100+1 tokens USD 0
-  토론 d_0c7bfe · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+*출근 브리핑* · 나이트 12/21 20:00 KST
+향후 24시간 일정
+⚠ 근무 충돌 12/21 20:00~12/21 21:00 회의
+중요 메일
+API 한도
+오늘 2026-12-21 KST · 사용 202 토큰 / USD 0
+잔여 499,798 토큰 / USD 1
+  토론 d_9b1150 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
   토론 완료 — 상태 completed · 호출 6회 · 토큰 5,354 · $0.0000
 [TOKEN-LOG]
 ollama/qwen2.5:14b debate 505+212 tokens USD 0
@@ -15,21 +29,21 @@ ollama/qwen2.5:14b consensus 627+79 tokens USD 0
 • 상태: 잠정 산출물 · 증거 대조 대기
 • 결과: JV1733700000000100 합의 도달 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
 DOBBY dry-run JARVIS-1733700000000100 {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
-  토론 d_521253 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
-  토론 완료 — 상태 completed · 호출 6회 · 토큰 5,541 · $0.0000
+  토론 d_de6d0a · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 완료 — 상태 completed · 호출 6회 · 토큰 5,599 · $0.0000
 [TOKEN-LOG]
-ollama/qwen2.5:14b debate 542+207 tokens USD 0
-ollama/llama3.1:8b debate 544+199 tokens USD 0
-ollama/qwen2.5:14b issues 627+92 tokens USD 0
-ollama/qwen2.5:14b debate 1112+169 tokens USD 0
-ollama/llama3.1:8b debate 1114+184 tokens USD 0
-ollama/qwen2.5:14b consensus 665+86 tokens USD 0
+ollama/qwen2.5:14b debate 543+209 tokens USD 0
+ollama/llama3.1:8b debate 545+208 tokens USD 0
+ollama/qwen2.5:14b issues 639+92 tokens USD 0
+ollama/qwen2.5:14b debate 1124+179 tokens USD 0
+ollama/llama3.1:8b debate 1126+182 tokens USD 0
+ollama/qwen2.5:14b consensus 666+86 tokens USD 0
 [DOPI-DONE] 토론 종료 — 합의 도달
 • 업무 ID: JARVIS-7392309801e223a18cbf784d
 • 상태: 잠정 산출물 · 증거 대조 대기
-• 결과: JV7392309801e223a18cbf784d 합의 도달 — 일정 데이 충돌, 2시간 이내 임박 · 12/21 02:18~12/21 03:18 KST 회의 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
+• 결과: JV7392309801e223a18cbf784d 합의 도달 — 일정 나이트 충돌, 2시간 이내 임박 · 12/21 20:00~12/21 21:00 KST 회의 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
 DOBBY dry-run JARVIS-7392309801e223a18cbf784d {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
-  토론 d_bd695e · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 d_319815 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
   토론 완료 — 상태 completed · 호출 6회 · 토큰 5,458 · $0.0000
 [TOKEN-LOG]
 ollama/qwen2.5:14b debate 529+205 tokens USD 0
@@ -44,4 +58,4 @@ ollama/qwen2.5:14b consensus 652+83 tokens USD 0
 • 결과: JVdbe0926ed1d5e3b309a51497 합의 도달 — API 한도·과금 경고 API 한도 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
 DOBBY dry-run JARVIS-dbe0926ed1d5e3b309a51497 {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
 DOBBY dry-run JARVIS-11 {'tagged': 1, 'requests': 1, 'done': 0, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 6 writes 0
-PASS — 2 polls / 3 debates / 1 ad filtered
+PASS — 2 polls / 3 debates / 1 ad filtered / 1 status / 1 night briefing

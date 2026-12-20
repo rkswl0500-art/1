@@ -13,6 +13,9 @@ async def poll(web, channel, oldest):
             high = max(high, ts, key=float)
             if m.get("bot_id") or m.get("subtype") or m.get("thread_ts", ts) != ts:
                 continue
+            if (m.get("text") or "").strip().upper() in {"[상태]", "[STATUS]"}:
+                items["status:" + ts] = dict(thread=ts, notice="status")
+                continue
             a = parse_agenda(m, default_channel=channel)
             if a:
                 items[ts] = dict(topic=a.topic, user=m.get("user", ""), thread=ts)
