@@ -1,6 +1,6 @@
 # jarvis-daemon v2 운영 안내
 
-AI Debate Room 542d699 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 첨부된 브리지, 수정 러너 및 단일 패치용 호환 모듈을 포함한다. 인증 정보는 포함하지 않는다.
+AI Debate Room 542d699 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 `dobby-os` 원본과 맞춘 `ledger.gs`·`dopi-bridge.cjs`·`runner.cjs`(러너는 `SHEET_ID` 환경변수화와 batch-update 절대경로만 다름)를 포함한다. 인증 정보는 포함하지 않는다.
 
 ## 설치와 격리 테스트
 
@@ -38,9 +38,9 @@ MODELS=ollama/llama3.1:8b,gemini-free/gemini-3.6-flash,openrouter-free/meta-llam
 
 ## DOBBY 연결과 검증
 
-첨부된 두 파일 모두 ledger.gs를 요구한다. 원본이 제공되지 않아 dobby/ledger.gs는 별도 구현했다. B6:M 헤더와 단일 패치, 상태 후퇴 차단, 중복 ID 거부, 기존 행 수정 및 마지막 데이터 다음 행 추가를 지원한다. Apps Script 전체 기능이나 원본과의 동일성은 검증하지 않았다. 같은 원장을 동시에 수정하는 다른 작업이 있으면 쓰기 직전에 충돌할 수 있다.
+첨부된 두 파일(`dopi-bridge.cjs`, `runner.cjs`) 모두 `ledger.gs`를 요구한다. `dobby/ledger.gs`는 `dobby-os`의 실제 `ledger.gs` 원본과 같은 내용이다. 상태 서열 `stateStages`(`예정·대기·미착수·신규·접수 전` < `진행 중·진행·착수·처리 중` < `잠정·검수 수용·증거 대조·인증 대기` < `완료·종결`; `미완료`와 모르는 상태는 서열 밖), `isDowngrade` 되돌림 가드(`allowDowngrade:true`일 때만 허용, `잠정`·`완료` 행은 서열 밖 상태로 덮지 못함), 다중 패치 `planLedger`, 빈 행을 건너뛰고 마지막 데이터 행 다음에 새 ID를 추가하는 계산, 문자열/유한수 값 처리, 기본 dry-run인 `syncWith`, Apps Script용 `syncLedger`·`runSyncLedgerDryRun`을 그대로 포함한다. B6:M6 헤더가 다르거나 원장에 같은 ID가 두 번 있거나 모르는 열·허용되지 않는 값이 오면 fail-closed로 멈춘다. `dobby/ledger.test.cjs`가 이 규약을 합성 그리드로 검사한다(`node --test dobby/ledger.test.cjs`, pytest `test_dobby_ledger_node_regression_suite`가 함께 실행). 같은 원장을 동시에 수정하는 다른 작업이 있으면 쓰기 직전에 충돌할 수 있다.
 
-1. 기존 .env에서 RUNNER_ARGS를 제거하고 DOBBY_DIR=./dobby로 지정한다. SHEET_ID에 대상 스프레드시트 ID를 설정한다. 동봉한 runner.cjs는 첨부본의 고정 문서 ID를 환경변수로 바꾸고 batch-update 파일에 절대경로를 사용한다. 브리지는 첨부 원본이다. 외부 러너로 교체하면 사전 계획의 문서 ID가 SHEET_ID와 일치해야 한다.
+1. 기존 .env에서 RUNNER_ARGS를 제거하고 DOBBY_DIR=./dobby로 지정한다. SHEET_ID에 대상 스프레드시트 ID를 설정한다. 동봉한 runner.cjs는 dobby-os 원본에서 고정 문서 ID를 SHEET_ID 환경변수로 바꾸고 batch-update 파일에 절대경로를 사용하도록 한 것 말고는 같다. dopi-bridge.cjs는 원본과 같다. 외부 러너로 교체하면 사전 계획의 문서 ID가 SHEET_ID와 일치해야 한다.
 2. Node.js 22 이상과 러너 규약을 지원하는 gog 실행 파일을 PATH에 등록한다. 작업 계정에서 인증한다. gog --readonly sheets get 문서ID "업무 원장!B6:M" 결과는 ok=true 및 data.values가 있는 JSON이어야 한다. 쓰기는 sheets batch-update --data-json @파일 --input RAW --no-input 형식을 요구한다. 일반 gog 배포판과 옵션이 다를 수 있다. 먼저 복제 시트에서 확인한다.
 3. 먼저 테스트 채널과 복제 시트를 양쪽에 설정한다. OLDEST를 지정하고 테스트 안건 한 건을 올린 후 아래 명령을 실행한다. --once는 실제 게시·쓰기 경로이므로 범위에 주의한다.
 

@@ -1,4 +1,6 @@
 import json
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -122,6 +124,13 @@ def test_runner(tmp_path, request_mode):
     assert report["plan"]["cellCount"] == (6 if request_mode else 5)
     assert all(c["row"] == 7 for c in report["plan"]["cells"])
     assert not verify([["업무 ID","상태","다음 행동 / 결과"],["J-1"]],"J-1","JV1")
+
+
+def test_dobby_ledger_node_regression_suite():
+    root = Path(__file__).resolve().parents[1] / "dobby"
+    proc = subprocess.run(["node", "--test", "ledger.test.cjs"], cwd=root,
+                          capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_apply_local_gog(tmp_path, monkeypatch):
