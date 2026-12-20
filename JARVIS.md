@@ -1,6 +1,6 @@
-# jarvis-daemon v1 운영 안내
+# jarvis-daemon v2 운영 안내
 
-AI Debate Room consensus-engine f821eec 위에 데몬을 추가한 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 첨부된 브리지, 수정 러너 및 단일 패치용 호환 모듈을 포함한다. 인증 정보는 포함하지 않는다.
+AI Debate Room 542d699 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 첨부된 브리지, 수정 러너 및 단일 패치용 호환 모듈을 포함한다. 인증 정보는 포함하지 않는다.
 
 ## 설치와 격리 테스트
 
@@ -69,4 +69,20 @@ npm install -g pm2
 
 - state/processed.json의 jobs는 대기 작업, done은 검증을 마친 ts다. 게시 후 원장 오류가 나면 다음 주기에 원장 단계부터 재시도한다. Slack 게시 응답이 불명확하면 sending 상태로 보류한다. 데몬을 멈추고 스레드를 대조하여 게시됐으면 posted에 답글 ts를 문자열로 기록하고 sending 키를 지운다. 미게시가 확실하면 sending만 지워 재시도한다. TOKEN-LOG는 장애 시 중복될 수 있다.
 - state/budget.json과 logs/token_usage.jsonl, state/debates.db는 보존한다. 안건과 모델 응답이 포함될 수 있으므로 .env와 함께 접근 권한을 제한한다. 파일 잠금으로 같은 폴더의 동시 실행을 차단한다.
-- src/debate/watchers/ 아래에 async poll(web, channel, oldest)를 구현하고 jarvis.WATCHERS에 등록한다. 반환값은 다음 커서와 {고유 숫자형 ts 문자열: {topic, user, thread}} 쌍이다. thread는 Slack 부모 ts다. 뉴스나 폴더 이벤트는 고유 키와 알림을 받을 스레드를 제공해야 한다.
+
+
+## v2 외부 신호 감지
+
+기존 설치는 Slack 입력만 활성화된다. gog 기본 계정에 Calendar와 Gmail 읽기 권한을 연결하고 .env에 아래 값을 넣은 뒤 재시작한다. 각 WATCH 값을 0으로 바꾸면 해당 입력의 신규 수집을 중지한다. 기존 대기 작업은 계속 처리하며 Slack 출력과 원장 설정은 필요하다.
+
+```dotenv
+WATCH_SLACK=1
+WATCH_CALENDAR=1
+WATCH_GMAIL=1
+GMAIL_MODEL=qwen2.5:14b
+```
+
+- 기본 캘린더에서 오피스, 데이, 나이트 또는 데이 근무, [나이트] 같은 제목으로 근무 시간을 등록한다. 자정을 넘는 근무는 다음 날 종료로 등록한다. 종일 일정은 KST 자정부터 종료일 자정 직전까지로 본다. 향후 48시간과 겹치는 일정 중 근무와 겹치거나 2시간 이내 시작하는 일반 일정을 선별한다. 종료와 시작이 맞닿으면 충돌이 아니다. calendar:<event_id>:<updated> 단위로 한 번만 알리므로 충돌을 이미 알린 일정은 임박 시 재공지하지 않는다.
+- 받은편지함 최근 2일을 조회한다. 발신자, 제목, 라벨과 제공되는 미리보기만 로컬 Ollama로 분류한다. GMAIL_MODEL은 qwen2.5:14b 또는 llama3.1:8b다. 분류 오류 시 유료 모델로 전환하지 않고 조회 기간 내 다시 시도한다. 제외한 메일도 gmail:<message_id>로 done에 기록한다. 분류 토큰은 비용 0으로 일일 한도 및 TOKEN-LOG에 포함한다.
+- 선별된 제목은 토론 모델과 브리핑 채널, 원장에 전달될 수 있다. 외부 모델 전송을 피하려면 MODELS도 기본 Ollama로 유지한다. 외부 신호는 DONE으로만 게시한다. REQ는 기존 Slack 승인 조건을 따른다.
+- --dry-run은 세 입력과 분류기를 모의 구현으로 대체하고 두 번 폴링한다. 실제 계정 권한, gog 버전 호환성, 모델 분류 정확도는 별도 확인이 필요하다. --once는 실제 게시와 원장 쓰기가 발생할 수 있다.
