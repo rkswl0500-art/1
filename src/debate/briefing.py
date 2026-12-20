@@ -1,0 +1,61 @@
+"""KST shift times and deterministic pre-shift summaries."""
+
+from datetime import timedelta
+from html import escape
+
+from .status import usage
+from .watchers.calendar import KST, entries
+
+
+def schedule(rows):
+    events = []
+    for start, end, title, shift, row in entries(rows):
+        if shift:
+            duration = end - start
+            start = start.replace(hour=20 if shift == "나이트" else 8, minute=0, second=0, microsecond=0)
+            end = start + duration
+        events.append((start, end, title, shift, row))
+    return sorted(events, key=lambda item: item[0])
+
+
+def due(events, now, minutes):
+    now = now.astimezone(KST)
+    for start, end, _, shift, _ in events:
+        if shift and now < start <= now + timedelta(minutes=minutes):
+            yield f"briefing:{start.date()}:{shift}", (start, end, shift)
+
+
+def important(items, accepted):
+    subjects = []
+    for key, job in items.items():
+        mail = job["mail"]
+        labels = set(mail["labels"])
+        if "CATEGORY_PROMOTIONS" not in labels and (key in accepted or labels & {"IMPORTANT", "STARRED"}):
+            subjects.append(mail["subject"] or "제목 없음")
+    return subjects
+
+
+def section(label, lines, limit):
+    shown = [escape(line, quote=False) for line in lines[:limit]]
+    if len(lines) > limit:
+        shown.append(f"외 {len(lines) - limit}건")
+    return label + "\n" + ("\n".join(shown) or "없음")
+
+
+def render(work, events, now, mail, budget):
+    start, end, shift = work
+    agenda = []
+    for a, b, title, kind, _ in events:
+        if b <= now or a >= now + timedelta(hours=24) or (a == start and kind == shift):
+            continue
+        warning = "⚠ 근무 충돌 " if a < end and start < b else ""
+        agenda.append(f"{warning}{a:%m/%d %H:%M}~{b:%m/%d %H:%M} {title[:100]}")
+    agenda.sort(key=lambda line: not line.startswith("⚠"))
+    return "\n".join(
+        [
+            f"*출근 브리핑* · {shift} {start:%m/%d %H:%M} KST",
+            section("향후 24시간 일정", agenda, 10),
+            section("중요 메일", [s[:100] for s in mail], 5),
+            usage(budget),
+        ]
+    )

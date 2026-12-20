@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
+from . import briefing, status
 from .budget import Budget, Guard, atomic
 from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings
 from .handoff import Ledger
@@ -86,6 +87,9 @@ class Daemon:
     def __init__(
         self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None
     ):
+        self.lead = int(env.get("BRIEFING_MINUTES", "60"))
+        if not 1 <= self.lead <= 1440:
+            raise ValueError("BRIEFING_MINUTES")
         self.watch_slack = enabled(env, "slack", "1")
         self.calendar = (calendar_source or calendar.GogCalendar()) if enabled(env, "calendar") else None
         self.gmail = (gmail_source or gmail.GogGmail()) if enabled(env, "gmail") else None
@@ -164,6 +168,10 @@ class Daemon:
     async def process(self, ts, job):
         if job.get("sending"):
             raise RuntimeError("ambiguous post")
+        if job.get("notice") == "status":
+            health = "모의 정상" if self.fake else await status.ollama_health()
+            flags = dict(SLACK=self.watch_slack, CALENDAR=self.calendar, GMAIL=self.gmail)
+            job["body"] = status.render(flags, health, self.budget, self.state["done"])
         if "body" not in job and not job.get("log"):
             if self.budget.data["paused"]:
                 return
@@ -188,7 +196,8 @@ class Daemon:
             job["posted"] = reply["ts"]
             del job["sending"]
             self.save()
-        self.ledger.sync(self.channel, job)
+        if not job.get("notice"):
+            self.ledger.sync(self.channel, job)
         self.state["done"].append(ts)
         del self.state["jobs"][ts]
         self.save()
@@ -210,7 +219,10 @@ class Daemon:
             if self.local_filter is None:
                 await guard.aclose()
 
-    async def tick(self):
+    async def tick(self, now=None):
+        now = now.astimezone(calendar.KST) if now else datetime.now(calendar.KST)
+        events = []
+        mail = ["조회 실패" if self.gmail else "감지 꺼짐"]
         self.budget.roll()
         await self.alert()
         s = self.state
@@ -224,9 +236,13 @@ class Daemon:
                     high, items = await slack.poll(self.web, self.channel, s["cursors"][name])
                     s["cursors"][name] = high
                 elif name == "calendar":
-                    items = await calendar.poll(source)
+                    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                    rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
+                    events = briefing.schedule(rows)
+                    items = calendar.detect(events, now)
                 else:
                     items = await gmail.poll(source)
+                    accepted = set(s.get("important", [])) & items.keys()
                 for key, job in items.items():
                     if key in seen:
                         continue
@@ -234,7 +250,7 @@ class Daemon:
                         if self.budget.data["paused"]:
                             break
                         try:
-                            topic = await self.filter_mail(key, job.pop("mail"))
+                            topic = await self.filter_mail(key, job["mail"])
                         except Exception as exc:
                             errors.append((name, type(exc).__name__))
                             continue
@@ -242,13 +258,30 @@ class Daemon:
                             s["done"].append(key)
                             self.save()
                             continue
-                        job["topic"] = topic
+                        accepted.add(key)
+                        job = dict(topic=topic, user="", thread=None)
                     s["jobs"][key] = job
                     if name == "gmail":
                         self.save()
+                if name == "gmail":
+                    s["important"] = sorted(accepted)
+                    mail = briefing.important(items, accepted)
                 self.save()
             except Exception as exc:
                 errors.append((name, type(exc).__name__))
+            if name == "slack":
+                for key, job in list(s["jobs"].items()):
+                    if job.get("notice") == "status":
+                        try:
+                            await self.process(key, job)
+                        except Exception as exc:
+                            errors.append((key, type(exc).__name__))
+        for key, work in briefing.due(events, now, self.lead):
+            if key not in seen:
+                seen.add(key)
+                body = briefing.render(work, events, now, mail, self.budget)
+                s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+                self.save()
         await self.alert()
         if s.get("filter_logs"):
             try:
@@ -258,7 +291,9 @@ class Daemon:
                     self.save()
             except Exception as exc:
                 errors.append(("filter_logs", type(exc).__name__))
-        for ts in sorted(list(s["jobs"])):
+        for ts in sorted(s["jobs"], key=lambda k: (not k.startswith("briefing:"), k)):
+            if ts.startswith("status:"):
+                continue
             try:
                 await self.process(ts, s["jobs"][ts])
             except Exception as exc:
@@ -289,7 +324,13 @@ async def run(args):
                     label = "DROP" if "광고메일" in req.messages[-1].content else "API"
                     return ChatResponse(label, req.model, Usage(100, 1), 0)
 
-            now = datetime.now(calendar.KST)
+            class DemoWeb(Demo):
+                async def _call(self, method, params):
+                    page = await super()._call(method, params)
+                    page["messages"].append(dict(ts="1733700000.000101", text="[상태]"))
+                    return page
+
+            now = datetime.now(calendar.KST).replace(hour=19, minute=0, second=0, microsecond=0)
 
             def event(title, start, end):
                 return dict(
@@ -302,24 +343,27 @@ async def run(args):
 
             app = Daemon(
                 Path(d),
-                Demo(),
+                DemoWeb(),
                 Ledger(Path(d), dry=True),
                 {"OLDEST": "0", "WATCH_CALENDAR": "1", "WATCH_GMAIL": "1", "DAILY_TOKENS": "500000"},
                 True,
-                calendar_source=calendar.MockCalendar([event("데이", 0, 8), event("회의", 1, 2)]),
+                calendar_source=calendar.MockCalendar([event("나이트", -11, 1), event("회의", 1, 2)]),
                 gmail_source=gmail.MockGmail([dict(id="ad", subject="광고메일"), dict(id="api", subject="API 한도")]),
                 local_filter=Filter(),
             )
-            await app.tick()
-            await app.tick()
-            if sorted(app.state["done"]) != ["1733700000.000100", "calendar:회의:1", "gmail:ad", "gmail:api"]:
+            await app.tick(now)
+            await app.tick(now)
+            if sorted(app.state["done"]) != [
+                "1733700000.000100", f"briefing:{now.date()}:나이트", "calendar:회의:1",
+                "gmail:ad", "gmail:api", "status:1733700000.000101",
+            ]:
                 raise RuntimeError("dry-run failed")
             job = dict(topic="[실행] 확인", user="demo", thread="1.1", posted="2.1")
             from .models import Consensus
 
             action(job, "1.1", Consensus(True, 1, "조회 요청"), app.channel, {"demo"})
             app.ledger.sync(app.channel, job)
-            print("PASS — 2 polls / 3 debates / 1 ad filtered")
+            print("PASS — 2 polls / 3 debates / 1 ad filtered / 1 status / 1 night briefing")
         return
     load_dotenv(".env", encoding="utf-8-sig")
     interval = int(os.getenv("INTERVAL", "300"))

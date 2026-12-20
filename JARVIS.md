@@ -1,6 +1,6 @@
-# jarvis-daemon v2 운영 안내
+# jarvis-daemon v3 운영 안내
 
-AI Debate Room 542d699 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 `dobby-os` 원본과 맞춘 `ledger.gs`·`dopi-bridge.cjs`·`runner.cjs`(러너는 `SHEET_ID` 환경변수화와 batch-update 절대경로만 다름)를 포함한다. 인증 정보는 포함하지 않는다.
+AI Debate Room 80339dd 기반 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 `dobby-os` 원본과 맞춘 `ledger.gs`·`dopi-bridge.cjs`·`runner.cjs`(러너는 `SHEET_ID` 환경변수화와 batch-update 절대경로만 다름)를 포함한다. 인증 정보는 포함하지 않는다.
 
 ## 설치와 격리 테스트
 
@@ -67,7 +67,7 @@ npm install -g pm2
 
 ## 장애와 확장
 
-- state/processed.json의 jobs는 대기 작업, done은 검증을 마친 ts다. 게시 후 원장 오류가 나면 다음 주기에 원장 단계부터 재시도한다. Slack 게시 응답이 불명확하면 sending 상태로 보류한다. 데몬을 멈추고 스레드를 대조하여 게시됐으면 posted에 답글 ts를 문자열로 기록하고 sending 키를 지운다. 미게시가 확실하면 sending만 지워 재시도한다. TOKEN-LOG는 장애 시 중복될 수 있다.
+- state/processed.json의 jobs는 대기 작업, done은 필터 제외를 포함한 처리 완료 키 목록이다. 게시 후 원장 오류가 나면 다음 주기에 원장 단계부터 재시도한다. Slack 게시 응답이 불명확하면 sending 상태로 보류한다. 데몬을 멈추고 스레드를 대조하여 게시됐으면 posted에 답글 ts를 문자열로 기록하고 sending 키를 지운다. 미게시가 확실하면 sending만 지워 재시도한다. TOKEN-LOG는 장애 시 중복될 수 있다.
 - state/budget.json과 logs/token_usage.jsonl, state/debates.db는 보존한다. 안건과 모델 응답이 포함될 수 있으므로 .env와 함께 접근 권한을 제한한다. 파일 잠금으로 같은 폴더의 동시 실행을 차단한다.
 
 
@@ -86,3 +86,10 @@ GMAIL_MODEL=qwen2.5:14b
 - 받은편지함 최근 2일을 조회한다. 발신자, 제목, 라벨과 제공되는 미리보기만 로컬 Ollama로 분류한다. GMAIL_MODEL은 qwen2.5:14b 또는 llama3.1:8b다. 분류 오류 시 유료 모델로 전환하지 않고 조회 기간 내 다시 시도한다. 제외한 메일도 gmail:<message_id>로 done에 기록한다. 분류 토큰은 비용 0으로 일일 한도 및 TOKEN-LOG에 포함한다.
 - 선별된 제목은 토론 모델과 브리핑 채널, 원장에 전달될 수 있다. 외부 모델 전송을 피하려면 MODELS도 기본 Ollama로 유지한다. 외부 신호는 DONE으로만 게시한다. REQ는 기존 Slack 승인 조건을 따른다.
 - --dry-run은 세 입력과 분류기를 모의 구현으로 대체하고 두 번 폴링한다. 실제 계정 권한, gog 버전 호환성, 모델 분류 정확도는 별도 확인이 필요하다. --once는 실제 게시와 원장 쓰기가 발생할 수 있다.
+
+## v3 상태 및 출근 브리핑
+
+- SLACK_CHANNEL을 #dobi-briefing의 채널 ID로 지정한다. WATCH_SLACK=1이면 최상위 메시지에 단독으로 쓴 `[상태]` 또는 `[STATUS]`를 다음 폴링에서 발견하는 즉시 스레드로 답한다. 기존 INTERVAL은 300~600초다. Ollama의 로컬 GET /api/tags가 실패해도 나머지 정보를 표시한다.
+- WATCH_CALENDAR=1이면 BRIEFING_MINUTES(기본 60, 1~1440)분 전부터 출근 직전까지 첫 조회 때 채널에 게시한다. 창은 폴링 간격보다 길게 잡는다. 근무일은 시작일의 KST 날짜다. 나이트는 08시로 기록해도 20시, 오피스와 데이는 08시로 보정한다. 충돌 계산은 원래 일정 길이를 보존한다. 종일 근무 기록은 24시간으로 계산하므로 정확한 충돌 판정에는 근무 길이를 지정한다.
+- 조회 시점부터 24시간 동안의 일정 중 충돌 우선 10건을 표시한다. WATCH_GMAIL=1이면 최근 이틀 받은편지함에서 IMPORTANT, STARRED 또는 기존 로컬 분류 통과 메일의 제목을 최대 5건 표시한다. 프로모션은 제외한다. 채널 멤버에게 제목이 공개된다.
+- 두 알림은 유료 모델과 원장 호출 없이 예산 중지 중에도 작동한다. 기존 안건과 일정·메일 토론은 별도로 MODELS 설정을 따른다. 전체를 로컬로 운영하려면 기본 Ollama 모델을 유지한다. 처리 키는 `status:<ts>`, `briefing:<YYYY-MM-DD>:<근무명>`이다. 게시 결과가 불명확하면 위 sending 복구 절차를 따른다.

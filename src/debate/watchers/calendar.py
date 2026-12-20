@@ -35,15 +35,28 @@ def instant(value):
 async def poll(source: CalendarSource, now=None):
     now = now or datetime.now(KST)
     horizon = now + timedelta(hours=48)
-    shifts, events = [], []
-    for row in await source.events(now, horizon):
+    return detect(entries(await source.events(now, horizon)), now)
+
+
+def entries(rows):
+    for row in rows:
         if row.get("status") == "cancelled":
             continue
         start, end = instant(row["start"]), instant(row["end"])
-        if end <= now or start >= horizon or end <= start:
+        if end <= start:
             continue
-        title = " ".join(row.get("summary", "제목 없음").split())[:250]
-        if SHIFT.fullmatch(title):
+        title = " ".join((row.get("summary") or "제목 없음").split())[:250]
+        match = SHIFT.fullmatch(title)
+        yield start, end, title, match[1] if match else None, row
+
+
+def detect(entries, now):
+    horizon = now + timedelta(hours=48)
+    shifts, events = [], []
+    for start, end, title, shift, row in entries:
+        if end <= now or start >= horizon:
+            continue
+        if shift:
             shifts.append((start, end, title))
         else:
             events.append((start, end, title, row))
