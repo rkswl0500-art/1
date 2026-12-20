@@ -1,0 +1,72 @@
+# jarvis-daemon v1 운영 안내
+
+AI Debate Room consensus-engine f821eec 위에 데몬을 추가한 전체 소스다. 기존 CLI와 UI는 README.md를 참고한다. dobby 폴더에 첨부된 브리지, 수정 러너 및 단일 패치용 호환 모듈을 포함한다. 인증 정보는 포함하지 않는다.
+
+## 설치와 격리 테스트
+
+Windows PowerShell에서 압축을 풀고 프로젝트 루트로 이동한다. Python 3.12, Ollama, Node.js, gog CLI가 필요하다. PM2는 해당 방식을 고를 때만 설치한다.
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,api]"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m debate.jarvis --dry-run
+Copy-Item .env.example .env -Confirm
+ollama pull qwen2.5:14b
+ollama pull llama3.1:8b
+ollama list
+```
+
+dry-run은 임시 폴더에서 실제 consensus 엔진과 Node.js 브리지·러너를 실행한다. 모델·Slack·원장 입력은 모의 데이터다. DONE과 REQ의 변경 계획을 검사한다. 네트워크 요청이 없다. TESTS.txt와 DRY-RUN.txt는 Linux에서 실행한 기록이다.
+
+12GB 환경에서는 Ollama의 OLLAMA_MAX_LOADED_MODELS와 OLLAMA_NUM_PARALLEL을 각각 1로 둔 뒤 Ollama를 다시 시작한다. 데몬도 발언을 직렬로 처리한다. 모델 교체 지연, 컨텍스트 크기, 다른 GPU 사용량에 따라 CPU로 일부 넘어갈 수 있다. 실행 중 ollama ps로 확인한다.
+
+## .env 설정
+
+- Slack 앱을 #dobi-briefing에 초대하고 channels:history 및 chat:write 권한을 부여한다. 비공개면 groups:history를 사용한다. SLACK_BOT_TOKEN을 채운다. 기본 300초, INTERVAL은 300~600초다. 한 번의 작업이 끝난 뒤 대기한다.
+- 최초 시작 시점부터 감시한다. 기존 미처리 안건도 포함하려면 첫 시작 전에 OLDEST에 시작 직전 Slack ts를 넣는다. 0은 전체 기록을 읽으며 이전 시스템의 완료 내역은 자동 이관되지 않는다. 최초 수집 전에 범위를 정한다.
+- 기본 MODELS는 두 로컬 모델이다. 한 모델만 쓰면 서로 다른 역할 두 명을 같은 모델로 구성한다. 혼합 예시는 아래와 같다. 외부 모델을 넣으면 안건과 토론 내용이 해당 제공자에게 전송된다. 선택한 키와 모델 제공 여부를 확인한다.
+
+```dotenv
+MODELS=ollama/llama3.1:8b,gemini-free/gemini-3.6-flash,openrouter-free/meta-llama/llama-3.3-70b:free,groq-free/llama-3.3-70b-versatile
+```
+
+- RATES의 각 배열은 입력과 출력 100만 토큰당 USD 단가다. 0은 무료 할당량을 가정한다. 과금 계정이면 실행 전 실제 단가로 바꾼다. 로컬 전기료는 제외한다. 데몬 호출만 집계하며 기존 웹 UI와 CLI의 별도 호출은 제외한다.
+- DAILY_TOKENS와 DAILY_USD 중 하나라도 다음 호출의 추정 예산을 감당하지 못하면 Slack에 경고하고 한국 시간 다음 날까지 모델 호출을 멈춘다. 입력 UTF-8 바이트와 여유분, 최대 출력량으로 사전 예약하고 실제 usage로 정산한다. 오류·누락·비정상 종료 시 예약량을 비용으로 간주한다. 추정치와 실제 청구는 다를 수 있으므로 유료 제공자 한도도 설정한다.
+- 일반 예시 `[안건] 회의록 자동화 방안`. 봇과 답글을 제외한 최상위 메시지만 읽는다. 최대 3라운드 만장일치, 미합의 시 절충안과 검토 필요 상태를 남긴다. DONE은 토론 종료를 뜻한다.
+- 외부 인계 예시 `[DEBATE] [실행] 배포 결과 조회`. EXEC_USERS에 쉼표로 구분한 Slack 사용자 ID를 넣는다. 허용된 작성자와 명시적 실행 표식, 합의가 모두 있어야 REQ를 보낸다. 기본 허용 목록은 비어 있다. 외부 변경이나 결제는 자동 수행하지 않는다.
+
+## DOBBY 연결과 검증
+
+첨부된 두 파일 모두 ledger.gs를 요구한다. 원본이 제공되지 않아 dobby/ledger.gs는 별도 구현했다. B6:M 헤더와 단일 패치, 상태 후퇴 차단, 중복 ID 거부, 기존 행 수정 및 마지막 데이터 다음 행 추가를 지원한다. Apps Script 전체 기능이나 원본과의 동일성은 검증하지 않았다. 같은 원장을 동시에 수정하는 다른 작업이 있으면 쓰기 직전에 충돌할 수 있다.
+
+1. 기존 .env에서 RUNNER_ARGS를 제거하고 DOBBY_DIR=./dobby로 지정한다. SHEET_ID에 대상 스프레드시트 ID를 설정한다. 동봉한 runner.cjs는 첨부본의 고정 문서 ID를 환경변수로 바꾸고 batch-update 파일에 절대경로를 사용한다. 브리지는 첨부 원본이다. 외부 러너로 교체하면 사전 계획의 문서 ID가 SHEET_ID와 일치해야 한다.
+2. Node.js 22 이상과 러너 규약을 지원하는 gog 실행 파일을 PATH에 등록한다. 작업 계정에서 인증한다. gog --readonly sheets get 문서ID "업무 원장!B6:M" 결과는 ok=true 및 data.values가 있는 JSON이어야 한다. 쓰기는 sheets batch-update --data-json @파일 --input RAW --no-input 형식을 요구한다. 일반 gog 배포판과 옵션이 다를 수 있다. 먼저 복제 시트에서 확인한다.
+3. 먼저 테스트 채널과 복제 시트를 양쪽에 설정한다. OLDEST를 지정하고 테스트 안건 한 건을 올린 후 아래 명령을 실행한다. --once는 실제 게시·쓰기 경로이므로 범위에 주의한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m debate.jarvis --once
+Get-Content state\processed.json -Encoding UTF8
+Get-Content logs\token_usage.jsonl -Tail 10
+```
+
+4. 스레드의 TOKEN-LOG와 DOPI 메시지를 확인한다. dopi-bridge.cjs의 ok와 patches를 검사하고 gog sheets get으로 업무 원장 B6:M을 조회한다. 같은 업무 ID가 한 행에만 있고 상태가 비어 있지 않으며 J열에 해당 안건의 JV 식별자가 있어야 완료 처리한다. 미반영이면 messages와 grid를 담은 단일 JSON 파일로 runner.cjs --input 파일 --out 폴더 --strict --json을 실행한다. 계획과 문서 ID를 대조하고 원장이 바뀌지 않은 경우에만 --apply --yes --writer gog를 추가한다. 러너가 모든 변경 셀을 재검증한 뒤 데몬도 원장을 다시 읽는다. state/runner에는 입력 스냅샷과 보고서가 남으므로 비공개로 관리한다. 러너가 표식을 보존하지 않거나 신규 DONE을 거절하면 보류된다. 테스트와 운영은 다른 설치 폴더로 분리한다.
+
+## 상시 실행
+
+작업 스케줄러 방식은 아래 첫 명령을 사용한다. PM2를 쓰려면 나머지 두 명령만 실행한다.
+
+```powershell
+.\scripts\register.ps1 -Mode Task
+
+npm install -g pm2
+.\scripts\register.ps1 -Mode PM2
+```
+
+둘 다 현재 사용자 로그인 시 시작한다. PM2 방식은 pm2 save와 로그인 시 resurrect를 사용하며 같은 계정의 기존 PM2 앱도 저장한다. PC 전원·네트워크·로그인과 Ollama 실행을 유지하고 절전 모드를 해제한다. 재부팅 후 로그인 전에는 실행되지 않는다. 중지는 Stop-ScheduledTask -TaskName jarvis-daemon 또는 pm2 stop jarvis-daemon을 사용한다.
+
+## 장애와 확장
+
+- state/processed.json의 jobs는 대기 작업, done은 검증을 마친 ts다. 게시 후 원장 오류가 나면 다음 주기에 원장 단계부터 재시도한다. Slack 게시 응답이 불명확하면 sending 상태로 보류한다. 데몬을 멈추고 스레드를 대조하여 게시됐으면 posted에 답글 ts를 문자열로 기록하고 sending 키를 지운다. 미게시가 확실하면 sending만 지워 재시도한다. TOKEN-LOG는 장애 시 중복될 수 있다.
+- state/budget.json과 logs/token_usage.jsonl, state/debates.db는 보존한다. 안건과 모델 응답이 포함될 수 있으므로 .env와 함께 접근 권한을 제한한다. 파일 잠금으로 같은 폴더의 동시 실행을 차단한다.
+- src/debate/watchers/ 아래에 async poll(web, channel, oldest)를 구현하고 jarvis.WATCHERS에 등록한다. 반환값은 다음 커서와 {고유 숫자형 ts 문자열: {topic, user, thread}} 쌍이다. thread는 Slack 부모 ts다. 뉴스나 폴더 이벤트는 고유 키와 알림을 받을 스레드를 제공해야 한다.

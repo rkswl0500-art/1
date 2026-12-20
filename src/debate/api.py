@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 from .agent import DEFAULT_PERSONA_FALLBACK, split_provider_model
 from .config import (
-    FAKE_PROVIDER, FREE_TEAM_NAME, FREE_TIER_PRESETS, REASONING_POLICIES, PricingTable,
+    OLLAMA, FAKE_PROVIDER, FREE_TEAM_NAME, FREE_TIER_PRESETS, REASONING_POLICIES, PricingTable,
     Settings, env_value, provider_registry,
 )
 from .config import _NAME_RE as _NAME_OK
@@ -204,7 +204,7 @@ PROVIDER_PRESETS = [
     # 비워 두고 이미 쓰던 환경변수를 가리킵니다(GEMINI_API_KEY 등).
     *[{"name": p.name, "base_url": p.base_url, "api_key_env": p.api_key_env,
        "models": list(p.models),
-       "키 발급": f"{p.key_url} — {p.note}"} for p in FREE_TIER_PRESETS],
+       "키 발급": f"{p.key_url} — {p.note}"} for p in (*FREE_TIER_PRESETS, OLLAMA)],
     {"name": "openai", "base_url": "https://api.openai.com/v1",
      "api_key_env": "OPENAI_API_KEY",
      "키 발급": "https://platform.openai.com/api-keys (유료)"},
