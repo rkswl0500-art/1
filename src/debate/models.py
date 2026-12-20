@@ -18,7 +18,7 @@ from typing import Literal, Union
 Role = Literal["system", "user", "assistant"]
 
 #: LLM 호출의 용도. 비용 원장에서 토론/쟁점추출/요약/합의정리/판정을 구분합니다.
-CallPurpose = Literal["debate", "issues", "summary", "consensus", "judge"]
+CallPurpose = Literal["debate", "issues", "summary", "consensus", "judge", "gmail_filter"]
 
 
 @dataclass(frozen=True, slots=True)
