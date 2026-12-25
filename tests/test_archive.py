@@ -39,6 +39,9 @@ async def test_export_demo_manifest_and_summary(tmp_path):
     summary = (folder / "summary.md").read_text(encoding="utf8")
     assert "미완료 업무" in summary and "JARVIS-demo2" in summary
     assert "누락 구간: 없음" in summary
+    # _one_line 이 짧은 문장을 두 번 붙이지 않는다
+    assert "— [DOPI-REQ] 합의안 실행 검토 • 업무 ID: JARVIS-demo2\n" in summary
+    assert "JARVIS-demo2— JARVIS-demo2" not in summary
 
     for name, meta in manifest["files"].items():
         assert archive.sha256_file(folder / name) == meta["sha256"]
@@ -197,9 +200,20 @@ async def test_is_limited_and_duplicates_mark_incomplete(tmp_path):
                     "is_limited": True,
                     "response_metadata": {"next_cursor": ""},
                     "messages": [
-                        {"ts": "100.000100", "text": "하나"},
+                        {"ts": "100.000100", "text": "하나", "thread_ts": "100.000100", "reply_count": 2},
                         {"ts": "100.000100", "text": "중복"},
                         {"ts": "200.000200", "text": "[상태]"},
+                    ],
+                }
+            if method == "conversations.replies":
+                return {
+                    "ok": True,
+                    "has_more": False,
+                    "response_metadata": {"next_cursor": ""},
+                    "messages": [
+                        {"ts": "100.000100", "text": "하나"},
+                        {"ts": "100.000101", "thread_ts": "100.000100", "text": "답글"},
+                        {"ts": "100.000101", "thread_ts": "100.000100", "text": "답글 중복"},
                     ],
                 }
             raise AssertionError(method)
@@ -209,25 +223,86 @@ async def test_is_limited_and_duplicates_mark_incomplete(tmp_path):
     assert [m["ts"] for m in doc["messages"]] == ["100.000100", "200.000200"]
     assert manifest["duplicate_ts"] == 1
     assert {"kind": "history", "reason": "slack_is_limited"} in manifest["missing_ranges"]
+    assert {"kind": "history", "reason": "duplicate_ts", "count": 1} in manifest["missing_ranges"]
+    assert {"kind": "thread", "ts": "100.000100", "reason": "duplicate_reply_ts", "count": 1} in manifest["missing_ranges"]
     assert manifest["complete"] is False
 
 
-async def test_time_budget_stops_pagination(tmp_path):
-    class EndlessWeb:
+async def test_time_budget_blocks_calls_before_they_start(tmp_path):
+    calls = 0
+
+    class CountingWeb:
+        async def _call(self, method, payload):
+            nonlocal calls
+            calls += 1
+            return {"ok": True, "has_more": False, "messages": []}
+
+    manifest = await archive.export(CountingWeb(), "CDEMO", out_root=tmp_path, team="T", now=NOW, max_seconds=0.0)
+    assert calls == 0                                        # 시간 예산이 없으면 첫 호출도 하지 않는다
+    assert manifest["missing_ranges"] == [{"kind": "history", "reason": "time_budget_exceeded", "pages": 0}]
+    assert manifest["complete"] is False
+
+
+async def test_time_budget_cuts_slow_thread_call(tmp_path):
+    import asyncio
+
+    class SlowRepliesWeb:
         async def _call(self, method, payload):
             if method == "conversations.history":
-                n = int(payload.get("cursor", "0") or 0)
                 return {
                     "ok": True,
-                    "has_more": True,
-                    "response_metadata": {"next_cursor": str(n + 1)},
-                    "messages": [{"ts": f"{100 + n}.000100", "text": f"page {n}"}],
+                    "has_more": False,
+                    "response_metadata": {"next_cursor": ""},
+                    "messages": [
+                        {"ts": "100.000100", "text": "[안건]", "thread_ts": "100.000100", "reply_count": 1},
+                    ],
                 }
-            raise AssertionError(method)
+            await asyncio.sleep(0.5)                         # 예산 0.05초를 넘긴다
+            return {"ok": True, "messages": []}
 
-    manifest = await archive.export(EndlessWeb(), "CDEMO", out_root=tmp_path, team="T", now=NOW, max_seconds=0.0)
-    assert {"kind": "history", "reason": "time_budget_exceeded", "pages": 1} in manifest["missing_ranges"]
-    assert manifest["counts"]["messages"] == 1
+    manifest = await archive.export(
+        SlowRepliesWeb(), "CDEMO", out_root=tmp_path, team="T", now=NOW, max_seconds=0.05
+    )
+    reasons = {(m["kind"], m.get("ts"), m["reason"]) for m in manifest["missing_ranges"]}
+    assert ("thread", "100.000100", "time_budget_exceeded") in reasons
+    assert ("thread", "100.000100", "reply_count_mismatch") in reasons
+    assert manifest["counts"]["messages"] == 1 and manifest["counts"]["replies"] == 0
+    assert manifest["complete"] is False
+
+
+async def test_time_budget_skips_later_threads(tmp_path):
+    class OneThreadWeb:
+        def __init__(self):
+            self.calls = 0
+
+        async def _call(self, method, payload):
+            self.calls += 1
+            if method == "conversations.history":
+                return {
+                    "ok": True,
+                    "has_more": False,
+                    "response_metadata": {"next_cursor": ""},
+                    "messages": [
+                        {"ts": "100.000100", "text": "a", "thread_ts": "100.000100", "reply_count": 1},
+                        {"ts": "200.000200", "text": "b", "thread_ts": "200.000200", "reply_count": 1},
+                    ],
+                }
+            return {"ok": True, "messages": [{"ts": "100.000101", "text": "r"}]}
+
+    ticks = iter([0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+
+    class Clock:
+        def __call__(self):
+            return next(ticks)
+
+    web = OneThreadWeb()
+    manifest = await archive.export(
+        web, "CDEMO", out_root=tmp_path, team="T", now=NOW, max_seconds=1.0, clock=Clock()
+    )
+    reasons = {(m["kind"], m.get("ts"), m["reason"]) for m in manifest["missing_ranges"]}
+    assert ("thread", "200.000200", "time_budget_exceeded") in reasons
+    # 두 번째 스레드는 시간 예산 초과로 API 호출을 하지 않는다
+    assert web.calls == 2
     assert manifest["complete"] is False
 
 
@@ -265,6 +340,16 @@ def test_free_plan_guard_boundary_microseconds():
     assert gap == {"kind": "history", "from": just_older, "to": CUTOFF, "reason": "free_plan_90d_limit"}
     assert archive.apply_free_plan_guard("0", NOW, False) == ("0", None)
     assert archive.apply_free_plan_guard(None, NOW, False) == (None, None)
+
+
+async def test_free_plan_exact_boundary_is_inclusive(tmp_path):
+    web = archive.DemoWeb()
+    manifest = await archive.export(
+        web, "CDEMO", out_root=tmp_path, team="T", now=NOW, oldest=CUTOFF, free_plan=True
+    )
+    history = [p for m, p in web.calls if m == "conversations.history"][0]
+    assert history["oldest"] == CUTOFF and history["inclusive"] is True
+    assert manifest["missing_ranges"] == [] and manifest["complete"] is True
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")

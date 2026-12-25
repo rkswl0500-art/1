@@ -22,6 +22,7 @@ dobi 워크스페이스의 Slack Pro 체험이 2027-01-01에 끝나 2027-01-02 �
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 KST = timezone(timedelta(hours=9))
 SCHEMA_VERSION = 1
@@ -119,39 +120,46 @@ def _error_item(kind: str, exc: Exception, **extra: Any) -> dict:
 
 
 async def _replies(
-    web, channel: str, ts: str, page_limit: int, max_pages: int, deadline: float, missing: list[dict]
-) -> tuple[list[dict], dict[int, int]]:
+    web, channel: str, ts: str, page_limit: int, max_pages: int,
+    deadline: float, clock: Callable[[], float], missing: list[dict],
+) -> list[dict]:
     """스레드 답글(부모 제외)을 페이지 단위로 모은다.
 
-    중간 페이지에서 실패해도 이미 받은 답글은 돌려준다. 누락은 missing 에 남긴다.
-    반환: (답글 목록, {ts: 개수} 중복 카운트)
+    중간 페이지에서 실패하거나 시간 예산을 넘겨도 이미 받은 답글은 돌려준다.
+    누락은 missing 에 남긴다.
     """
     collected: list[dict] = []
     seen: set[str] = set()
-    duplicates: dict[int, int] = {}
     cursor = None
     pages = 0
     while True:
-        if pages and time.monotonic() > deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
             missing.append({"kind": "thread", "ts": ts, "reason": "time_budget_exceeded", "pages": pages})
             break
         params: dict[str, Any] = {"channel": channel, "ts": ts, "limit": page_limit}
         if cursor:
             params["cursor"] = cursor
         try:
-            page = await web._call("conversations.replies", params)
+            page = await asyncio.wait_for(web._call("conversations.replies", params), timeout=remaining)
+        except asyncio.TimeoutError:
+            missing.append({"kind": "thread", "ts": ts, "reason": "time_budget_exceeded", "pages": pages})
+            break
         except Exception as exc:  # noqa: BLE001 - 페이지 실패를 누락으로 남기고 계속
             missing.append(_error_item("thread", exc, ts=ts, pages=pages))
             break
         pages += 1
+        duplicates = 0
         for m in page.get("messages") or []:
             if not isinstance(m, dict) or "ts" not in m or m["ts"] == ts:
                 continue
             if m["ts"] in seen:
-                duplicates[pages] = duplicates.get(pages, 0) + 1
+                duplicates += 1
                 continue
             seen.add(m["ts"])
             collected.append(_trim(m))
+        if duplicates:
+            missing.append({"kind": "thread", "ts": ts, "reason": "duplicate_reply_ts", "count": duplicates})
         if page.get("is_limited"):
             missing.append({"kind": "thread", "ts": ts, "reason": "slack_is_limited"})
         cursor = (page.get("response_metadata") or {}).get("next_cursor")
@@ -163,7 +171,7 @@ async def _replies(
             missing.append({"kind": "thread", "ts": ts, "reason": "max_pages_reached", "pages": pages})
             break
     collected.sort(key=lambda m: float(m["ts"]))
-    return collected, duplicates
+    return collected
 
 
 async def collect(
@@ -175,11 +183,12 @@ async def collect(
     page_limit: int = DEFAULT_PAGE_LIMIT,
     max_pages: int = MAX_PAGES,
     max_seconds: float = DEFAULT_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
     missing: list[dict] | None = None,
 ) -> dict:
     """채널의 최상위 메시지와 스레드 답글을 모은다. 누락은 missing 에 쌓는다."""
     missing = [] if missing is None else missing
-    deadline = time.monotonic() + max_seconds
+    deadline = clock() + max_seconds
     collected: list[dict] = []
     seen: set[str] = set()
     duplicate_count = 0
@@ -187,7 +196,8 @@ async def collect(
     pages = 0
     limited = False
     while True:
-        if pages and time.monotonic() > deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
             missing.append({"kind": "history", "reason": "time_budget_exceeded", "pages": pages})
             break
         params: dict[str, Any] = {"channel": channel, "limit": page_limit}
@@ -198,7 +208,10 @@ async def collect(
         if cursor:
             params["cursor"] = cursor
         try:
-            page = await web._call("conversations.history", params)
+            page = await asyncio.wait_for(web._call("conversations.history", params), timeout=remaining)
+        except asyncio.TimeoutError:
+            missing.append({"kind": "history", "reason": "time_budget_exceeded", "pages": pages})
+            break
         except Exception as exc:  # noqa: BLE001 - 페이지 실패를 누락으로 남기고 계속
             missing.append(_error_item("history", exc, pages=pages))
             break
@@ -223,6 +236,8 @@ async def collect(
             missing.append({"kind": "history", "reason": "max_pages_reached", "pages": pages})
             break
     collected.sort(key=lambda m: float(m["ts"]))
+    if duplicate_count:
+        missing.append({"kind": "history", "reason": "duplicate_ts", "count": duplicate_count})
 
     threads: dict[str, list[dict]] = {}
     for m in collected:
@@ -231,7 +246,7 @@ async def collect(
         expected = int(m.get("reply_count") or 0)
         if not (expected or m.get("latest_reply")):
             continue
-        replies, dup = await _replies(web, channel, m["ts"], page_limit, max_pages, deadline, missing)
+        replies = await _replies(web, channel, m["ts"], page_limit, max_pages, deadline, clock, missing)
         if replies:
             threads[m["ts"]] = replies
         if expected and len(replies) < expected:
@@ -290,7 +305,7 @@ def pending_tasks(signals: dict[str, list[dict]]) -> list[dict]:
 
 def _one_line(text: str | None, limit: int = 160) -> str:
     line = " ".join((text or "").split())
-    return line[:limit] + ("…" if len(line) > limit else line)
+    return line[:limit] + ("…" if len(line) > limit else "")
 
 
 def render_summary(doc: dict) -> str:
@@ -393,6 +408,7 @@ async def export(
     page_limit: int = DEFAULT_PAGE_LIMIT,
     max_pages: int = MAX_PAGES,
     max_seconds: float = DEFAULT_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
     """한 번의 스냅샷을 만들고 manifest 를 돌려준다.
 
@@ -405,15 +421,21 @@ async def export(
     applied_oldest, gap = apply_free_plan_guard(oldest, now, free_plan)
     if gap:
         missing.append(gap)
+    # 무료 플랜 경계에 정확히 걸친 OLDEST 도 inclusive 로 요청한다 (그 타임스탬프를 포함).
+    cutoff_ts = f"{(now - timedelta(days=FREE_PLAN_HISTORY_DAYS)).timestamp():.6f}"
+    inclusive = bool(
+        free_plan and applied_oldest and applied_oldest != "0" and float(applied_oldest) == float(cutoff_ts)
+    )
 
     data = await collect(
         web,
         channel,
         oldest=applied_oldest,
-        oldest_inclusive=gap is not None,
+        oldest_inclusive=inclusive,
         page_limit=page_limit,
         max_pages=max_pages,
         max_seconds=max_seconds,
+        clock=clock,
         missing=missing,
     )
     messages, threads = data["messages"], data["threads"]
