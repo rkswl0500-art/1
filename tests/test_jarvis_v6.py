@@ -337,13 +337,41 @@ def test_budget_both_corrupt_uses_log_or_pauses(tmp_path):
     with pytest.raises(FatalError):
         b.reserve("x", "1", req)
 
-    # 로그가 있으면 그 합계로 복구한다
+    # 로그가 있으면 사용량은 그 합계로 복구하되, 완전성 확인 전까지 호출 중지(paused)를 유지한다
     today = monitor.today_kst()
     row = {"at": datetime.now(monitor.KST).astimezone(monitor.KST).isoformat(), "day": today,
            "ts": "x", "model": "x", "input": 300, "output": 50, "usd": "0", "estimated": False}
     (tmp_path / "logs/token_usage.jsonl").write_text(json.dumps(row) + "\n", encoding="utf8")
     b2 = Budget(tmp_path, 100000, "1", {"x": [0, 0]})
-    assert b2.data["tokens"] == 350 and not b2.data["paused"] and not b2.data.get("corrupt")
+    state = json.loads((tmp_path / "state/budget.json").read_text(encoding="utf8"))
+    # 앞서 저장된 corrupt 상태에 로그 350 을 더하지 않고: 손상 저장본으로 로드되면 로그로 올라간다
+    assert b2.data["tokens"] >= 350
+    assert b2.data["paused"] is True and state.get("corrupt") is True
+
+
+def test_budget_state_missing_field_is_treated_as_corrupt(tmp_path):
+    for d in ("state", "logs"):
+        (tmp_path / d).mkdir()
+    state = tmp_path / "state/budget.json"
+    state.write_text(json.dumps({"day": "x", "tokens": 10}), encoding="utf8")   # usd·paused 없음
+    b = Budget(tmp_path, 100000, "1", {"x": [0, 0]})
+    assert b.rebuilt is True and b.data["paused"] is True and b.data.get("corrupt") is True
+
+
+def test_budget_first_run_creates_empty_log_but_lost_log_is_not_recreated(tmp_path):
+    Budget(tmp_path, 100000, "1", {"x": [0, 0]})
+    log = tmp_path / "logs/token_usage.jsonl"
+    assert log.exists() and log.read_text(encoding="utf8") == ""
+    # 상태는 있는데 로그만 사라진 경우: 빈 로그를 만들지 않는다
+    (tmp_path / "run2").mkdir()
+    for d in ("state", "logs"):
+        (tmp_path / "run2" / d).mkdir()
+    st = tmp_path / "run2/state/budget.json"
+    st.write_text(json.dumps({"day": monitor.today_kst(), "tokens": 500, "usd": "0", "paused": False,
+                              "warned": False}), encoding="utf8")
+    b2 = Budget(tmp_path / "run2", 100000, "1", {"x": [0, 0]})
+    assert not (tmp_path / "run2/logs/token_usage.jsonl").exists()
+    assert b2.data["tokens"] == 500
 
 
 async def test_daemon_recovers_processed_json_from_bak_with_hold(tmp_path):
@@ -368,6 +396,36 @@ async def test_daemon_recovers_processed_json_from_bak_with_hold(tmp_path):
     await app2.tick(NOW)
     assert not web.posts
     assert "x:1" in app2.state["done"]
+
+
+async def test_daemon_recovers_processed_from_bak_when_primary_missing(tmp_path):
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    app.state["done"] = ["y:1"]
+    app.save()
+    app.state["done"] = ["y:1", "y:2"]
+    app.save()                      # .bak = [y:1]
+    (tmp_path / "state/processed.json").unlink()          # 원본만 사라짐
+    app2 = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    assert app2.recovered is True
+    assert app2.state["done"] == ["y:1"]
+    assert app2.state["hold"] == "recovered_from_bak"
+
+
+async def test_call_now_uses_clock_not_tick_start(tmp_path):
+    virtual = {"now": NOW}
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True,
+                 clock=lambda: virtual["now"])
+    await app.tick()
+    assert app._now is None
+    virtual["now"] = NOW + timedelta(minutes=30)
+    assert app.call_now() == NOW + timedelta(minutes=30)   # 회로 기준 시각은 호출 순간
+    # 시각을 지정한 테스트는 그 시각을 그대로 쓴다
+    (tmp_path / "b").mkdir()
+    app2 = Daemon(tmp_path / "b", web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    await app2.tick(NOW + timedelta(minutes=5))
+    assert app2.call_now() == NOW + timedelta(minutes=5)
 
 
 async def test_daemon_rejects_double_corrupted_state(tmp_path):

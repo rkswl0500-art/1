@@ -93,17 +93,20 @@ class Budget:
             raise ValueError("Daily Cap")
         self.rates = rates
         self._clock = clock or (lambda: datetime.now(timezone(timedelta(hours=9))))
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         bak = self.state.with_name(self.state.name + ".bak")
         had_state = self.state.exists() or bak.exists()
         data, recovered = load_json(self.state, None)
         self.recovered = False
         self.rebuilt = False
-        if isinstance(data, dict):
+        if self._valid_state(data):
             self.data = data
             self.recovered = recovered
         elif had_state:
-            # 최초 실행이 아니라 원본·백업 모두 손상된 경우 — 사용 로그로 복구를 시도하고,
-            # 확인할 수 없으면 호출을 멈춘다(예산이 늘어나는 폭로 초기화 금지).
+            # 최초 실행이 아니라 원본·백업 모두 손상·필수 필드 누락 — 사용 로그로 사용량을
+            # 재계산하되, 미정산 호출이 빠졌을 수 있으므로 호출은 중지 상태로 둔다.
+            # 확인할 수 없으면에도 0으로 초기화하지 않는다(사용 가능 예산이 늘면 안 됨).
             self.rebuilt = True
             rebuilt = self._from_log()
             self.data = rebuilt if rebuilt is not None else dict(
@@ -111,6 +114,8 @@ class Budget:
             )
         else:
             self.data = {}                     # 최초 실행
+            if not self.path.exists():
+                self.path.touch()              # 첫 실행에는 빈 로그를 만들어 둔다(체크포인트 tar 보장)
         if "pending" in self.data:
             self.recover()                     # 복구 전에 멈춘 예약부터 정산
         self.roll()
@@ -118,18 +123,27 @@ class Budget:
         if self.recovered or self.rebuilt or reconciled or (self.data.get("corrupt") and had_state):
             atomic(self.state, self.data)
 
+    @staticmethod
+    def _valid_state(data) -> bool:
+        return isinstance(data, dict) and all(k in data for k in ("day", "tokens", "usd", "paused"))
+
     def _today(self):
         return today(self._clock())
 
     def _from_log(self):
-        """오늘 사용 로그에서 상태를 다시 계산한다. 로그도 없으면 None."""
+        """오늘 사용 로그에서 사용량을 다시 계산한다. 로그도 없으면 None.
+
+        로그의 합계로 사용량은 복구하지만, 미정산 호출이 누락됐을 수 있으므로
+        paused=True·corrupt=True로 세운다 — 사람이 로그·Slack을 대조할 때까지 호출 중지.
+        """
         day = self._today()
         rows = monitor.load_usage(self.path.parent.parent, day)
         if not rows:
             return None
         tokens = sum(monitor._int(r.get("input")) + monitor._int(r.get("output")) for r in rows)
         usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows), Decimal(0))
-        return dict(day=day, tokens=tokens, usd=str(usd), paused=False, warned=False, rebuilt_from_log=True)
+        return dict(day=day, tokens=tokens, usd=str(usd), paused=True, warned=False,
+                    rebuilt_from_log=True, corrupt=True)
 
     def _reconcile(self):
         """상태 사용량이 로그 합계보다 적으면 로그 값으로 올린다. 줄이는 방향은 없다."""
@@ -152,9 +166,9 @@ class Budget:
         if log_usd > current_usd:
             self.data["usd"] = str(log_usd)
             changed = True
-        if changed:
+        if changed and not self.data.get("corrupt"):
+            # 손상 복구 상태는 호출 중지(paused)를 유지한다 — 로그 대조 전 해제 금지
             self.data["paused"] = self.exhausted(1, Decimal("0.000000000001"))
-            self.data.pop("corrupt", None)     # 로그로 확인됐으니 손상 표시를 뗐다
         return changed
 
     def roll(self):

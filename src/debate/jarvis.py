@@ -113,7 +113,8 @@ def _positive_int(raw, name):
 
 class Daemon:
     def __init__(
-        self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None
+        self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None,
+        clock=None,
     ):
         self.lead = int(env.get("BRIEFING_MINUTES", "60"))
         if not 1 <= self.lead <= 1440:
@@ -132,6 +133,7 @@ class Daemon:
         self.api_bucket_hours = _positive_int(env.get("API_ALERT_BUCKET_HOURS", "6"), "API_ALERT_BUCKET_HOURS")
         self.free_plan = (env.get("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"})
         self._now = None
+        self._clock = clock                    # 가상 시계(리플레이 테스트). None 이면 실제 시각
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
         configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
@@ -184,9 +186,11 @@ class Daemon:
             cooldown_s=_positive_int(env.get("BREAKER_COOLDOWN_S", "600"), "BREAKER_COOLDOWN_S"),
             max_cooldown_s=_positive_int(env.get("BREAKER_MAX_COOLDOWN_S", "3600"), "BREAKER_MAX_COOLDOWN_S"),
         )
-        self.budget = Budget(root, int(env.get("DAILY_TOKENS", 100000)), env.get("DAILY_USD", "1"), rates)
+        self.budget = Budget(root, int(env.get("DAILY_TOKENS", 100000)), env.get("DAILY_USD", "1"), rates,
+                             clock=self._clock)
         self.path = root / "state/processed.json"
-        if self.path.exists():
+        bak_path = self.path.with_name(self.path.name + ".bak")
+        if self.path.exists() or bak_path.exists():
             state, self.recovered = load_json(self.path, None)
             if not isinstance(state, dict) or not isinstance(state.get("jobs"), dict):
                 raise ValueError("processed.json corrupted")
@@ -205,6 +209,18 @@ class Daemon:
             # .bak 은 한 박자 늦은 상태다. Slack과 대조하기 전에는 아무것도 게시·원장 쓰기를 하지 않는다.
             self.state["hold"] = "recovered_from_bak"
         self.save()
+
+    def call_now(self):
+        """제공자 호출 시각 기준 — 회로 차단기 cooldown 등에 쓴다.
+
+        가상 시계(clock)가 있으면 그것, 테스트가 tick(now)로 시각을 지정했으면 그 시각,
+        실제 운영에서는 tick 시작이 아니라 호출하는 그 순간의 시각을 돌려준다.
+        """
+        if self._clock is not None:
+            return self._clock()
+        if self._now is not None:
+            return self._now
+        return datetime.now(calendar.KST)
 
     def choose_cloud(self, now):
         """회로가 열린 제공자를 건너뛰고 지금 쓸 무료 팀을 고른다.
@@ -256,7 +272,7 @@ class Daemon:
             for name in {spec.provider for spec in self.specs}:
                 slot = self.slots[name]
                 inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
-                now_fn = lambda: self._now or datetime.now(calendar.KST)  # noqa: E731
+                now_fn = self.call_now
                 if not self.fake:
                     # 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다(BreakerGate).
                     inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=now_fn, on_trip=self.provider_failed)
@@ -351,7 +367,7 @@ class Daemon:
         cloud = self.mode != "local" and self.specs is not self.local_team
         if cloud:
             decision = gmail.rule_label(mail)
-            now = self._now or datetime.now(calendar.KST)
+            now = self.call_now()
             open_names = self.breaker.open_providers(now)
             usable = [s for s in self.specs if s.provider not in open_names]
             if decision or not usable:
@@ -370,11 +386,9 @@ class Daemon:
                 ProviderSlot("ollama", OLLAMA.base_url, None, "off"),
                 transport=httpx.AsyncHTTPTransport(trust_env=False),
             )
-            inner = breaker.BreakerGuard(inner, self.breaker, name,
-                                         now_fn=lambda: self._now or datetime.now(calendar.KST),
-                                         on_trip=self.provider_failed)
+            inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=self.call_now, on_trip=self.provider_failed)
         guard = Guard(name, inner, self.budget, key, self.state.setdefault("filter_logs", []))
-        gate = breaker.BreakerGate(guard, self.breaker, name, lambda: self._now or datetime.now(calendar.KST))
+        gate = breaker.BreakerGate(guard, self.breaker, name, self.call_now)
         try:
             return await gmail.classify(gate, model, mail)
         finally:
@@ -461,8 +475,13 @@ class Daemon:
         return len(batch)
 
     async def tick(self, now=None):
-        now = now.astimezone(calendar.KST) if now else datetime.now(calendar.KST)
-        self._now = now
+        self._now = None
+        if now is None:
+            now = self.call_now()
+        else:
+            now = now.astimezone(calendar.KST)
+            if self._clock is None:
+                self._now = now                # 시각을 지정한 테스트·리플레이: 호출 시각도 이 시각으로 본다
         if self.state.get("hold"):
             # .bak 복구 뒤에는 사용자가 Slack을 대조하고 hold 를 지울 때까지 아무것도 하지 않는다.
             raise RuntimeError("hold: state recovered from .bak — Slack 스레드를 대조한 뒤 state/processed.json 의 hold 를 지우세요")
