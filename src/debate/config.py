@@ -454,6 +454,10 @@ class PricingTable:
                    if key == tail or key.rsplit("/", 1)[-1] == tail]
         return matches[0] if len(matches) == 1 else None
 
+    def lookup(self, model: str) -> "ModelPrice | None":
+        """모델 단가(모르면 None). 접두사가 달라도 마지막 구간이 유일하게 맞으면 찾는다."""
+        return self._lookup(model)
+
     def cost_for(self, model: str, usage: Usage) -> tuple[Decimal, bool]:
         """(비용, 가격을 알고 있었는가) 를 돌려줍니다."""
         price = self._lookup(model)

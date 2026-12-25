@@ -13,9 +13,9 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, monitor, notify, status
+from . import archive, breaker, briefing, fallback, lease, monitor, notify, status
 from .budget import Budget, Guard, atomic, load_json
-from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings, execution_mode
+from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
 from .models import AgentSpec
 from .provider import FakeBehavior, FakeProvider, MeteredProvider, OpenAICompatProvider, ProviderPool
@@ -28,6 +28,22 @@ def enabled(env, name, default="0"):
     if value not in {"1", "0", "true", "false"}:
         raise ValueError(name)
     return value in {"1", "true"}
+
+
+def _pricing_table(env):
+    """단가표(config/pricing.yaml). 없으면 빈 표 — 이때는 RATES 에 명시된 모델만 단가를 '확인'한 것으로 본다."""
+    candidates = []
+    if (env.get("DEBATE_PRICING_PATH") or "").strip():
+        candidates.append(Path(env["DEBATE_PRICING_PATH"]))
+    candidates.append(Path("config/pricing.yaml"))
+    candidates.append(Path(__file__).resolve().parents[2] / "config" / "pricing.yaml")
+    for path in candidates:
+        try:
+            if path.is_file():
+                return PricingTable.load(path)
+        except (OSError, ValueError):
+            continue
+    return PricingTable({})
 
 
 LOCAL = "ollama/qwen2.5:14b,ollama/llama3.1:8b"
@@ -134,6 +150,8 @@ class Daemon:
         self.free_plan = (env.get("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"})
         self._now = None
         self._clock = clock                    # 가상 시계(리플레이 테스트). None 이면 실제 시각
+        # Slack 장애 시 로컬 요약·이메일 초안으로 폴백하는 알림 계층(v9). self.fallback 은 제공자 이유 문자열이라 이름을 나눈다.
+        self.notifier = fallback.FallbackNotifier(web, root, env, clock=self.call_now)
         self.provider_factory = provider_factory   # 리플레이·장애 시험용 제공자 주입
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
@@ -145,24 +163,64 @@ class Daemon:
         self.primary_models = []
         self.fallback_models = []
         self.cloud_candidates = []
+        self.held_models = []
+        allow_paid = (env.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
+        try:
+            declared = json.loads(env.get("RATES", "{}"))
+        except ValueError:
+            raise ValueError("RATES") from None
+        if not isinstance(declared, dict):
+            raise ValueError("RATES")
+        pricing = _pricing_table(env)
+
+        def rate_for(model):
+            """단가를 '확인'한 모델만 숫자를 돌려주고, 확인 못 하면 None(호출 보류 — 무료라고 가정하지 않는다).
+
+            순서: RATES 명시 → ALLOW_PAID_API=1 이면 미상도 0 로 보고 허용(사용자가 명시 허용) →
+            단가표(config/pricing.yaml)에 0 으로 적힌 무료 모델. 그 밖은 None.
+            """
+            if model in declared:
+                value = declared[model]
+                try:
+                    a, b = float(value[0]), float(value[1])
+                except (TypeError, ValueError, IndexError, KeyError):
+                    raise ValueError("invalid rates") from None
+                if not (0 <= a < float("inf") and 0 <= b < float("inf")):
+                    raise ValueError("invalid rates")
+                return [a, b]
+            if allow_paid:
+                return [0, 0]
+            name = model.split("/", 1)[1] if "/" in model else model
+            price = pricing.lookup(name) if pricing is not None else None
+            if price is not None and price.input_per_1m == 0 and price.output_per_1m == 0:
+                return [0, 0]
+            return None
+
         if self.mode != "local":
             available = [p for p in FREE_TIER_PRESETS if env.get(p.api_key_env, "").strip()]
             choices = [m for m in remote if any(m.startswith(p.name + "/") for p in available)]
             if not choices:
                 choices = [p.name + "/" + p.models[0] for p in available]
             # 정상 팀 = 설정한 원격 모델(없으면 키 있는 프리셋 전체). 예비 후보는 그것들이 회로로 막혔을 때만.
+            # 단가를 확인하지 못한 모델은 무료로 가정하지 않고 호출을 보류한다(held_models).
             used = {c.split("/", 1)[0] for c in choices}
-            self.primary_models = choices
-            self.fallback_models = [p.name + "/" + p.models[0] for p in available if p.name not in used]
+            backups = [p.name + "/" + p.models[0] for p in available if p.name not in used]
+            verified = [m for m in choices if rate_for(m) is not None]
+            verified_backup = [m for m in backups if rate_for(m) is not None]
+            self.held_models = [m for m in choices + backups if rate_for(m) is None]
+            if not verified and verified_backup:
+                verified, verified_backup = verified_backup[:1], verified_backup[1:]
+            self.primary_models = verified
+            self.fallback_models = verified_backup
             self.cloud_candidates = self.primary_models + self.fallback_models
-            if choices:
-                self.cloud_team = team(",".join(choices))
+            if verified:
+                self.cloud_team = team(",".join(verified))
         self.cloud_specs = team(",".join(self.cloud_candidates)) if self.cloud_candidates else []
         self.specs = self.cloud_team if self.mode == "cloud" else self.local_team
         self.health = "미사용"
         self.fallback = "없음"
         self.slots = {}
-        rates = json.loads(env.get("RATES", "{}"))
+        rates = dict(declared)
         if self.gmail:
             rates["ollama/" + self.filter_model] = [0, 0]
         for spec in self.local_team + self.cloud_specs:
@@ -175,10 +233,21 @@ class Daemon:
             if p == OLLAMA:
                 rates[model] = [0, 0]
             elif self.mode != "local":
-                rates.setdefault(model, [0, 0])
-            a, b = rates[model]
-            if not (0 <= float(a) < float("inf") and 0 <= float(b) < float("inf")):
-                raise ValueError("invalid rates")
+                verified_rate = rate_for(model)
+                rates[model] = verified_rate if verified_rate is not None else [0, 0]
+        # 유료 호출 차단: RATES 에 0 이 아닌 단가가 있는 모델은 ALLOW_PAID_API=1 없이는 쓰지 않는다.
+        if self.mode != "local" and not allow_paid:
+            paid = []
+            for spec in self.cloud_specs:
+                model = spec.provider + "/" + spec.model
+                try:
+                    a, b = rates.get(model, [0, 0])
+                    if float(a) > 0 or float(b) > 0:
+                        paid.append(model)
+                except (TypeError, ValueError):
+                    paid.append(model)
+            if paid:
+                raise ValueError("ALLOW_PAID_API")
         for folder in ("logs", "state"):
             (root / folder).mkdir(exist_ok=True)
         self.breaker = breaker.Breaker(
@@ -230,7 +299,7 @@ class Daemon:
         바꾼다 — 정상 때 후보 전체를 섮으면 참가자가 3–4명이 되거나 다른 제공자에게 섞여 나간다.
         """
         if not self.primary_models:
-            return [], "무료 키 없음 → 규칙 필터"
+            return [], ("단가 미확인 모델 보류 → 규칙 필터" if self.held_models else "무료 키 없음 → 규칙 필터")
         open_names = self.breaker.open_providers(now)
         primary = [m for m in self.primary_models if m.split("/", 1)[0] not in open_names]
         skipped = list(dict.fromkeys(
@@ -299,12 +368,45 @@ class Daemon:
             raise RuntimeError("incomplete debate")
         action(job, ts, result.result.consensus, self.channel, self.allowed)
 
+    async def post(self, channel, text, *, thread_ts=None, key=None):
+        """Slack 게시. 실패하면 FallbackNotifier 가 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다."""
+        return await self.notifier.post(channel, text, thread_ts=thread_ts, key=key)
+
+    def _sync_pending_ledger(self, errors):
+        """폴백으로 보관됐다가 Slack 에 전달된 글의 원장 동기화를 마져 한다.
+
+        일회성 목록이 아니라 저장된 폴백 큐에서 "delivered + ts" 인 항목을 매 틱 대조하므로,
+        원장 동기화가 한 번 실패하거나 재시작해도 pending_ledger 에 남아 다음 틱에 다시 시도한다.
+        """
+        pending = self.state.get("pending_ledger") or {}
+        if not pending:
+            return
+        by_id = {e.get("id"): e for e in self.notifier.entries}
+        changed = False
+        for qid, entry in list(pending.items()):
+            delivered = by_id.get(qid)
+            if not delivered or delivered.get("status") != "delivered" or not delivered.get("ts"):
+                continue
+            job = {"task": entry["task"], "marker": entry["marker"], "body": entry["body"],
+                   "thread": entry.get("thread"), "posted": delivered["ts"]}
+            try:
+                self.ledger.sync(self.channel, job)
+            except Exception as exc:  # noqa: BLE001 - pending_ledger 에 남겨 다음 틱에 다시 시도
+                errors.append((f"ledger:{qid}", type(exc).__name__))
+                continue
+            pending.pop(qid, None)
+            changed = True
+        if changed:
+            self.state["pending_ledger"] = pending
+            self.save()
+
     async def alert(self):
         d = self.budget.data
         if d["paused"] and not d["warned"]:
-            await self.web.post(
+            await self.post(
                 self.channel,
                 f"⚠ Daily Cap 도달 또는 다음 호출 예산 부족 — KST 자정까지 중지 · {d['tokens']} tokens USD {d['usd']}",
+                key=f"daily-cap:{d.get('day')}",
             )
             d["warned"] = True
             atomic(self.budget.state, d)
@@ -323,6 +425,7 @@ class Daemon:
             job["body"] = status.render(flags, health, self.budget, self.state["done"],
                                         mode=self.mode, route=route, fallback=self.fallback,
                                         cost=monitor.usage_line(self.root, self.budget, now))
+            job["body"] += f"\n알림 경로 · {self.notifier.status_line()}"
         elif notice == "tokens":
             job["body"] = monitor.token_report(self.root, self.budget, now)
         if "body" not in job and not job.get("log"):
@@ -342,7 +445,7 @@ class Daemon:
                     self.save()
                     await self.alert()
         if job.get("log"):
-            await self.web.post(self.channel, job["log"], thread_ts=job["thread"])
+            await self.post(self.channel, job["log"], thread_ts=job["thread"], key=f"{ts}:log")
             del job["log"]
             self.save()
         if "body" not in job:
@@ -350,18 +453,31 @@ class Daemon:
         if "posted" not in job:
             job["sending"] = True
             self.save()
-            reply = await self.web.post(self.channel, job["body"], thread_ts=job["thread"])
-            job["posted"] = reply["ts"]
+            reply = await self.post(self.channel, job["body"], thread_ts=job["thread"], key=ts)
+            if reply.get("fallback"):
+                # Slack 에 못 보냈지만 폴백 큐에 보관됐다 — 게시된 것으로 처리하고 posted 는 비워 둔다.
+                job["posted"] = None
+                job["fallback_file"] = reply.get("fallback_file")
+                job["fallback_id"] = reply.get("queued_id")
+                if job.get("task") and job.get("marker") and reply.get("queued_id"):
+                    # 나중에 폴백 큐가 Slack 으로 전달되면 그 ts 로 원장 동기화를 마저 한다.
+                    self.state.setdefault("pending_ledger", {})[reply["queued_id"]] = {
+                        "task": job["task"], "marker": job["marker"], "body": job["body"],
+                        "thread": job.get("thread"), "ts": ts,
+                    }
+            else:
+                job["posted"] = reply.get("ts")
             del job["sending"]
             self.save()
         if job.get("notice") == "urgent" and job.get("topic") and not job.get("debate_queued"):
             # 규칙 알림을 먼저 보낸 뒤, 대응안 논의는 그 알림의 스레드에 별도 작업으로 붙인다.
             job["debate_queued"] = True
             self.state["jobs"]["debate:" + ts] = dict(
-                topic=job["topic"], user="", thread=job["posted"], expires=job.get("expires")
+                topic=job["topic"], user="", thread=job.get("posted"), expires=job.get("expires")
             )
             self.save()
-        if not job.get("notice"):
+        if not job.get("notice") and job.get("posted"):
+            # 폴백으로 보관된 글(게시 ts 없음)은 Slack 링크를 만들 수 없어 원장 동기화를 건너뛴다.
             self.ledger.sync(self.channel, job)
         self.state["done"].append(ts)
         del self.state["jobs"][ts]
@@ -470,7 +586,7 @@ class Daemon:
         body = notify.digest([self.state["jobs"][ts] for ts in batch])
         self.state["digest"] = {"keys": batch, "body": body}
         self.save()
-        await self.web.post(self.channel, body)
+        await self.post(self.channel, body, key=f"digest:{batch[0]}")
         for ts in batch:
             self.state["done"].append(ts)
             self.state["jobs"].pop(ts, None)
@@ -529,6 +645,7 @@ class Daemon:
                     )
                     high, items = await slack.poll(self.web, self.channel, cursor, inclusive=inclusive)
                     s["cursors"][name] = max(high, cursor, key=float)
+                    self.notifier.note_poll_success(now)
                 elif name == "calendar":
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                     rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
@@ -580,6 +697,8 @@ class Daemon:
                 self.save()
             except Exception as exc:
                 errors.append((name, type(exc).__name__))
+                if name == "slack":
+                    self.notifier.note_poll_failure(exc, now)
             if name == "slack":
                 for key, job in list(s["jobs"].items()):
                     if job.get("notice") in {"status", "tokens"}:
@@ -604,7 +723,8 @@ class Daemon:
         if s.get("filter_logs") and not quiet["quiet"]:
             try:
                 while s["filter_logs"]:
-                    await self.web.post(self.channel, report(s["filter_logs"][:25]))
+                    await self.post(self.channel, report(s["filter_logs"][:25]),
+                                    key=f"filter-logs:{s['cursors'].get('slack', '0')}")
                     del s["filter_logs"][:25]
                     self.save()
             except Exception as exc:
@@ -633,6 +753,12 @@ class Daemon:
                 errors.append((ts, type(exc).__name__))
         if deferred_any:
             self.save()                     # 재시작 뒤에도 '보류됨' 표시가 남도록
+        # 새 알림이 없어도 보관된 폴백 알림이 있으면 주기적으로 복구를 확인해 전달한다
+        try:
+            await self.notifier.flush_pending(self.channel, now)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(("fallback", type(exc).__name__))
+        self._sync_pending_ledger(errors)
         if errors:
             raise RuntimeError(errors)
 
@@ -851,24 +977,53 @@ async def run(args):
     interval = int(os.getenv("INTERVAL", "300"))
     if not 300 <= interval <= 600:
         raise ValueError("INTERVAL")
-    with FileLock("state/daemon.lock", timeout=0):
-        if not os.getenv("SLACK_BOT_TOKEN"):
-            raise ValueError("SLACK_BOT_TOKEN")
-        web = SlackWeb(os.environ["SLACK_BOT_TOKEN"])
-        try:
-            app = Daemon(Path.cwd(), web, Ledger(Path.cwd()), dict(os.environ, EXECUTION_MODE=mode))
-            while True:
-                try:
-                    await app.tick()
-                except Exception as exc:
+    # 운영 주체 모드(pc | cloud): 한 state 는 한 번에 한 주체만 쓴다.
+    # 역할은 JARVIS_ROLE 로 명시하거나 --set-owner-mode 로 이미 정해 둔 값을 쓴다. 추측으로 초기화하지 않는다.
+    explicit_role = (os.getenv("JARVIS_ROLE") or "").strip().lower()
+    if explicit_role and explicit_role not in lease.MODES:
+        raise ValueError("JARVIS_ROLE")
+    pinned = lease.read_mode(Path.cwd())
+    role = explicit_role or pinned
+    if role is None:
+        print("운영 주체 모드가 정해지지 않았습니다 — JARVIS_ROLE=pc|cloud 를 주거나 "
+              "`jarvis-daemon --set-owner-mode pc|cloud` 로 먼저 정하세요.", flush=True)
+        raise SystemExit(2)
+    ok, message = lease.ensure_mode(Path.cwd(), role)
+    if not ok:
+        print(message, flush=True)
+        raise SystemExit(2)
+    # single-writer 임대: 같은 state 폴더를 다른 실행이 쓰고 있으면 이번 실행을 건너뛴다(중복 게시 방지).
+    owner = lease.default_owner()
+    ttl = interval * 3
+    token = lease.acquire(Path.cwd(), owner, ttl)
+    if token is None:
+        print("다른 실행 주체가 state/lease.json 임대를 잡고 있어 이번 실행을 건너뜁니다 —", lease.describe(Path.cwd()), flush=True)
+        return
+    try:
+        with FileLock("state/daemon.lock", timeout=0):
+            if not os.getenv("SLACK_BOT_TOKEN"):
+                raise ValueError("SLACK_BOT_TOKEN")
+            web = SlackWeb(os.environ["SLACK_BOT_TOKEN"])
+            try:
+                app = Daemon(Path.cwd(), web, Ledger(Path.cwd()), dict(os.environ, EXECUTION_MODE=mode))
+                while True:
+                    try:
+                        if lease.read_mode(Path.cwd()) != role:
+                            raise RuntimeError("owner mode changed — 운영 주체 모드가 바뀌어 이 실행을 멈춥니다")
+                        if not lease.renew(Path.cwd(), owner, token, ttl):
+                            raise RuntimeError("lease lost — 다른 실행 주체가 state/lease.json 임대를 가져갔습니다")
+                        await app.tick()
+                    except Exception as exc:
+                        if args.once:
+                            raise
+                        print(time.ctime(), exc if type(exc) is RuntimeError else type(exc).__name__, flush=True)
                     if args.once:
-                        raise
-                    print(time.ctime(), exc if type(exc) is RuntimeError else type(exc).__name__, flush=True)
-                if args.once:
-                    break
-                await asyncio.sleep(interval)
-        finally:
-            await web.aclose()
+                        break
+                    await asyncio.sleep(interval)
+            finally:
+                await web.aclose()
+    finally:
+        lease.release(Path.cwd(), owner, token)
 
 
 async def doctor_cli(args):
@@ -908,7 +1063,37 @@ def main():
                         help="아카이브 폴더(또는 루트)의 파일 해시·크기·건수·index 를 검증 (외부 요청 0)")
     parser.add_argument("--free-plan-checklist", action="store_true",
                         help="Slack 무료 플랜 전환 점검표(90일 경계·채널 수·연동 앱 수)를 출력")
+    parser.add_argument("--check-deploy", action="store_true",
+                        help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
+    parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,
+                        help="--check-deploy 의 점검 모드 (기본: EXECUTION_MODE)")
+    parser.add_argument("--set-owner-mode", choices=["pc", "cloud"], default=None,
+                        help="운영 주체 모드를 명시적으로 바꿉니다 (state/owner-mode.json). 반대 주체 실행은 거부됩니다")
+    parser.add_argument("--fallback-approve", default=None, metavar="ID",
+                        help="게시 여부 불명(ambiguous) 폴백 항목을 사람이 대조한 뒤 다시 보내도록 승인합니다")
     args = parser.parse_args()
+    if args.fallback_approve:
+        checker = fallback.FallbackNotifier(Demo(), Path.cwd(), os.environ)
+        result = checker.approve(args.fallback_approve)
+        if result is None:
+            print(f"폴백 항목 {args.fallback_approve} 을(를) 찾지 못했습니다")
+            raise SystemExit(2)
+        print(result)
+        return
+    if args.set_owner_mode:
+        switched, message = lease.switch_mode(Path.cwd(), args.set_owner_mode)
+        print(message)
+        if not switched:
+            raise SystemExit(2)
+        return
+    if args.check_deploy:
+        from . import preflight
+
+        if (Path.cwd() / ".env").exists():
+            load_dotenv(".env", encoding="utf-8-sig")
+        checks = preflight.run_preflight(Path.cwd(), dict(os.environ), args.deploy_mode)
+        print(preflight.render(checks))
+        raise SystemExit(0 if not any(c["status"] == "fail" for c in checks) else 1)
     if args.verify_archive:
         verify_archive_cli(args)
     elif args.free_plan_checklist:

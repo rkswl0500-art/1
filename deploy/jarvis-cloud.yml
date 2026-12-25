@@ -29,6 +29,20 @@ jobs:
         with:
           node-version: '22'
       - run: pip install .
+      - name: Preflight (env + secret scan)
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL: ${{ secrets.SLACK_CHANNEL }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          STATE_PASSWORD: ${{ secrets.STATE_PASSWORD }}
+          GOG_URL: ${{ secrets.GOG_URL }}
+          GOG_SHA256: ${{ secrets.GOG_SHA256 }}
+          GOG_CONFIG_B64: ${{ secrets.GOG_CONFIG_B64 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          EXECUTION_MODE: cloud
+        run: jarvis-daemon --check-deploy --deploy-mode cloud
       - name: Install compatible gog and restore file keyring
         env:
           URL: ${{ secrets.GOG_URL }}
@@ -88,6 +102,8 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           WATCH_GMAIL: ${{ vars.WATCH_GMAIL || '0' }}
           WATCH_CALENDAR: ${{ vars.WATCH_CALENDAR || '0' }}
+          JARVIS_OWNER: cloud-${{ github.run_id }}
+          JARVIS_ROLE: cloud
         run: |
           test -n "$SLACK_CHANNEL"
           jarvis-daemon --once --cloud
@@ -99,7 +115,7 @@ jobs:
         run: |
           mkdir -p state logs
           files=""
-          for f in state/processed.json state/budget.json state/breaker.json logs/token_usage.jsonl state/*.bak; do
+          for f in state/processed.json state/budget.json state/breaker.json state/fallback.json state/lease.json state/owner-mode.json logs/token_usage.jsonl state/*.bak logs/fallback/*; do
             [ -f "$f" ] && files="$files $f"
           done
           test -n "$files" || exit 0

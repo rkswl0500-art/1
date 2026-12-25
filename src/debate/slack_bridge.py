@@ -457,7 +457,10 @@ class SlackWeb:
         messages = body.get("messages")
         return [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
 
-    async def post(self, channel: str, text: str, *, thread_ts: str | None = None) -> dict:
+    async def post(self, channel: str, text: str, *, thread_ts: str | None = None,
+                   client_msg_id: str | None = None, metadata: dict | None = None) -> dict:
+        """메시지 게시. client_msg_id 는 같은 값으로 다시 보내면 Slack 이 중복 게시를 거절한다.
+        metadata.event_payload.id 는 복구 후 채널 이력에서 같은 메시지를 찾는 표식이다."""
         payload: dict[str, Any] = {
             "channel": channel,
             "text": text,
@@ -467,6 +470,10 @@ class SlackWeb:
         }
         if thread_ts:
             payload["thread_ts"] = thread_ts
+        if client_msg_id:
+            payload["client_msg_id"] = client_msg_id
+        if metadata:
+            payload["metadata"] = metadata
         return await self._call("chat.postMessage", payload)
 
     async def aclose(self) -> None:

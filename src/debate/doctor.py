@@ -228,6 +228,16 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
     except ValueError as exc:
         checks.append(_check("아카이브 경로", "fail", str(exc)))
 
+    data, _ = load_json(root / "state/fallback.json", None)
+    if isinstance(data, dict):
+        active = bool(data.get("fallback_active"))
+        detail = (f"폴백 모드 · 게시 연속 실패 {data.get('consecutive_failures', 0)}회 · 대기 큐 확인 필요" if active
+                  else f"정상 (연속 실패 {data.get('consecutive_failures', 0)}회 · 총 실패 {data.get('total_failures', 0)}회)")
+        checks.append(_check("Slack 폴백 상태", "warn" if active else "ok", detail,
+                             "logs/fallback/ 요약과 이메일 초안을 보고 Slack 복구를 기다리세요" if active else ""))
+    else:
+        checks.append(_check("Slack 폴백 상태", "ok", "기록 없음 — 폴백 없이 동작 중"))
+
     if not online:
         checks.append(_check("Slack 연결", "warn", "생략 (--online 으로 확인)"))
         if mode in {"local", "hybrid"}:

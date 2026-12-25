@@ -43,7 +43,10 @@ async def test_status_restart(tmp_path, command):
         assert app.state["done"] == ["status:1.0"]
     web.post.assert_awaited_once()
     call = web.post.await_args
-    assert call.kwargs == {"thread_ts": "1.0"}
+    # v9: 게시마다 고유 메시지 ID(중복 게시 방지용 client_msg_id·metadata)가 함께 간다
+    assert call.kwargs["thread_ts"] == "1.0"
+    assert set(call.kwargs) == {"thread_ts", "client_msg_id", "metadata"}
+    assert call.kwargs["metadata"]["event_payload"]["id"]
     assert all(x in call.args[1] for x in ["WATCH_SLACK=ON", "WATCH_GMAIL=OFF", "99,877", "0.75", "123", "0.25"])
 
 
