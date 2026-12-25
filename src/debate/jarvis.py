@@ -139,16 +139,19 @@ class Daemon:
         remote = [m for m in configured if not m.startswith("ollama/")]
         self.local_team = team(",".join(configured if self.mode == "local" else local) or LOCAL)
         self.cloud_team = []
+        self.primary_models = []
+        self.fallback_models = []
         self.cloud_candidates = []
         if self.mode != "local":
             available = [p for p in FREE_TIER_PRESETS if env.get(p.api_key_env, "").strip()]
             choices = [m for m in remote if any(m.startswith(p.name + "/") for p in available)]
             if not choices:
                 choices = [p.name + "/" + p.models[0] for p in available]
-            # 폴백 체인: 설정한 원격 모델 → 나머지 키 있는 무료 프리셋의 첫 모델 → (다 열리면) 규칙 필터
+            # 정상 팀 = 설정한 원격 모델(없으면 키 있는 프리셋 전체). 예비 후보는 그것들이 회로로 막혔을 때만.
             used = {c.split("/", 1)[0] for c in choices}
-            fallback = [p.name + "/" + p.models[0] for p in available if p.name not in used]
-            self.cloud_candidates = choices + fallback
+            self.primary_models = choices
+            self.fallback_models = [p.name + "/" + p.models[0] for p in available if p.name not in used]
+            self.cloud_candidates = self.primary_models + self.fallback_models
             if choices:
                 self.cloud_team = team(",".join(choices))
         self.cloud_specs = team(",".join(self.cloud_candidates)) if self.cloud_candidates else []
@@ -199,27 +202,35 @@ class Daemon:
         if not isinstance(self.state.get("last_shifts"), list):
             self.state["last_shifts"] = []
         if self.recovered:
-            self.state["jobs"].setdefault(
-                "recovery:boot",
-                dict(notice="recovery", thread=None,
-                     body="⚠ *상태 복구* — state/processed.json 이 손상돼 .bak 에서 불러왔습니다.\n최근 처리·대기 목록을 확인하세요."),
-            )
+            # .bak 은 한 박자 늦은 상태다. Slack과 대조하기 전에는 아무것도 게시·원장 쓰기를 하지 않는다.
+            self.state["hold"] = "recovered_from_bak"
         self.save()
 
     def choose_cloud(self, now):
-        """회로가 열린 제공자를 건너뛰고 지금 쓸 무료 팀을 고른다."""
-        if not self.cloud_candidates:
+        """회로가 열린 제공자를 건너뛰고 지금 쓸 무료 팀을 고른다.
+
+        정상모드에서는 정상 팀(primary)만 쓴다. primary 가 모두 열렸을 때만 예비 후보(fallback)로
+        바꾼다 — 정상 때 후보 전체를 섮으면 참가자가 3–4명이 되거나 다른 제공자에게 섞여 나간다.
+        """
+        if not self.primary_models:
             return [], "무료 키 없음 → 규칙 필터"
         open_names = self.breaker.open_providers(now)
-        models = [m for m in self.cloud_candidates if m.split("/", 1)[0] not in open_names]
-        skipped = [m.split("/", 1)[0] for m in self.cloud_candidates if m.split("/", 1)[0] in open_names]
-        if not models:
-            return [], "전 제공자 회로 열림 → 규칙 필터"
-        specs = team(",".join(models))
-        if skipped:
-            providers = ", ".join(dict.fromkeys(m.split("/", 1)[0] for m in models))
-            return specs, f"{', '.join(dict.fromkeys(skipped))} 회로 열림 → {providers}"
-        return specs, "없음"
+        primary = [m for m in self.primary_models if m.split("/", 1)[0] not in open_names]
+        skipped = list(dict.fromkeys(
+            m.split("/", 1)[0] for m in self.primary_models if m.split("/", 1)[0] in open_names
+        ))
+        if primary:
+            specs = team(",".join(primary))
+            if skipped:
+                providers = ", ".join(dict.fromkeys(m.split("/", 1)[0] for m in primary))
+                return specs, f"{', '.join(skipped)} 회로 열림 → {providers}"
+            return specs, "없음"
+        backup = [m for m in self.fallback_models if m.split("/", 1)[0] not in open_names]
+        if backup:
+            specs = team(",".join(backup))
+            providers = ", ".join(dict.fromkeys(m.split("/", 1)[0] for m in backup))
+            return specs, f"{', '.join(skipped)} 회로 열림 → {providers}"
+        return [], "전 제공자 회로 열림 → 규칙 필터"
 
     def provider_failed(self, provider, now, error, fatal):
         """회로가 새로 열렸을 때 한 번 알린다(제공자·시간당 구간 dedupe)."""
@@ -245,11 +256,13 @@ class Daemon:
             for name in {spec.provider for spec in self.specs}:
                 slot = self.slots[name]
                 inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
+                now_fn = lambda: self._now or datetime.now(calendar.KST)  # noqa: E731
                 if not self.fake:
-                    inner = breaker.BreakerGuard(inner, self.breaker, name,
-                                                 now_fn=lambda: self._now or datetime.now(calendar.KST),
-                                                 on_trip=self.provider_failed)
-                providers[name] = MeteredProvider(Guard(name, inner, self.budget, ts, rows), meter)
+                    # 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다(BreakerGate).
+                    inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=now_fn, on_trip=self.provider_failed)
+                guarded = Guard(name, inner, self.budget, ts, rows)
+                gate = breaker.BreakerGate(guarded, self.breaker, name, now_fn)
+                providers[name] = MeteredProvider(gate, meter)
             return ProviderPool(providers)
 
         result = await run_consensus(
@@ -361,12 +374,13 @@ class Daemon:
                                          now_fn=lambda: self._now or datetime.now(calendar.KST),
                                          on_trip=self.provider_failed)
         guard = Guard(name, inner, self.budget, key, self.state.setdefault("filter_logs", []))
+        gate = breaker.BreakerGate(guard, self.breaker, name, lambda: self._now or datetime.now(calendar.KST))
         try:
-            return await gmail.classify(guard, model, mail)
+            return await gmail.classify(gate, model, mail)
         finally:
             self.save()
             if inner is not self.local_filter:
-                await guard.aclose()
+                await gate.aclose()
 
     def queue_budget_alerts(self, now):
         """임계치를 넘은 만큼 알림 작업을 큐에 넣는다 — 날짜+임계치당 하루 1회."""
@@ -449,6 +463,9 @@ class Daemon:
     async def tick(self, now=None):
         now = now.astimezone(calendar.KST) if now else datetime.now(calendar.KST)
         self._now = now
+        if self.state.get("hold"):
+            # .bak 복구 뒤에는 사용자가 Slack을 대조하고 hold 를 지울 때까지 아무것도 하지 않는다.
+            raise RuntimeError("hold: state recovered from .bak — Slack 스레드를 대조한 뒤 state/processed.json 의 hold 를 지우세요")
         if self.mode == "hybrid":
             self.health = "정상 (모의)" if self.fake else await status.ollama_health()
             if self.health.startswith("정상") and not self.breaker.is_open("ollama", now):
@@ -460,6 +477,8 @@ class Daemon:
             self.specs, self.fallback = self.choose_cloud(now)
         elif self.breaker.is_open("ollama", now):
             self.specs, self.fallback = [], "Ollama 회로 열림 → 호출 대기"
+        else:
+            self.specs, self.fallback = self.local_team, "없음"     # local: 회로가 닫히면 자동 복귀
         events = []
         mail = ["조회 실패" if self.gmail else "감지 꺼짐"]
         self.budget.roll()
@@ -481,7 +500,11 @@ class Daemon:
                         if gap:
                             s.setdefault("clamped_ranges", []).append(gap)
                             s["clamped_ranges"] = s["clamped_ranges"][-20:]
-                    high, items = await slack.poll(self.web, self.channel, cursor)
+                    inclusive = bool(
+                        self.free_plan and cursor and cursor != "0"
+                        and float(cursor) == float(archive.free_plan_cutoff(now))
+                    )
+                    high, items = await slack.poll(self.web, self.channel, cursor, inclusive=inclusive)
                     s["cursors"][name] = max(high, cursor, key=float)
                 elif name == "calendar":
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)

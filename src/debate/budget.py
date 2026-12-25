@@ -6,11 +6,13 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from . import monitor
 from .provider import FatalError
 
 
-def today():
-    return datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+def today(now=None):
+    now = now or datetime.now(timezone(timedelta(hours=9)))
+    return now.astimezone(timezone(timedelta(hours=9))).date().isoformat()
 
 
 def _fsync_dir(path: Path) -> None:
@@ -44,8 +46,12 @@ def atomic(path, data):
         except (ValueError, OSError):
             pass            # 손상된 이전 파일은 .bak 을 덮어쓰지 않는다
         else:
+            # .bak 자체도 원자적으로 교체한다(반쪽 백업 금지)
+            bak = path.with_name(path.name + ".bak")
+            bak_tmp = path.with_name(path.name + ".bak.tmp")
             try:
-                shutil.copyfile(path, path.with_name(path.name + ".bak"))
+                shutil.copyfile(path, bak_tmp)
+                os.replace(bak_tmp, bak)
             except OSError:
                 pass
     tmp.replace(path)
@@ -79,22 +85,82 @@ class Budget:
     전액 청구한다(기존 규약 유지).
     """
 
-    def __init__(self, root, tokens, usd, rates):
+    def __init__(self, root, tokens, usd, rates, clock=None):
         self.path = root / "logs/token_usage.jsonl"
         self.state = root / "state/budget.json"
         self.limit = tokens, Decimal(usd)
         if tokens < 0 or not self.limit[1].is_finite() or self.limit[1] < 0:
             raise ValueError("Daily Cap")
         self.rates = rates
-        data, self.recovered = load_json(self.state, {})
-        self.data = data if isinstance(data, dict) else {}
+        self._clock = clock or (lambda: datetime.now(timezone(timedelta(hours=9))))
+        bak = self.state.with_name(self.state.name + ".bak")
+        had_state = self.state.exists() or bak.exists()
+        data, recovered = load_json(self.state, None)
+        self.recovered = False
+        self.rebuilt = False
+        if isinstance(data, dict):
+            self.data = data
+            self.recovered = recovered
+        elif had_state:
+            # 최초 실행이 아니라 원본·백업 모두 손상된 경우 — 사용 로그로 복구를 시도하고,
+            # 확인할 수 없으면 호출을 멈춘다(예산이 늘어나는 폭로 초기화 금지).
+            self.rebuilt = True
+            rebuilt = self._from_log()
+            self.data = rebuilt if rebuilt is not None else dict(
+                day=self._today(), tokens=0, usd="0", paused=True, warned=False, corrupt=True
+            )
+        else:
+            self.data = {}                     # 최초 실행
         if "pending" in self.data:
-            self.recover()
+            self.recover()                     # 복구 전에 멈춘 예약부터 정산
         self.roll()
+        reconciled = self._reconcile()         # 백업·초기화로 사용량이 줄어드는 것을 막는다
+        if self.recovered or self.rebuilt or reconciled or (self.data.get("corrupt") and had_state):
+            atomic(self.state, self.data)
+
+    def _today(self):
+        return today(self._clock())
+
+    def _from_log(self):
+        """오늘 사용 로그에서 상태를 다시 계산한다. 로그도 없으면 None."""
+        day = self._today()
+        rows = monitor.load_usage(self.path.parent.parent, day)
+        if not rows:
+            return None
+        tokens = sum(monitor._int(r.get("input")) + monitor._int(r.get("output")) for r in rows)
+        usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows), Decimal(0))
+        return dict(day=day, tokens=tokens, usd=str(usd), paused=False, warned=False, rebuilt_from_log=True)
+
+    def _reconcile(self):
+        """상태 사용량이 로그 합계보다 적으면 로그 값으로 올린다. 줄이는 방향은 없다."""
+        if not self.data:
+            return False
+        day = self.data.get("day") or self._today()
+        rows = monitor.load_usage(self.path.parent.parent, day)
+        if not rows:
+            return False
+        log_tokens = sum(monitor._int(r.get("input")) + monitor._int(r.get("output")) for r in rows)
+        log_usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows), Decimal(0))
+        changed = False
+        if log_tokens > int(self.data.get("tokens") or 0):
+            self.data["tokens"] = log_tokens
+            changed = True
+        try:
+            current_usd = Decimal(str(self.data.get("usd") or "0"))
+        except ArithmeticError:
+            current_usd = Decimal(0)
+        if log_usd > current_usd:
+            self.data["usd"] = str(log_usd)
+            changed = True
+        if changed:
+            self.data["paused"] = self.exhausted(1, Decimal("0.000000000001"))
+            self.data.pop("corrupt", None)     # 로그로 확인됐으니 손상 표시를 뗐다
+        return changed
 
     def roll(self):
-        if self.data.get("day") != today():
-            self.data = dict(day=today(), tokens=0, usd="0", paused=False, warned=False)
+        day = self._today()
+        if self.data.get("day") != day:
+            self.data = dict(day=day, tokens=0, usd="0", paused=False, warned=False)
             atomic(self.state, self.data)
 
     def exhausted(self, tokens=0, usd=0):
@@ -116,7 +182,7 @@ class Budget:
             self.data["paused"] = True
             atomic(self.state, self.data)
             raise FatalError("Daily Cap")
-        self.data["pending"] = dict(day=today(), at=datetime.now(timezone.utc).isoformat(), ts=ts, model=model, input=i, output=o,
+        self.data["pending"] = dict(day=self._today(), at=datetime.now(timezone.utc).isoformat(), ts=ts, model=model, input=i, output=o,
                                     usd=str(cost), estimated=True, purpose=req.purpose, call_id=uuid.uuid4().hex)
         atomic(self.state, self.data)
 

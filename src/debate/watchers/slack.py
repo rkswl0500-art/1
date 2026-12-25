@@ -11,8 +11,10 @@ COMMANDS = {
 }
 
 
-async def poll(web, channel, oldest):
+async def poll(web, channel, oldest, inclusive=False):
     params = dict(channel=channel, oldest=oldest, limit=100)
+    if inclusive:
+        params["inclusive"] = True
     high = oldest
     items = {}
     while True:

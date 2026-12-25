@@ -13,7 +13,7 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from . import archive, notify, status
+from . import archive, breaker, notify, status
 from .budget import load_json
 from .config import FREE_TIER_PRESETS, execution_mode
 
@@ -138,6 +138,25 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
         checks.append(_check("조용한 시간", "fail", f"설정 오류 ({exc})",
                              "QUIET_START·QUIET_END 를 HH:MM 쌍으로, QUIET_AUTO 는 0/1"))
 
+    try:
+        threshold = int(env.get("BREAKER_THRESHOLD") or 3)
+        cooldown = int(env.get("BREAKER_COOLDOWN_S") or 600)
+        max_cooldown = int(env.get("BREAKER_MAX_COOLDOWN_S") or 3600)
+        if threshold < 1 or cooldown < 1 or max_cooldown < cooldown:
+            raise ValueError
+        checks.append(_check("회로 차단기 설정", "ok", f"{threshold}회 · {cooldown}초 · 최대 {max_cooldown}초"))
+    except ValueError:
+        checks.append(_check("회로 차단기 설정", "fail", "BREAKER_* 값이 올바르지 않음",
+                             "BREAKER_THRESHOLD≥1, BREAKER_COOLDOWN_S≥1, BREAKER_MAX_COOLDOWN_S≥COOLDOWN_S"))
+    try:
+        from .jarvis import _positive_int, _thresholds
+
+        pcts = _thresholds(env.get("ALERT_THRESHOLDS", "50,80"))
+        bucket = _positive_int(env.get("API_ALERT_BUCKET_HOURS", "6"), "API_ALERT_BUCKET_HOURS")
+        checks.append(_check("예산 경고 설정", "ok", f"임계치 {pcts or '없음'}% · API 경고 {bucket}시간 구간"))
+    except ValueError:
+        checks.append(_check("예산 경고 설정", "fail", "ALERT_THRESHOLDS(1~99)·API_ALERT_BUCKET_HOURS(≥1) 확인"))
+
     exe, ver = _node_version()
     parsed = _parse_version(ver)
     if exe and parsed and parsed >= (22, 0, 0):
@@ -166,8 +185,7 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
                 checks.append(_check(f"state/{name}", "warn", "본 파일 없음 · .bak 만 있음"))
             continue
         try:
-            json.loads(path.read_text(encoding="utf8"))
-            checks.append(_check(f"state/{name}", "ok", "정상"))
+            parsed = json.loads(path.read_text(encoding="utf8"))
         except (ValueError, OSError):
             data, recovered = load_json(path, None)
             if recovered and isinstance(data, dict):
@@ -176,7 +194,18 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
             else:
                 checks.append(_check(f"state/{name}", "fail", "손상 · .bak 도 없음",
                                      "백업에서 복원하거나 파일을 옮겨 두고 다시 시작"))
+            continue
+        # 문법만 보지 않고 필수 필드까지 확인한다.
+        checks.append(_state_fields(name, parsed))
+
+    data, _ = load_json(root / "state/processed.json", None)
+    if isinstance(data, dict) and data.get("hold"):
+        checks.append(_check("상태 복구 보류(hold)", "warn", f"hold={data['hold']} — 외부 게시 보류 중",
+                             "Slack 스레드를 대조한 뒤 state/processed.json 의 hold 를 지우세요"))
     data, _ = load_json(root / "state/budget.json", None)
+    if isinstance(data, dict) and data.get("corrupt"):
+        checks.append(_check("예산 상태", "fail", "budget.json 손상 · 로그로도 복구 불가 → 호출 중지 상태",
+                             "사람이 로그와 대조한 뒤 state/budget.json 을 정리하세요"))
     if isinstance(data, dict) and data.get("paused"):
         checks.append(_check("오늘 예산", "warn",
                              f"호출 중지 상태 · {data.get('tokens', 0)} tokens · USD {data.get('usd', '0')} (KST 자정 해제)"))
@@ -217,7 +246,7 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
             body = await web._call("auth.test", {})
             checks.append(_check("Slack 연결", "ok", f"team {body.get('team_id', '?')} · bot {body.get('user_id', '?')}"))
         except Exception as exc:  # noqa: BLE001 - 진단은 무엇이든 결과로 남긴다
-            checks.append(_check("Slack 연결", "fail", f"{type(exc).__name__}: {exc}",
+            checks.append(_check("Slack 연결", "fail", breaker.redact(f"{type(exc).__name__}: {exc}"),
                                  "토큰·권한·채널 초대 확인"))
     if own and web is not None:
         await web.aclose()
@@ -229,13 +258,33 @@ async def diagnose(root: Path | str, env: dict, *, online: bool = False, web=Non
     return checks
 
 
+def _state_fields(name: str, parsed) -> dict:
+    """state 파일의 필수 필드를 확인한다."""
+    if not isinstance(parsed, dict):
+        return _check(f"state/{name}", "fail", "JSON 객체가 아님")
+    if name == "processed.json":
+        ok = isinstance(parsed.get("channel"), str) and isinstance(parsed.get("done"), list) \
+            and isinstance(parsed.get("jobs"), dict)
+        return _check(f"state/{name}", "ok" if ok else "fail",
+                      f"정상 (처리 {len(parsed.get('done', []))}건 · 대기 {len(parsed.get('jobs', {}))}건)" if ok
+                      else "필수 필드(channel·done·jobs) 누락")
+    if name == "budget.json":
+        ok = all(k in parsed for k in ("day", "tokens", "usd", "paused"))
+        return _check(f"state/{name}", "ok" if ok else "fail",
+                      f"정상 ({parsed.get('tokens')} 토큰 · USD {parsed.get('usd')})" if ok
+                      else "필수 필드(day·tokens·usd·paused) 누락")
+    ok = isinstance(parsed.get("providers"), dict)
+    return _check(f"state/{name}", "ok" if ok else "fail",
+                  f"정상 ({len(parsed.get('providers', {}))}개 제공자 기록)" if ok else "providers 필드 누락")
+
+
 def render(checks: list[dict]) -> str:
     lines = []
     for c in checks:
         mark = STATUS_MARK[c["status"]]
-        line = f"[{mark}] {c['name']}: {c['detail']}"
+        line = breaker.redact(f"[{mark}] {c['name']}: {c['detail']}")
         if c["status"] != "ok" and c.get("hint"):
-            line += f"\n      → {c['hint']}"
+            line += f"\n      → {breaker.redact(c['hint'])}"
         lines.append(line)
     ok = sum(1 for c in checks if c["status"] == "ok")
     warn = sum(1 for c in checks if c["status"] == "warn")

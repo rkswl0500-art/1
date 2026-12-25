@@ -15,12 +15,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 
 from .budget import atomic, load_json
 from .provider import FatalError
 
 KST = timezone(timedelta(hours=9))
 FATAL_OPEN_MIN_S = 3600
+
+#: 비밀값이 섞일 수 있는 예외 메시지에서 키 모양 문자열을 지운다.
+_SECRET_RE = re.compile(
+    r"(?:sk-(?:proj-|or-)?|xoxb-|xoxp-|xoxa-|gsk_|AIza)[A-Za-z0-9_\-]{6,}"
+)
+
+
+def redact(text: str) -> str:
+    return _SECRET_RE.sub("***", str(text))
+
+
+class CircuitOpenError(Exception):
+    """회로가 열려 있어 호출 자체를 하지 않았다. 예산 차감·실패 횟수 증가 없음."""
 
 
 def _parse(value) -> datetime | None:
@@ -65,7 +79,7 @@ class Breaker:
         was_opened = bool(entry.get("open_until"))
         half_open = was_opened and not currently_open
         entry["failures"] = int(entry.get("failures") or 0) + 1
-        entry["last_error"] = str(error)[:160]
+        entry["last_error"] = redact(error)[:160]
         entry["last_failure"] = now.isoformat()
         tripped = False
         if currently_open:
@@ -99,6 +113,29 @@ class Breaker:
                    "open_until": entry.get("open_until")}
             for name, entry in self.data["providers"].items()
         }
+
+
+class BreakerGate:
+    """예산 예약 **전에** 회로를 검사한다. 열려 있으면 호출·예약·실패 집계 없이 거부.
+
+    반열림 시험은 직렬 호출에서 한 번만 일어난다 — 시험이 실패하면 BreakerGuard 가
+    바로 회로를 다시 열기 때문이다.
+    """
+
+    def __init__(self, inner, breaker: Breaker, provider: str, now_fn):
+        self._inner = inner
+        self.name = getattr(inner, "name", provider)
+        self.breaker = breaker
+        self.provider = provider
+        self._now = now_fn
+
+    async def chat(self, req):
+        if self.breaker.is_open(self.provider, self._now()):
+            raise CircuitOpenError(self.provider)
+        return await self._inner.chat(req)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 class BreakerGuard:

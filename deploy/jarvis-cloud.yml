@@ -88,8 +88,10 @@ jobs:
           PASS: ${{ secrets.STATE_PASSWORD }}
         run: |
           mkdir -p state logs
-          files="state/processed.json state/budget.json logs/token_usage.jsonl"
-          test -f state/breaker.json && files="$files state/breaker.json"
+          files="state/processed.json logs/token_usage.jsonl"
+          for f in state/budget.json state/breaker.json state/*.bak; do
+            [ -f "$f" ] && files="$files $f"
+          done
           tar cf checkpoint.tar $files
           printf '%s\n' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o state.gpg checkpoint.tar
       - uses: actions/cache/save@v4

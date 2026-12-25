@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from debate import doctor
-from debate.budget import Budget, atomic, load_json
-from debate.breaker import Breaker, BreakerGuard
+from debate import doctor, monitor
+from debate.budget import Budget, Guard, atomic, load_json
+from debate.breaker import Breaker, BreakerGate, BreakerGuard, CircuitOpenError
 from debate.jarvis import Daemon
 from debate.models import ChatRequest
 from debate.provider import FatalError, RateLimitError
@@ -114,6 +114,87 @@ async def test_breaker_guard_records_failures_and_trips_once(tmp_path):
         await g2.chat(req)                     # 한 번의 401 로 바로 열린다
     assert b2.is_open("groq-free", NOW + timedelta(minutes=30))
     assert len(trips) == 2 and trips[1][3] is True
+    # 오류 메시지에 섞인 키 모양 문자열은 지운다
+    b2.record_failure("groq-free", NOW, "401 key sk-proj-ABCDEF123456789 xoxb-1234567890-abcdef", fatal=True)
+    assert "sk-proj" not in b2.data["providers"]["groq-free"]["last_error"]
+    assert "xoxb-" not in b2.data["providers"]["groq-free"]["last_error"]
+
+
+async def test_breaker_gate_rejects_before_budget_and_does_not_count_failure(tmp_path):
+    for d in ("state", "logs"):
+        (tmp_path / d).mkdir()
+    clock = {"now": NOW}
+    b = Breaker(tmp_path / "b.json", threshold=3, cooldown_s=600)
+    b.record_failure("x", NOW, "FatalError", fatal=True)
+    budget = Budget(tmp_path, 100000, "1", {"x/m": [0, 0]}, clock=lambda: clock["now"])
+    calls = {"n": 0}
+
+    class Inner:
+        name = "x"
+
+        async def chat(self, req):
+            calls["n"] += 1
+            raise RateLimitError("429")
+
+        async def aclose(self):
+            pass
+
+    rows: list = []
+    guard = Guard("x", Inner(), budget, "1", rows)
+    gate = BreakerGate(guard, b, "x", lambda: clock["now"])
+    req = ChatRequest("m", (), max_tokens=10)
+    with pytest.raises(CircuitOpenError):
+        await gate.chat(req)
+    # 회로가 거부한 호출은 실행도, 예산 예약·차감도, 실패 횟수 증가도 없다
+    assert calls["n"] == 0
+    assert budget.data["tokens"] == 0 and "pending" not in budget.data
+    assert b.data["providers"]["x"]["failures"] == 1
+
+
+async def test_half_open_allows_one_trial_then_reopens(tmp_path):
+    for d in ("state", "logs"):
+        (tmp_path / d).mkdir()
+    clock = {"now": NOW}
+    b = Breaker(tmp_path / "b.json", threshold=1, cooldown_s=600, max_cooldown_s=3600)
+    budget = Budget(tmp_path, 100000, "1", {"x/m": [0, 0]}, clock=lambda: clock["now"])
+    calls = {"n": 0}
+    trips = []
+
+    class Inner:
+        name = "x"
+
+        async def chat(self, req):
+            calls["n"] += 1
+            raise RateLimitError("429")
+
+        async def aclose(self):
+            pass
+
+    now_fn = lambda: clock["now"]  # noqa: E731
+    rows: list = []
+    inner = BreakerGuard(Inner(), b, "x", now_fn=now_fn, on_trip=lambda *a: trips.append(a))
+    gate = BreakerGate(Guard("x", inner, budget, "1", rows), b, "x", now_fn)
+    req = ChatRequest("m", (), max_tokens=10)
+    with pytest.raises(RateLimitError):
+        await gate.chat(req)                     # 1번째 실패 → threshold 1 → 열림
+    assert b.is_open("x", clock["now"]) and len(trips) == 1
+    with pytest.raises(CircuitOpenError):
+        await gate.chat(req)                     # 같은 시각: 거부, 호출 없음
+    assert calls["n"] == 1
+    tokens_after_first = budget.data["tokens"]
+
+    clock["now"] = NOW + timedelta(seconds=601)  # cooldown 경과 → 반열림 시험 1회
+    with pytest.raises(RateLimitError):
+        await gate.chat(req)
+    assert calls["n"] == 2
+    assert b.is_open("x", clock["now"])         # 실패 → cooldown 2배(1200초)로 재개방
+    assert b.data["providers"]["x"]["cooldown_s"] == 1200
+    assert len(trips) == 1                       # 재개방은 새 알림 아님
+    tokens_before_reject = budget.data["tokens"]
+    with pytest.raises(CircuitOpenError):
+        await gate.chat(req)
+    assert calls["n"] == 2 and budget.data["tokens"] == tokens_before_reject
+    assert tokens_before_reject >= tokens_after_first
 
 
 async def test_cloud_falls_back_when_provider_breaker_opens(tmp_path):
@@ -125,12 +206,13 @@ async def test_cloud_falls_back_when_provider_breaker_opens(tmp_path):
     }
     app = Daemon(tmp_path, web, None, env, True)
     await app.tick(NOW)
-    # 설정한 groq 이 먼저, 키가 있는 다른 무료 프리셋(gemini)이 폴백 후보
-    assert [s.provider for s in app.specs] == ["groq-free", "gemini-free"] and app.fallback == "없음"
+    # 정상일 때는 primary 팀만 — 설정한 groq 하나로 두 역할.
+    assert [s.provider for s in app.specs] == ["groq-free", "groq-free"] and app.fallback == "없음"
 
     for _ in range(3):
         app.breaker.record_failure("groq-free", NOW, "RateLimitError")
     await app.tick(NOW + timedelta(minutes=5))
+    # groq 이 열리면 예비 후보(gemini)로 폴백
     assert [s.provider for s in app.specs] == ["gemini-free", "gemini-free"]
     assert "groq-free 회로 열림" in app.fallback and "gemini-free" in app.fallback
 
@@ -138,10 +220,24 @@ async def test_cloud_falls_back_when_provider_breaker_opens(tmp_path):
     await app.tick(NOW + timedelta(minutes=9))            # groq cooldown(10분) 안 · gemini fatal(1시간) 안
     assert app.specs == [] and "전 제공자 회로 열림" in app.fallback
 
-    # cooldown 이 지나면 groq-free 반열림 시험 허용 → 다시 후보에 든다(gemini 는 아직 차단)
+    # cooldown 이 지나면 groq-free 반열림 시험 허용 → 다시 primary 팀으로 돌아온다(gemini 는 아직 차단)
     later = NOW + timedelta(minutes=11)
     await app.tick(later)
     assert [s.provider for s in app.specs] == ["groq-free", "groq-free"]
+    assert app.fallback == "없음"
+
+
+async def test_local_specs_restored_after_breaker_closes(tmp_path):
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    await app.tick(NOW)
+    assert app.specs is app.local_team and app.fallback == "없음"
+    for _ in range(3):
+        app.breaker.record_failure("ollama", NOW, "TimeoutError")
+    await app.tick(NOW + timedelta(minutes=1))
+    assert app.specs == [] and "Ollama 회로 열림" in app.fallback
+    await app.tick(NOW + timedelta(minutes=11))            # cooldown(10분) 지남 → 자동 복귀
+    assert app.specs is app.local_team and app.fallback == "없음"
 
 
 async def test_provider_failed_queues_one_breaker_notice(tmp_path):
@@ -207,20 +303,50 @@ def test_budget_recovery_does_not_double_charge_when_log_row_exists(tmp_path):
     assert b3.data["tokens"] == 130 + 138
 
 
-def test_budget_state_recovers_from_bak(tmp_path):
+def test_budget_state_recovers_from_bak_and_reconciles_usage_log(tmp_path):
     for d in ("state", "logs"):
         (tmp_path / d).mkdir()
-    b = Budget(tmp_path, 100000, "1", {"x": [1, 2]})
-    b.data["tokens"] = 500
-    atomic(b.state, b.data)                    # 1차: 원본만
-    b.data["tokens"] = 900
-    atomic(b.state, b.data)                    # 2차: .bak = 500
-    b.state.write_text("{broken", encoding="utf8")
-    b2 = Budget(tmp_path, 100000, "1", {"x": [1, 2]})
-    assert b2.recovered is True and b2.data["tokens"] == 500
+    today = monitor.today_kst()
+    rows = [
+        {"at": datetime.now(monitor.KST).astimezone(monitor.KST).isoformat(), "day": today,
+         "ts": "x", "model": "x", "input": 800, "output": 100, "usd": "0", "estimated": False}
+    ]
+    (tmp_path / "logs/token_usage.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf8"
+    )
+    state = tmp_path / "state/budget.json"
+    atomic(state, {"day": today, "tokens": 400, "usd": "0", "paused": False, "warned": False})
+    atomic(state, {"day": today, "tokens": 500, "usd": "0", "paused": False, "warned": False})  # .bak = 400
+    state.write_text("{broken", encoding="utf8")
+    b = Budget(tmp_path, 100000, "1", {"x": [0, 0]})
+    assert b.recovered is True
+    assert b.data["tokens"] == 900             # .bak(400)이 아니라 로그 합계(900) 이상을 유지
+    assert not b.data["paused"]
 
 
-async def test_daemon_recovers_processed_json_from_bak(tmp_path):
+def test_budget_both_corrupt_uses_log_or_pauses(tmp_path):
+    for d in ("state", "logs"):
+        (tmp_path / d).mkdir()
+    state = tmp_path / "state/budget.json"
+    state.write_text("{broken", encoding="utf8")
+    (tmp_path / "state/budget.json.bak").write_text("also broken", encoding="utf8")
+    # 로그도 없으면 조용히 0으로 초기화하지 않고 호출 중지
+    b = Budget(tmp_path, 100000, "1", {"x": [0, 0]})
+    assert b.rebuilt is True and b.data["paused"] is True and b.data.get("corrupt") is True
+    req = ChatRequest("x", (), max_tokens=10)
+    with pytest.raises(FatalError):
+        b.reserve("x", "1", req)
+
+    # 로그가 있으면 그 합계로 복구한다
+    today = monitor.today_kst()
+    row = {"at": datetime.now(monitor.KST).astimezone(monitor.KST).isoformat(), "day": today,
+           "ts": "x", "model": "x", "input": 300, "output": 50, "usd": "0", "estimated": False}
+    (tmp_path / "logs/token_usage.jsonl").write_text(json.dumps(row) + "\n", encoding="utf8")
+    b2 = Budget(tmp_path, 100000, "1", {"x": [0, 0]})
+    assert b2.data["tokens"] == 350 and not b2.data["paused"] and not b2.data.get("corrupt")
+
+
+async def test_daemon_recovers_processed_json_from_bak_with_hold(tmp_path):
     web = Web()
     app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
     app.state["done"] = ["x:1"]
@@ -232,10 +358,16 @@ async def test_daemon_recovers_processed_json_from_bak(tmp_path):
     app2 = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
     assert app2.recovered is True
     assert app2.state["done"] == ["x:1"]                 # .bak 으로 복구
-    assert "recovery:boot" in app2.state["jobs"]
+    assert app2.state["hold"] == "recovered_from_bak"    # 대조 전까지 외부 게시·원장 쓰기 보류
+    with pytest.raises(RuntimeError, match="hold"):
+        await app2.tick(NOW)
+    assert not web.posts
+    # Slack을 대조한 뒤 hold 를 지우면 이어서 동작한다
+    del app2.state["hold"]
+    app2.save()
     await app2.tick(NOW)
-    assert any("상태 복구" in text for text, _ in web.posts)
-    assert "recovery:boot" in app2.state["done"]
+    assert not web.posts
+    assert "x:1" in app2.state["done"]
 
 
 async def test_daemon_rejects_double_corrupted_state(tmp_path):
@@ -253,19 +385,24 @@ async def test_free_plan_clamps_old_slack_cursor(tmp_path):
     web = Web()
     env = {"OLDEST": "0", "WATCH_SLACK": "1", "SLACK_FREE_PLAN": "1", "DAILY_TOKENS": "500000"}
     app = Daemon(tmp_path, web, None, env, True)
+    cutoff = f"{(NOW - timedelta(days=90)).timestamp():.6f}"
+    web.messages = [dict(ts=cutoff, text="[상태]", user="U1")]     # 90일 경계에 정확히 걸친 메시지
     await app.tick(NOW)
     hist = [p for m, p in web.calls if m == "conversations.history"]
-    cutoff = f"{(NOW - timedelta(days=90)).timestamp():.6f}"
-    assert hist[0]["oldest"] == cutoff
+    assert hist[0]["oldest"] == cutoff and hist[0].get("inclusive") is True
     assert app.state["clamped_ranges"][-1]["reason"] == "free_plan_90d_limit"
     assert float(app.state["cursors"]["slack"]) >= float(cutoff)
+    # 경계에 정확히 걸친 메시지도 받았다
+    assert f"status:{cutoff}" in app.state["done"]
+    assert any("*Jarvis 상태*" in text for text, _ in web.posts)
 
     web2 = Web()
     (tmp_path / "off").mkdir()
     app2 = Daemon(tmp_path / "off", web2, None, {"OLDEST": "0", "WATCH_SLACK": "1"}, True)
     await app2.tick(NOW)
     hist2 = [p for m, p in web2.calls if m == "conversations.history"]
-    assert hist2[0]["oldest"] == "0" and "clamped_ranges" not in app2.state
+    assert hist2[0]["oldest"] == "0" and "inclusive" not in hist2[0]
+    assert "clamped_ranges" not in app2.state
 
 
 # ── jarvis doctor ────────────────────────────────────────────────────────────
@@ -336,6 +473,45 @@ async def test_doctor_detects_corrupt_state_with_bak_and_paused_budget(tmp_path,
     by = {c["name"]: c for c in checks}
     assert by["state/processed.json"]["status"] == "warn" and "복구" in by["state/processed.json"]["detail"]
     assert by["오늘 예산"]["status"] == "warn" and "호출 중지" in by["오늘 예산"]["detail"]
+
+
+async def test_doctor_checks_state_fields_hold_breaker_config_and_redacts(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor, "_node_version", lambda: ("/usr/bin/node", "v22.1.0"))
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state/processed.json").write_text(json.dumps({"channel": "C", "jobs": {}}), encoding="utf8")
+    (tmp_path / "state/breaker.json").write_text(json.dumps({"schema": 1}), encoding="utf8")
+    env = {"SLACK_BOT_TOKEN": "xoxb-1234567890", "SLACK_CHANNEL": "C1", "EXECUTION_MODE": "local",
+           "BREAKER_THRESHOLD": "3", "BREAKER_COOLDOWN_S": "600"}
+    checks = await doctor.diagnose(tmp_path, env, online=False)
+    by = {c["name"]: c for c in checks}
+    assert by["state/processed.json"]["status"] == "fail" and "필수 필드" in by["state/processed.json"]["detail"]
+    assert by["state/breaker.json"]["status"] == "fail"
+    assert by["회로 차단기 설정"]["status"] == "ok"
+
+    # hold 가 있으면 경고
+    (tmp_path / "state/processed.json").write_text(
+        json.dumps({"channel": "C", "done": [], "jobs": {}, "hold": "recovered_from_bak"}), encoding="utf8"
+    )
+    checks2 = await doctor.diagnose(tmp_path, env, online=False)
+    assert any(c["name"] == "상태 복구 보류(hold)" and c["status"] == "warn" for c in checks2)
+
+    # 잘못된 breaker 설정은 실패
+    bad = dict(env, BREAKER_COOLDOWN_S="5000", BREAKER_MAX_COOLDOWN_S="3600")
+    checks3 = await doctor.diagnose(tmp_path, bad, online=False)
+    assert any(c["name"] == "회로 차단기 설정" and c["status"] == "fail" for c in checks3)
+
+    # 온라인 오류 메시지에 섞인 비밀값은 지운다
+    class LeakyWeb:
+        async def _call(self, method, payload):
+            raise RuntimeError("auth failed with token xoxb-SECRETSECRET123 and sk-proj-LEAKLEAK123456")
+
+        async def aclose(self):
+            pass
+
+    checks4 = await doctor.diagnose(tmp_path, env, online=True, web=LeakyWeb())
+    text4 = doctor.render(checks4)
+    assert "xoxb-SECRETSECRET123" not in text4 and "sk-proj-LEAKLEAK123456" not in text4
+    assert "***" in text4
 
 
 def test_doctor_cli_runs_without_env(tmp_path):
