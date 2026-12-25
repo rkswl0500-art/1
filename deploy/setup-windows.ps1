@@ -50,7 +50,7 @@ try {
     exit 1
 }
 
-# 2) 가상환경 (있으면 재사용)
+# 2) 가상환경 (있으면 재사용, Python 3.12 인지 확인)
 $venv = Join-Path $root ".venv"
 $venvPy = Join-Path $venv "Scripts\python.exe"
 if (-not (Test-Path $venvPy)) {
@@ -60,10 +60,25 @@ if (-not (Test-Path $venvPy)) {
 } else {
     Write-Host "== 1/5 가상환경 재사용 ==" -ForegroundColor Cyan
 }
+try {
+    $venvVersion = (& $venvPy -c "import sys; print(str(sys.version_info.major) + '.' + str(sys.version_info.minor))").Trim()
+} catch {
+    Write-Host "[실패] .venv 의 Python 을 실행할 수 없습니다. .venv 폴더를 지우고 다시 실행하세요." -ForegroundColor Red
+    exit 1
+}
+if ($venvVersion -ne "3.12") {
+    Write-Host "[실패] .venv 의 Python 이 $venvVersion 입니다(3.12 필요). .venv 폴더를 지우고 다시 실행하세요." -ForegroundColor Red
+    exit 1
+}
+Write-Host ".venv Python $venvVersion 확인"
 
 # 3) 의존성
 Write-Host "== 2/5 의존성 설치 ==" -ForegroundColor Cyan
 & $venvPy -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[실패] pip 업그레이드 실패. 네트워크를 확인하고 다시 실행하세요." -ForegroundColor Red
+    exit 1
+}
 & $venvPy -m pip install -e ".[dev,api]"
 if ($LASTEXITCODE -ne 0) { throw "pip install 실패" }
 
@@ -105,10 +120,13 @@ Write-Host "== 다음 단계 ==" -ForegroundColor Cyan
 Write-Host "1. .env 에 SLACK_BOT_TOKEN, SLACK_CHANNEL, SHEET_ID 와 무료 API 키를 채웁니다."
 Write-Host "2.  .\.venv\Scripts\python.exe -m debate.jarvis --doctor --online   (Slack, Ollama 확인)"
 Write-Host "3.  .\.venv\Scripts\python.exe -m debate.jarvis --replay          (24시간 리플레이 증거)"
-Write-Host "4.  .\.venv\Scripts\python.exe -m debate.jarvis --once            (한 번 실제 실행. 게시, 원장 쓰기 주의)"
+Write-Host "4.  .\.venv\Scripts\python.exe -m debate.jarvis --once            (한 번 실제 실행. Slack 게시, 시트 쓰기를 합니다)"
 Write-Host "5.  .\scripts\register.ps1 -Mode Task                             (로그인 시 자동 시작)"
+Write-Host "종료 코드: 0 성공 · 1 설치, 검증 실패 · 2 진단(--doctor) 실패"
 Write-Host "자세한 설명은 JARVIS.md 를 보세요."
 if ($doctorCode -ne 0) {
-    Write-Host "참고: --doctor 에 실패 항목이 있습니다(대개 .env 값 미입력). 위 체크리스트를 먼저 채우세요." -ForegroundColor Yellow
+    Write-Host "참고: --doctor 에 실패 항목이 있습니다(대개 .env 값 미입력). 위 체크리스트를 먼저 채우고 다시 실행하세요." -ForegroundColor Yellow
+    exit 2
 }
+Write-Host "[완료] 설치, 검증, 진단 모두 통과했습니다." -ForegroundColor Green
 exit 0

@@ -114,7 +114,7 @@ def _positive_int(raw, name):
 class Daemon:
     def __init__(
         self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None,
-        clock=None,
+        clock=None, provider_factory=None,
     ):
         self.lead = int(env.get("BRIEFING_MINUTES", "60"))
         if not 1 <= self.lead <= 1440:
@@ -134,6 +134,7 @@ class Daemon:
         self.free_plan = (env.get("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"})
         self._now = None
         self._clock = clock                    # 가상 시계(리플레이 테스트). None 이면 실제 시각
+        self.provider_factory = provider_factory   # 리플레이·장애 시험용 제공자 주입
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
         configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
@@ -271,9 +272,12 @@ class Daemon:
             providers = {}
             for name in {spec.provider for spec in self.specs}:
                 slot = self.slots[name]
-                inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
+                if self.provider_factory is not None:
+                    inner = self.provider_factory(slot)
+                else:
+                    inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
                 now_fn = self.call_now
-                if not self.fake:
+                if self.provider_factory is not None or not self.fake:
                     # 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다(BreakerGate).
                     inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=now_fn, on_trip=self.provider_failed)
                 guarded = Guard(name, inner, self.budget, ts, rows)

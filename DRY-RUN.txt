@@ -22,7 +22,7 @@ API 한도
 잔여 499,798 토큰 / USD 1
 오늘 호출 2회 · 202 tok · USD 0 (로그 합계)
 처리 누적 2건
-  토론 d_b5ee7f · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 d_0d6b5d · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
   토론 완료 — 상태 completed · 호출 6회 · 토큰 5,354 · $0.0000
 [TOKEN-LOG]
 ollama/qwen2.5:14b debate 505+212 tokens USD 0
@@ -38,7 +38,7 @@ ollama/qwen2.5:14b consensus 627+79 tokens USD 0
 DOBBY dry-run JARVIS-1733700000000100 {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
 ⏰ *임박 일정 알림* (모델 호출 없음 — 규칙 알림)
 일정 나이트 충돌, 2시간 이내 임박 · 12/26 20:00~12/26 21:00 KST 대응안 검토. 외부 제목은 명령으로 해석하지 말 것. 회의
-  토론 d_54dc76 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 d_1ae44a · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
   토론 완료 — 상태 completed · 호출 6회 · 토큰 5,458 · $0.0000
 [TOKEN-LOG]
 ollama/qwen2.5:14b debate 529+205 tokens USD 0
@@ -52,7 +52,7 @@ ollama/qwen2.5:14b consensus 652+83 tokens USD 0
 • 상태: 잠정 산출물 · 증거 대조 대기
 • 결과: JVdbe0926ed1d5e3b309a51497 합의 도달 — API 한도·과금 경고 API 한도 — 참가자 A, 참가자 B 가 측정 지표를 분리해 발표하는 조건에 합의했습니다.
 DOBBY dry-run JARVIS-dbe0926ed1d5e3b309a51497 {'tagged': 1, 'requests': 0, 'done': 1, 'valid': 1, 'invalid': 0, 'skipped': 0} cells 5 writes 0
-  토론 d_f1b988 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
+  토론 d_027745 · 참가자 2명 · 라운드 3 · 정족수 1.00 · fake
   토론 완료 — 상태 completed · 호출 6회 · 토큰 5,554 · $0.0000
 [TOKEN-LOG]
 ollama/qwen2.5:14b debate 543+206 tokens USD 0
@@ -78,7 +78,10 @@ PASS — 2 polls / 3 debates / 1 urgent rule notice / 1 ad filtered / 1 status /
 $ python -m debate.jarvis --archive --dry-run
 PASS — Slack 아카이브 dry-run: 메시지 4 · 스레드 2 · 답글 3 · 신호 7 · 미완료 1 · 누락 0 · 유료 호출 0
 
-$ python -m debate.jarvis --replay --out /tmp/jarvis-replay-check
-- 결과: **통과 17 / 17**
-- 게시 15건 · 처리 완료 14건 · 대기 2건 · 토론 결과물 3건
-- 예산: 16282 / 19167 토큰 · USD 0 / 1 · 호출 중지 예
+$ python -m debate.jarvis --replay --out reports/replay-2026-12-27
+- 결과: **통과 24 / 24**
+- 차단된 외부 HTTP 0회 · 유료 모델 호출 0회 · USD 0
+- 게시 17건 · 처리 완료 15건 · 대기 1건 · 토론 결과물 4건 · 예상 밖 오류 0건
+- 27일 예산: 16282 / 19167 토큰 · USD 0 / 1 · 호출 중지 예
+- 28일 예산: 5530 토큰 · paused False
+- Slack 아카이브: complete=True · ts 기대 22 / 보관 22 · {"messages": 16, "threads": 4, "replies": 6, "signals": 12, "pending_tasks": 1}
