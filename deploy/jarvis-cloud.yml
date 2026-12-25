@@ -103,6 +103,7 @@ jobs:
           WATCH_GMAIL: ${{ vars.WATCH_GMAIL || '0' }}
           WATCH_CALENDAR: ${{ vars.WATCH_CALENDAR || '0' }}
           JARVIS_OWNER: cloud-${{ github.run_id }}
+          JARVIS_ROLE: cloud
         run: |
           test -n "$SLACK_CHANNEL"
           jarvis-daemon --once --cloud
@@ -114,7 +115,7 @@ jobs:
         run: |
           mkdir -p state logs
           files=""
-          for f in state/processed.json state/budget.json state/breaker.json state/fallback.json state/lease.json logs/token_usage.jsonl state/*.bak logs/fallback/*; do
+          for f in state/processed.json state/budget.json state/breaker.json state/fallback.json state/lease.json state/owner-mode.json logs/token_usage.jsonl state/*.bak logs/fallback/*; do
             [ -f "$f" ] && files="$files $f"
           done
           test -n "$files" || exit 0

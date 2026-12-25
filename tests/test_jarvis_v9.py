@@ -6,6 +6,8 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from debate import fallback, lease, preflight
 from debate.fallback import FallbackNotifier
 from debate.jarvis import Daemon, Demo
@@ -137,7 +139,8 @@ async def test_probe_success_recovers_and_flushes_queue_in_order(tmp_path):
     texts = [p["text"] for p in web.posts]
     assert texts[0] == "새 알림 D"
     assert texts[1] == "알림 A" and texts[2] == "알림 B"
-    assert texts[3].startswith("↪ (원래 thread 1.0 회신)") and texts[3].endswith("알림 C")
+    # 원래 스레드 답글은 스레드를 유지해 다시 전달된다 (채널로 내려오지 않는다)
+    assert texts[3] == "알림 C" and web.posts[3]["thread_ts"] == "1.0"
     assert "Slack 연결 복구" in texts[4] and "3건을 전달했습니다" in texts[4]
     st = notifier.status()
     assert st["fallback_active"] is False and st["consecutive_failures"] == 0
@@ -342,7 +345,8 @@ def test_preflight_cli_check_deploy(tmp_path):
     root = _prep_root(tmp_path)
     (root / ".env").write_text(
         "EXECUTION_MODE=cloud\nSLACK_BOT_TOKEN=xoxb-unittest-1234\n"
-        "SLACK_CHANNEL=C0CPX0X7BAL\nGEMINI_API_KEY=AIza" + "b" * 35 + "\nSLACK_FREE_PLAN_DATE=2027-01-02\n",
+        "SLACK_CHANNEL=C0CPX0X7BAL\nSHEET_ID=sheet123\nGEMINI_API_KEY=AIza" + "b" * 35
+        + "\nSLACK_FREE_PLAN_DATE=2027-01-02\n",
         encoding="utf8",
     )
     proc = subprocess.run(
@@ -375,15 +379,282 @@ def test_deploy_preflight_wrapper_runs():
 
 
 def test_lease_single_writer_renew_expire_release(tmp_path):
-    assert lease.acquire(tmp_path, "pc:1", 600, now_epoch=1000) is True
+    t1 = lease.acquire(tmp_path, "pc:1", 600, now_epoch=1000)
+    assert t1
     # 다른 주인은 살아 있는 동안 거부
-    assert lease.acquire(tmp_path, "cloud:9", 600, now_epoch=1100) is False
+    assert lease.acquire(tmp_path, "cloud:9", 600, now_epoch=1100) is None
     assert "owner=pc:1" in lease.describe(tmp_path)
-    assert lease.renew(tmp_path, "cloud:9", 600, now_epoch=1100) is False
-    assert lease.renew(tmp_path, "pc:1", 600, now_epoch=1200) is True
+    assert lease.renew(tmp_path, "cloud:9", "wrong", 600, now_epoch=1100) is False
+    assert lease.renew(tmp_path, "pc:1", t1, 600, now_epoch=1200) is True
+    # 같은 owner 이름이라도 다른 실행(token)이 살아 있는 임대를 덮어쓰거나 지울 수 없다
+    assert lease.acquire(tmp_path, "pc:1", 600, now_epoch=1200) is None
+    assert lease.release(tmp_path, "pc:1", "other-run-token") is False
+    assert "owner=pc:1" in lease.describe(tmp_path)
     # heartbeat 가 ttl 을 넘기면 죽은 임대로 보고 넘겨받는다
-    assert lease.acquire(tmp_path, "cloud:9", 600, now_epoch=1200 + 601) is True
-    assert lease.release(tmp_path, "pc:1") is False          # 남의 임대는 못 지운다
-    assert lease.release(tmp_path, "cloud:9") is True
+    t2 = lease.acquire(tmp_path, "cloud:9", 600, now_epoch=1200 + 601)
+    assert t2 and t2 != t1
+    assert lease.renew(tmp_path, "pc:1", t1, 600, now_epoch=1900) is False   # 밀려난 실행은 갱신 실패
+    assert lease.release(tmp_path, "cloud:9", t2) is True
     assert lease.describe(tmp_path) == "임대 없음"
-    assert lease.acquire(tmp_path, "pc:1", 600, now_epoch=2000) is True   # 임대 없으면 누구나
+    # 같은 token 으로 다시 acquire 하면 같은 실행으로 보고 갱신을 허용한다
+    assert lease.acquire(tmp_path, "pc:1", 600, now_epoch=2000, token="run-A") == "run-A"
+    assert lease.acquire(tmp_path, "pc:1", 600, now_epoch=2050, token="run-A") == "run-A"
+    assert lease.release(tmp_path, "pc:1", "run-A") is True
+
+
+def test_owner_mode_requires_explicit_switch_between_pc_and_cloud(tmp_path):
+    ok, message = lease.ensure_mode(tmp_path, "pc", now=NOW)
+    assert ok and lease.read_mode(tmp_path) == "pc"
+    ok, message = lease.ensure_mode(tmp_path, "pc")
+    assert ok
+    # 반대 주체는 명시적 전환 없이는 거부된다
+    ok, message = lease.ensure_mode(tmp_path, "cloud", now=NOW)
+    assert ok is False and "pc" in message and "--set-owner-mode cloud" in message
+    lease.set_mode(tmp_path, "cloud", now=NOW)
+    assert lease.read_mode(tmp_path) == "cloud"
+    ok, message = lease.ensure_mode(tmp_path, "cloud")
+    assert ok
+    ok, message = lease.ensure_mode(tmp_path, "pc")
+    assert ok is False and "--set-owner-mode pc" in message
+    with pytest.raises(ValueError):
+        lease.set_mode(tmp_path, "vm")
+
+
+class TimeoutAfterPostWeb:
+    """Slack 은 메시지를 받았는데 응답이 유실된 상황(시간 초과)을 흉내낸다."""
+
+    def __init__(self, record_on_timeout: bool):
+        self.record_on_timeout = record_on_timeout
+        self.posted: list[dict] = []
+        self.attempts = 0
+        self.down = False
+        self.with_metadata = True
+
+    async def post(self, channel, text, *, thread_ts=None, client_msg_id=None, metadata=None):
+        self.attempts += 1
+        if self.down:
+            raise RuntimeError("slack 503")
+        record = {"channel": channel, "text": text, "thread_ts": thread_ts, "ts": f"{7000 + self.attempts}.1"}
+        if self.with_metadata and metadata:
+            record["metadata"] = metadata
+        if self.record_on_timeout:
+            # 보냈지만 응답이 늦어 시간 초과
+            self.posted.append(record)
+            raise TimeoutError("read timed out")
+        self.posted.append(record)
+        return {"ok": True, "ts": record["ts"]}
+
+    async def history(self, channel, *, limit=50, oldest=None):
+        return [dict(m) for m in self.posted if m["channel"] == channel][-limit:]
+
+
+async def test_ambiguous_timeout_is_reconciled_from_history_without_double_post(tmp_path):
+    web = TimeoutAfterPostWeb(record_on_timeout=True)
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="5"), clock=clock)
+
+    reply = await notifier.post("C1", "중요 알림 — 게시됐는지 불명")
+    assert reply["fallback"] is True and reply["ambiguous"] is True
+    entry = notifier.entries[0]
+    assert entry["status"] == "ambiguous"
+    assert "게시 여부 불명" in (tmp_path / "logs/fallback/fallback-2026-12-26.md").read_text(encoding="utf8")
+    assert len(web.posted) == 1                       # Slack 은 이미 받았다
+
+    # Slack 복구: 새 글 게시 성공 → 대기 항목은 이력에서 같은 ID(metadata)를 찾아 재게시하지 않는다
+    web.down = False
+    web.record_on_timeout = False
+    with_metadata_id = web.posted[0]["metadata"]["event_payload"]["id"]
+    assert with_metadata_id == entry["id"]
+    await notifier.post("C1", "복구 후 새 글")
+    texts = [p["text"] for p in web.posted]
+    assert texts[:2] == ["중요 알림 — 게시됐는지 불명", "복구 후 새 글"]
+    assert "Slack 연결 복구" in texts[2] and "1건을 전달했습니다" in texts[2]
+    assert notifier.entries[0]["status"] == "delivered" and notifier.entries[0]["ts"] == "7001.1"
+    assert notifier.status()["queued"] == 0 and notifier.status()["delivered"] == 1
+
+
+async def test_ambiguous_without_history_match_is_reposted_with_same_client_msg_id(tmp_path):
+    web = TimeoutAfterPostWeb(record_on_timeout=True)
+    web.record_on_timeout = False        # 기존에 받은 기록이 없음 → 이력 대조에서 못 찾음
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="5"), clock=clock)
+    # 시간 초과를 직접 흉내: post 는 기록하지 않고 TimeoutError
+    web.posted.clear()
+
+    async def timeout_post(channel, text, *, thread_ts=None, client_msg_id=None, metadata=None):
+        web.attempts += 1
+        raise TimeoutError("read timed out")
+    web.post = timeout_post                        # type: ignore[method-assign]
+    reply = await notifier.post("C1", "다시 보내야 할 알림")
+    assert reply["ambiguous"] is True
+    assert notifier.entries[0]["status"] == "ambiguous"
+
+    sent_kwargs: list[dict] = []
+
+    async def ok_post(channel, text, *, thread_ts=None, client_msg_id=None, metadata=None):
+        sent_kwargs.append({"text": text, "client_msg_id": client_msg_id, "metadata": metadata})
+        return {"ok": True, "ts": "8888.1"}
+    web.post = ok_post                             # type: ignore[method-assign]
+
+    res = await notifier.flush_pending("C1", clock.now)
+    assert res["delivered"] == 1 and notifier.entries[0]["status"] == "delivered"
+    target = next(k for k in sent_kwargs if k["text"] == "다시 보내야 할 알림")
+    assert target["client_msg_id"] == fallback.client_msg_id(notifier.entries[0]["id"])
+    assert target["metadata"]["event_payload"]["id"] == notifier.entries[0]["id"]
+
+
+async def test_single_failure_then_success_flushes_the_queue(tmp_path):
+    web = FlakyWeb()
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="2"), clock=clock)
+    await notifier.post("C1", "한 번 실패한 알림")       # 1회 실패: 아직 폴백 모드는 아님
+    assert notifier.status()["queued"] == 1 and notifier.state["fallback_active"] is False
+
+    web.fail = False
+    await notifier.post("C1", "다음 알림은 성공")
+    assert notifier.status()["queued"] == 0 and notifier.status()["delivered"] == 1
+    texts = [p["text"] for p in web.posts]
+    assert texts[0] == "다음 알림은 성공"
+    assert "한 번 실패한 알림" in texts and any("Slack 연결 복구" in t for t in texts)
+
+
+async def test_flush_pending_without_new_messages_respects_cooldown(tmp_path):
+    web = FlakyWeb()
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(), clock=clock)
+    await notifier.post("C1", "알림 1")
+    await notifier.post("C1", "알림 2")
+    assert notifier.state["fallback_active"] is True
+
+    # 쿨다운 전에는 새 알림이 없어도 아무것도 하지 않는다
+    clock.advance(seconds=100)
+    assert await notifier.flush_pending("C1", clock.now) is None
+    assert web.attempts == 2
+
+    # 쿨다운이 지나면 새 알림 없이도 전달을 시도한다
+    web.fail = False
+    clock.advance(seconds=250)
+    res = await notifier.flush_pending("C1", clock.now)
+    assert res and res["delivered"] == 2 and res["failed"] is False
+    assert notifier.status()["queued"] == 0 and notifier.state["fallback_active"] is False
+    assert [p["text"] for p in web.posts][:2] == ["알림 1", "알림 2"]
+    assert any("Slack 연결 복구" in p["text"] for p in web.posts)
+    assert await notifier.flush_pending("C1", clock.now) is None     # 남은 대기 없음
+
+
+class RecordingLedger:
+    def __init__(self):
+        self.synced: list[dict] = []
+
+    def sync(self, channel, job):
+        if not job.get("posted"):
+            raise AssertionError("posted ts 없이 원장 동기화")
+        self.synced.append({"channel": channel, "task": job["task"], "posted": job["posted"]})
+
+
+async def test_daemon_syncs_ledger_after_fallback_delivery(tmp_path):
+    clock = Clock()
+    web = OutageWeb()
+    web.fail = True
+    ledger = RecordingLedger()
+    env = {"OLDEST": "0", "DAILY_TOKENS": "500000", "FALLBACK_AFTER": "2", "FALLBACK_COOLDOWN_S": "300"}
+    app = Daemon(tmp_path, web, ledger, env, True, clock=clock)
+    job = {"topic": "[실행] 확인", "user": "U1", "thread": "1.1", "body": "[DOPI-REQ] 업무",
+           "task": "JARVIS-x", "marker": "JVx"}
+    app.state["jobs"]["99.0"] = job
+    app.save()
+    await app.tick()                                  # 게시 실패 → 폴백 보관, 원장 동기화는 보류
+    assert "99.0" in app.state["done"]
+    assert ledger.synced == []
+    pending = app.state.get("pending_ledger") or {}
+    assert len(pending) == 1 and job["fallback_id"] in pending
+
+    clock.advance(seconds=301)
+    web.fail = False
+    await app.tick()                                  # 새 글 없이 틱 끝의 flush_pending 이 전달
+    assert len(ledger.synced) == 1
+    assert ledger.synced[0]["task"] == "JARVIS-x" and ledger.synced[0]["posted"]
+    assert app.state.get("pending_ledger") == {}
+    assert app.notifier.status()["queued"] == 0
+
+
+def test_preflight_blocks_paid_rates_unless_allowed_and_requires_sheet_id(tmp_path):
+    root = _prep_root(tmp_path)
+    paid = _good_env(RATES='{"groq-free/openai/gpt-oss-120b":[1.5,0]}')
+    fails = {c["name"]: c for c in preflight.run_preflight(root, paid, "cloud") if c["status"] == "fail"}
+    assert "유료 호출 차단(ALLOW_PAID_API)" in fails
+    assert "groq-free/openai/gpt-oss-120b" in fails["유료 호출 차단(ALLOW_PAID_API)"]["detail"]
+    allowed = preflight.run_preflight(root, dict(paid, ALLOW_PAID_API="1"), "cloud")
+    assert not any(c["status"] == "fail" for c in allowed)
+    assert any(c["name"] == "유료 호출 차단(ALLOW_PAID_API)" and c["status"] == "warn" for c in allowed)
+
+    no_sheet = _good_env()
+    del no_sheet["SHEET_ID"]
+    sheet_fails = {c["name"]: c for c in preflight.run_preflight(root, no_sheet, "cloud") if c["status"] == "fail"}
+    assert "SHEET_ID (필수)" in sheet_fails
+    zero = preflight.run_preflight(root, _good_env(DAILY_TOKENS="0"), "cloud")
+    assert any(c["name"] == "무료 사용량 상한(DAILY_TOKENS)" and c["status"] == "fail" for c in zero)
+
+
+def test_preflight_scan_checks_git_tracked_env_and_eml_and_env_star(tmp_path):
+    root = _prep_root(tmp_path)
+    secret = "xoxb-" + "7" * 28
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+    (root / ".gitignore").write_text(".env\nstate/\nlogs/\narchive/\n", encoding="utf8")
+    (root / ".env").write_text(f"SLACK_BOT_TOKEN={secret}\n", encoding="utf8")
+    (root / "logs").mkdir()
+    (root / "logs" / "tracked.log").write_text(secret, encoding="utf8")
+    # .gitignore 에 있어도 강제로 추적된 파일은 반드시 검사돼야 한다
+    subprocess.run(["git", "-C", str(root), "add", "-f", ".env", "logs/tracked.log"], check=True)
+    (root / ".env.prod").write_text(f"TOKEN={secret}\n", encoding="utf8")           # 추적 안 됨 .env.* → 검사
+    (root / "mail.eml").write_text(f"Subject: x\n\n{secret}\n", encoding="utf8")   # .eml → 검사
+    scan = preflight.scan_secrets(root)
+    files = {(f["file"], f["kind"]) for f in scan["findings"]}
+    assert ("logs/tracked.log", "Slack 토큰") in files
+    assert (".env", "Slack 토큰") in files
+    assert (".env.prod", "Slack 토큰") in files
+    assert ("mail.eml", "Slack 토큰") in files
+    assert secret not in json.dumps(scan, ensure_ascii=False)
+
+
+def test_preflight_scan_limit_and_unreadable_are_not_silently_ok(tmp_path):
+    root = tmp_path / "scan"
+    root.mkdir()
+    (root / "a.txt").write_text("clean\n", encoding="utf8")
+    (root / "b.txt").write_text("clean\n", encoding="utf8")
+    limited = preflight.scan_secrets(root, max_files=1)
+    assert limited["ok"] is False and limited["limit_hit"] is True
+    assert limited["scanned_files"] == 1
+    # 너무 큰 파일은 조용히 건너뛰지 않고 errors 에 남긴다
+    big = tmp_path / "big"
+    _prep_root(big)
+    (big / "huge.txt").write_text("x" * (preflight.MAX_SCAN_BYTES + 10), encoding="utf8")
+    scan = preflight.scan_secrets(big)
+    assert scan["ok"] is False and any(e["error"] == "too_large" for e in scan["errors"])
+
+
+def test_daemon_blocks_paid_rates_without_allow_paid_api(tmp_path):
+    env = {"OLDEST": "0", "WATCH_SLACK": "0", "EXECUTION_MODE": "cloud", "GROQ_API_KEY": "mock",
+           "MODELS": "groq-free/openai/gpt-oss-120b", "DAILY_TOKENS": "500000",
+           "RATES": '{"groq-free/openai/gpt-oss-120b":[2,0]}'}
+    with pytest.raises(ValueError, match="ALLOW_PAID_API"):
+        Daemon(tmp_path, FlakyWeb(), Demo(), env, True)
+    app = Daemon(tmp_path, FlakyWeb(), Demo(), dict(env, ALLOW_PAID_API="1"), True)
+    assert app.mode == "cloud"
+
+
+def test_docker_and_deploy_files_are_consistent():
+    root = Path(__file__).resolve().parents[1]
+    dockerignore = (root / ".dockerignore").read_text(encoding="utf8").splitlines()
+    assert "!deploy/" in dockerignore and "!deploy/**" in dockerignore
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf8")
+    assert "COPY --chown=10001:10001 deploy ./deploy" in dockerfile and "HEALTHCHECK" in dockerfile
+    compose = (root / "docker-compose.yml").read_text(encoding="utf8")
+    assert "JARVIS_ROLE: cloud" in compose and "./state:/app/state" in compose
+    cloud = (root / "deploy" / "jarvis-cloud.yml").read_text(encoding="utf8")
+    assert "--check-deploy --deploy-mode cloud" in cloud and "JARVIS_ROLE: cloud" in cloud
+    assert "state/owner-mode.json" in cloud and "logs/fallback/*" in cloud
+    ps1 = (root / "deploy" / "preflight.ps1").read_bytes()
+    assert ps1.startswith(b"\xef\xbb\xbf") and b"[string]$Mode" in ps1 and b"ValidateSet" in ps1

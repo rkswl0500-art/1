@@ -181,6 +181,20 @@ class Daemon:
             a, b = rates[model]
             if not (0 <= float(a) < float("inf") and 0 <= float(b) < float("inf")):
                 raise ValueError("invalid rates")
+        # 유료 호출 차단: 클라우드/하이브리드 모드에서 RATES 에 0 이 아닌 단가가 있는 모델은
+        # ALLOW_PAID_API=1 을 명시하지 않으면 쓰지 않는다(무료 키·단가 0 가정만으로는 과금을 막을 수 없다).
+        if self.mode != "local" and (env.get("ALLOW_PAID_API", "0").strip().lower() not in {"1", "true", "yes"}):
+            paid = []
+            for spec in self.cloud_specs:
+                model = spec.provider + "/" + spec.model
+                try:
+                    a, b = rates.get(model, [0, 0])
+                    if float(a) > 0 or float(b) > 0:
+                        paid.append(model)
+                except (TypeError, ValueError):
+                    paid.append(model)
+            if paid:
+                raise ValueError("ALLOW_PAID_API")
         for folder in ("logs", "state"):
             (root / folder).mkdir(exist_ok=True)
         self.breaker = breaker.Breaker(
@@ -305,6 +319,33 @@ class Daemon:
         """Slack 게시. 실패하면 FallbackNotifier 가 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다."""
         return await self.notifier.post(channel, text, thread_ts=thread_ts)
 
+    def _sync_pending_ledger(self, delivered, errors):
+        """폴백으로 보관됐다가 Slack 에 다시 전달된 글의 원장 동기화를 마져 한다.
+
+        process() 시점에는 게시 ts 가 없어 원장을 건너뛰었으므로, 전달된 ts 로 지금 동기화한다.
+        실패하면 pending_ledger 에 남겨 다음 틱에 다시 시도한다.
+        """
+        pending = self.state.get("pending_ledger") or {}
+        if not pending:
+            return
+        changed = False
+        for item in delivered or []:
+            entry = pending.get(item.get("id"))
+            if not entry or not item.get("ts"):
+                continue
+            job = {"task": entry["task"], "marker": entry["marker"], "body": entry["body"],
+                   "thread": entry.get("thread"), "posted": item["ts"]}
+            try:
+                self.ledger.sync(self.channel, job)
+            except Exception as exc:  # noqa: BLE001 - 다음 전달에서 다시 시도할 수 있게 남기다
+                errors.append((f"ledger:{item['id']}", type(exc).__name__))
+                continue
+            pending.pop(item["id"], None)
+            changed = True
+        if changed:
+            self.state["pending_ledger"] = pending
+            self.save()
+
     async def alert(self):
         d = self.budget.data
         if d["paused"] and not d["warned"]:
@@ -362,6 +403,13 @@ class Daemon:
                 # Slack 에 못 보냈지만 폴백 큐에 보관됐다 — 게시된 것으로 처리하고 posted 는 비워 둔다.
                 job["posted"] = None
                 job["fallback_file"] = reply.get("fallback_file")
+                job["fallback_id"] = reply.get("queued_id")
+                if job.get("task") and job.get("marker") and reply.get("queued_id"):
+                    # 나중에 폴백 큐가 Slack 으로 전달되면 그 ts 로 원장 동기화를 마저 한다.
+                    self.state.setdefault("pending_ledger", {})[reply["queued_id"]] = {
+                        "task": job["task"], "marker": job["marker"], "body": job["body"],
+                        "thread": job.get("thread"), "ts": ts,
+                    }
             else:
                 job["posted"] = reply.get("ts")
             del job["sending"]
@@ -649,6 +697,12 @@ class Daemon:
                 errors.append((ts, type(exc).__name__))
         if deferred_any:
             self.save()                     # 재시작 뒤에도 '보류됨' 표시가 남도록
+        # 새 알림이 없어도 보관된 폴백 알림이 있으면 주기적으로 복구를 확인해 전달한다
+        try:
+            await self.notifier.flush_pending(self.channel, now)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(("fallback", type(exc).__name__))
+        self._sync_pending_ledger(self.notifier.take_flushed(), errors)
         if errors:
             raise RuntimeError(errors)
 
@@ -867,10 +921,17 @@ async def run(args):
     interval = int(os.getenv("INTERVAL", "300"))
     if not 300 <= interval <= 600:
         raise ValueError("INTERVAL")
+    # 운영 주체 모드(pc | cloud): 한 state 는 한 번에 한 주체만 쓴다. 반대 주체는 명시적 전환 뒤에만 실행된다.
+    role = (os.getenv("JARVIS_ROLE") or ("cloud" if mode == "cloud" else "pc")).strip().lower()
+    ok, message = lease.ensure_mode(Path.cwd(), role)
+    if not ok:
+        print(message, flush=True)
+        raise SystemExit(2)
     # single-writer 임대: 같은 state 폴더를 다른 실행이 쓰고 있으면 이번 실행을 건너뛴다(중복 게시 방지).
     owner = lease.default_owner()
     ttl = interval * 3
-    if not lease.acquire(Path.cwd(), owner, ttl):
+    token = lease.acquire(Path.cwd(), owner, ttl)
+    if token is None:
         print("다른 실행 주체가 state/lease.json 임대를 잡고 있어 이번 실행을 건너뜁니다 —", lease.describe(Path.cwd()), flush=True)
         return
     try:
@@ -882,7 +943,7 @@ async def run(args):
                 app = Daemon(Path.cwd(), web, Ledger(Path.cwd()), dict(os.environ, EXECUTION_MODE=mode))
                 while True:
                     try:
-                        if not lease.renew(Path.cwd(), owner, ttl):
+                        if not lease.renew(Path.cwd(), owner, token, ttl):
                             raise RuntimeError("lease lost — 다른 실행 주체가 state/lease.json 임대를 가져갔습니다")
                         await app.tick()
                     except Exception as exc:
@@ -895,7 +956,7 @@ async def run(args):
             finally:
                 await web.aclose()
     finally:
-        lease.release(Path.cwd(), owner)
+        lease.release(Path.cwd(), owner, token)
 
 
 async def doctor_cli(args):
@@ -939,7 +1000,13 @@ def main():
                         help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
     parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,
                         help="--check-deploy 의 점검 모드 (기본: EXECUTION_MODE)")
+    parser.add_argument("--set-owner-mode", choices=["pc", "cloud"], default=None,
+                        help="운영 주체 모드를 명시적으로 바꿉니다 (state/owner-mode.json). 반대 주체 실행은 거부됩니다")
     args = parser.parse_args()
+    if args.set_owner_mode:
+        data = lease.set_mode(Path.cwd(), args.set_owner_mode)
+        print(f"운영 주체 모드: {data['mode']} ({data['switched_at']}) — state/owner-mode.json")
+        return
     if args.check_deploy:
         from . import preflight
 

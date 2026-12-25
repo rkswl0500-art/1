@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -43,13 +44,14 @@ SCAN_SKIP_DIRS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache",
     "state", "logs", "archive", "reports", "data", "dist", "build", ".mypy_cache",
 }
+#: 아래 건너뜀은 **git 이 추적하지 않는 파일에만** 적용한다. git 이 추적하는 파일(state/·logs/·.env 포함)은
+#: 무조건 검사한다 — .gitignore 에 이름이 있다고 이미 커밋된 파일을 놓치면 안 된다.
 SCAN_SKIP_FILES = {".env"}
 SCAN_SKIP_SUFFIX = {
     ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".gz", ".db", ".sqlite",
-    ".pdf", ".eml", ".xlsx", ".docx", ".ttf", ".woff", ".woff2", ".mp3", ".mp4", ".bin",
+    ".pdf", ".xlsx", ".docx", ".ttf", ".woff", ".woff2", ".mp3", ".mp4", ".bin",
 }
 MAX_SCAN_BYTES = 2_000_000
-SCAN_TEXT_SUFFIX = {".py", ".md", ".txt", ".yml", ".yaml", ".json", ".toml", ".sh", ".ps1", ".cfg", ".ini", ".example", ".cjs", ".js", ".html", ".env"}
 
 
 def _check(name: str, state: str, detail: str, hint: str = "") -> dict:
@@ -80,39 +82,89 @@ def _env_int(env, name: str, default: int, low: int, high: int | None = None) ->
     return True, str(value)
 
 
+def _tracked_files(root: Path) -> set[str] | None:
+    """git 이 추적하는 파일 목록(저장소 루트 기준 상대경로). git 이 없으면 None."""
+    try:
+        proc = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {p for p in proc.stdout.decode("utf8", "replace").split("\0") if p}
+
+
 def scan_secrets(root: Path | str, *, max_files: int = 5000) -> dict:
-    """저장소 파일에서 하드코딩된 시크릿 모양을 찾는다. 값은 결과에 넣지 않는다."""
+    """저장소 파일에서 하드코딩된 시크릿 모양을 찾는다. 값은 결과에 넣지 않는다.
+
+    git 이 추적하는 파일은 건너뜀 규칙(.gitignore 대상 dir·.env·로그 등)보다 우선해서 검사한다.
+    읽기 실패·파일 수 한도 초과도 조용히 통과시키지 않고 ok=False 로 남긴다.
+    """
     root = Path(root)
     findings: list[dict] = []
+    errors: list[dict] = []
     scanned = 0
+    limit_hit = False
+    tracked = _tracked_files(root)
     for path in sorted(root.rglob("*")):
-        if scanned >= max_files:
-            break
+        if path.is_dir() and not path.is_symlink():
+            continue
         rel_parts = path.relative_to(root).parts
-        if any(part in SCAN_SKIP_DIRS for part in rel_parts[:-1]):
+        rel = path.relative_to(root).as_posix()
+        is_tracked = bool(tracked and rel in tracked)
+        if not is_tracked:
+            if any(part in SCAN_SKIP_DIRS for part in rel_parts[:-1]):
+                continue
+            if path.name in SCAN_SKIP_FILES or path.suffix.lower() in SCAN_SKIP_SUFFIX:
+                continue
+        elif path.suffix.lower() in SCAN_SKIP_SUFFIX:
             continue
-        if not path.is_file() or path.is_symlink():
-            continue
-        name = path.name
-        if name in SCAN_SKIP_FILES or path.suffix.lower() in SCAN_SKIP_SUFFIX:
-            continue
-        # .env 본문 파일만 건너뛴다(.env.example 은 스캔).
-        if name.startswith(".env.") and name != ".env.example":
-            continue
-        if path.suffix.lower() not in SCAN_TEXT_SUFFIX and name not in {"Dockerfile", "docker-compose.yml"}:
+        if path.is_symlink():
             continue
         try:
+            if not path.is_file():
+                continue
+        except OSError as exc:
+            errors.append({"file": rel, "error": type(exc).__name__})
+            continue
+        if scanned >= max_files:
+            limit_hit = True
+            break
+        try:
             if path.stat().st_size > MAX_SCAN_BYTES:
+                errors.append({"file": rel, "error": "too_large"})
                 continue
             text = path.read_text(encoding="utf8", errors="ignore")
-        except OSError:
+        except OSError as exc:
+            errors.append({"file": rel, "error": type(exc).__name__})
             continue
         scanned += 1
         for lineno, line in enumerate(text.splitlines(), 1):
             for kind, pattern in SECRET_PATTERNS:
                 if pattern.search(line):
-                    findings.append({"file": path.relative_to(root).as_posix(), "line": lineno, "kind": kind})
-    return {"ok": not findings, "findings": findings, "scanned_files": scanned}
+                    findings.append({"file": rel, "line": lineno, "kind": kind})
+    ok = not findings and not errors and not limit_hit
+    return {"ok": ok, "findings": findings, "errors": errors[:50], "errors_total": len(errors),
+            "scanned_files": scanned, "tracked_known": tracked is not None, "limit_hit": limit_hit,
+            "max_files": max_files}
+
+
+def _paid_models(env) -> list[str]:
+    """RATES 에 0 이 아닌 단가가 있는 모델(= 과금될 수 있는 모델) 목록."""
+    try:
+        rates = json.loads(env.get("RATES") or "{}")
+    except (TypeError, ValueError):
+        return ["RATES(파싱 불가)"]
+    out: list[str] = []
+    if isinstance(rates, dict):
+        for model, value in rates.items():
+            try:
+                a, b = float(value[0]), float(value[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                out.append(str(model))
+                continue
+            if a > 0 or b > 0:
+                out.append(str(model))
+    return sorted(out)
 
 
 def _env_checks(env, mode: str) -> list[dict]:
@@ -165,9 +217,40 @@ def _env_checks(env, mode: str) -> list[dict]:
                              "GEMINI_API_KEY·OPENROUTER_API_KEY·GROQ_API_KEY 중 하나 (모두 무료 티어)"))
 
     if (env.get("SHEET_ID") or "").strip():
-        checks.append(_check("SHEET_ID (선택)", "ok", "설정됨 — 원장 동기화 활성"))
+        checks.append(_check("SHEET_ID (필수)", "ok", "설정됨 — 원장 동기화 활성"))
     else:
-        checks.append(_check("SHEET_ID (선택)", "warn", "없음 — 원장 쓰기 비활성 (게시만 함)"))
+        # Daemon 은 시작할 때 Ledger 를 만들며 SHEET_ID 가 비면 ValueError 로 멈춘다.
+        checks.append(_check("SHEET_ID (필수)", "fail", "없음 — 데몬이 시작할 때 원장 Ledger 가 SHEET_ID 를 요구합니다",
+                             "원장 구글 시트 ID 를 .env 에 넣으세요(읽기 전용 시험이면 복제 시트 ID)"))
+
+    # 유료 호출 차단: RATES 에 0 이 아닌 단가가 있으면 ALLOW_PAID_API=1 없이는 막는다.
+    try:
+        allow_paid = (env.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
+        paid = _paid_models(env)
+    except Exception:  # noqa: BLE001
+        allow_paid, paid = False, ["RATES(파싱 불가)"]
+    if allow_paid:
+        checks.append(_check("유료 호출 차단(ALLOW_PAID_API)", "warn",
+                             f"해제됨 — RATES 에 0 이 아닌 단가가 있는 모델은 과금될 수 있습니다: {', '.join(paid) or '없음'}"))
+    elif paid:
+        names = ", ".join(paid[:5]) + (" 외" if len(paid) > 5 else "")
+        checks.append(_check("유료 호출 차단(ALLOW_PAID_API)", "fail",
+                             f"RATES 에 0 이 아닌 단가가 있는 모델이 있는데 ALLOW_PAID_API=0 입니다: {names}",
+                             "무료 모델만 RATES 를 [0,0] 으로 두거나, 정말 유료로 쓸 때만 ALLOW_PAID_API=1 을 넣으세요"))
+    else:
+        checks.append(_check("유료 호출 차단(ALLOW_PAID_API)", "ok", "유료 단가 모델 없음 — RATES 0 모델만 허용"))
+    if mode != "local":
+        tokens_raw = (env.get("DAILY_TOKENS") or "").strip() or "100000"
+        try:
+            tokens_limit = int(tokens_raw)
+        except ValueError:
+            tokens_limit = -1
+        if tokens_limit == 0:
+            checks.append(_check("무료 사용량 상한(DAILY_TOKENS)", "fail", "0 — 모든 호출이 Kill-switch 로 막힙니다",
+                                 "1 이상으로 두세요"))
+        elif tokens_limit > 0:
+            checks.append(_check("무료 사용량 상한(DAILY_TOKENS)", "ok",
+                                 f"상한 {tokens_limit:,} 토큰/일 · USD {env.get('DAILY_USD') or '1'}/일"))
 
     for name, default, low, high in (
         ("INTERVAL", 300, 300, 600), ("BRIEFING_MINUTES", 60, 1, 1440),
@@ -300,11 +383,20 @@ def run_preflight(root: Path | str, env, mode: str | None = None) -> list[dict]:
     checks += _file_checks(root)
     scan = scan_secrets(root)
     if scan["ok"]:
-        checks.append(_check("하드코딩 시크릿 스캔", "ok", f"파일 {scan['scanned_files']}개에서 토큰·키 모양 없음"))
+        how = "git 추적 파일 우선 검사" if scan["tracked_known"] else "git 저장소가 아니라 추적 파일 우선 검사 불가"
+        checks.append(_check("하드코딩 시크릿 스캔", "ok", f"파일 {scan['scanned_files']}개에서 토큰·키 모양 없음 · {how}"))
     else:
-        where = ", ".join(f"{f['file']}:{f['line']} ({f['kind']})" for f in scan["findings"][:8])
-        more = f" 외 {len(scan['findings']) - 8}건" if len(scan["findings"]) > 8 else ""
-        checks.append(_check("하드코딩 시크릿 스캔", "fail", f"발견 {len(scan['findings'])}건: {where}{more}",
+        parts = []
+        if scan["findings"]:
+            where = ", ".join(f"{f['file']}:{f['line']} ({f['kind']})" for f in scan["findings"][:8])
+            more = f" 외 {len(scan['findings']) - 8}건" if len(scan["findings"]) > 8 else ""
+            parts.append(f"발견 {len(scan['findings'])}건: {where}{more}")
+        if scan["errors"]:
+            where = ", ".join(f"{e['file']} ({e['error']})" for e in scan["errors"][:5])
+            parts.append(f"읽지 못한 파일 {scan['errors_total']}개: {where}")
+        if scan["limit_hit"]:
+            parts.append(f"파일 수 한도 {scan['max_files']}개 초과 — 전부 검사하지 못함")
+        checks.append(_check("하드코딩 시크릿 스캔", "fail", " ; ".join(parts),
                              "값을 지우고 .env·환경변수로 옮기세요. 값을 돌려준 토큰은 폐기·재발급하세요"))
     return checks
 

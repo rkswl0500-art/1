@@ -21,6 +21,7 @@ services:
     environment:
       EXECUTION_MODE: cloud
       JARVIS_OWNER: compose
+      JARVIS_ROLE: cloud
       PYTHONUNBUFFERED: "1"
     volumes:
       - ./state:/app/state
