@@ -42,7 +42,7 @@ def section(label, lines, limit):
     return label + "\n" + ("\n".join(shown) or "없음")
 
 
-def render(work, events, now, mail, budget):
+def render(work, events, now, mail, budget, *, shifts=None, cost=None, processed=None):
     start, end, shift = work
     agenda = []
     for a, b, title, kind, _ in events:
@@ -51,11 +51,20 @@ def render(work, events, now, mail, budget):
         warning = "⚠ 근무 충돌 " if a < end and start < b else ""
         agenda.append(f"{warning}{a:%m/%d %H:%M}~{b:%m/%d %H:%M} {title[:100]}")
     agenda.sort(key=lambda line: not line.startswith("⚠"))
-    return "\n".join(
-        [
-            f"*출근 브리핑* · {shift} {start:%m/%d %H:%M} KST",
-            section("향후 24시간 일정", agenda, 10),
-            section("중요 메일", [s[:100] for s in mail], 5),
-            usage(budget),
-        ]
-    )
+    shift_lines = []
+    for a, b, kind in shifts or []:
+        if b > now and a < now + timedelta(hours=24):
+            shift_lines.append(f"{kind} {a:%m/%d %H:%M}~{b:%m/%d %H:%M} KST")
+    lines = [f"*출근 브리핑* · {shift} {start:%m/%d %H:%M} KST"]
+    if shift_lines:
+        lines.append(section("근무 일정", shift_lines, 4))
+    lines += [
+        section("향후 24시간 일정", agenda, 10),
+        section("중요 메일", [s[:100] for s in mail], 5),
+        usage(budget),
+    ]
+    if cost:
+        lines.append(cost)
+    if processed is not None:
+        lines.append(f"처리 누적 {processed:,}건")
+    return "\n".join(lines)

@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import briefing, status
+from . import briefing, monitor, notify, status
 from .budget import Budget, Guard, atomic
 from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -83,6 +83,34 @@ def action(job, key, c, channel, allowed):
     job.update(body=body, task=task, marker=marker)
 
 
+def _thresholds(raw):
+    """'50,80' → [50, 80]. 100% 는 Kill-switch 가 맡으므로 1~99 만 받는다."""
+    out = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            pct = int(part)
+        except ValueError:
+            raise ValueError("ALERT_THRESHOLDS") from None
+        if not 1 <= pct <= 99:
+            raise ValueError("ALERT_THRESHOLDS")
+        if pct not in out:
+            out.append(pct)
+    return sorted(out)
+
+
+def _positive_int(raw, name):
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(name) from None
+    if value < 1:
+        raise ValueError(name)
+    return value
+
+
 class Daemon:
     def __init__(
         self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None
@@ -99,6 +127,9 @@ class Daemon:
             raise ValueError("GMAIL_MODEL")
         self.root, self.web, self.ledger, self.fake = root, web, ledger, fake
         self.channel = env.get("SLACK_CHANNEL", "C0CPX0X7BAL")
+        self.quiet = notify.quiet_config(env)
+        self.thresholds = _thresholds(env.get("ALERT_THRESHOLDS", "50,80"))
+        self.api_bucket_hours = _positive_int(env.get("API_ALERT_BUCKET_HOURS", "6"), "API_ALERT_BUCKET_HOURS")
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
         configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
@@ -145,6 +176,11 @@ class Daemon:
         )
         if self.state["channel"] != self.channel:
             raise ValueError("channel changed")
+        # v5 상태 기본값 — v4 processed.json 도 그대로 이어 쓴다.
+        if not isinstance(self.state.get("alert_keys"), dict):
+            self.state["alert_keys"] = {}
+        if not isinstance(self.state.get("last_shifts"), list):
+            self.state["last_shifts"] = []
         self.save()
 
     def save(self):
@@ -183,17 +219,22 @@ class Daemon:
             d["warned"] = True
             atomic(self.budget.state, d)
 
-    async def process(self, ts, job):
+    async def process(self, ts, job, now=None):
+        now = now or datetime.now(calendar.KST)
         if job.get("sending"):
             raise RuntimeError("ambiguous post")
-        if job.get("notice") == "status":
+        notice = job.get("notice")
+        if notice == "status":
             health = self.health
             if self.mode == "local":
                 health = "모의 정상" if self.fake else await status.ollama_health()
             route = ", ".join(dict.fromkeys(spec.provider for spec in self.specs)) or "규칙 필터 · 토론 대기"
             flags = dict(SLACK=self.watch_slack, CALENDAR=self.calendar, GMAIL=self.gmail)
             job["body"] = status.render(flags, health, self.budget, self.state["done"],
-                                        mode=self.mode, route=route, fallback=self.fallback)
+                                        mode=self.mode, route=route, fallback=self.fallback,
+                                        cost=monitor.usage_line(self.root, self.budget, now))
+        elif notice == "tokens":
+            job["body"] = monitor.token_report(self.root, self.budget, now)
         if "body" not in job and not job.get("log"):
             if not self.specs or self.budget.data["paused"]:
                 return
@@ -251,6 +292,73 @@ class Daemon:
             if inner is not self.local_filter:
                 await guard.aclose()
 
+    def queue_budget_alerts(self, now):
+        """임계치를 넘은 만큼 알림 작업을 큐에 넣는다 — 날짜+임계치당 하루 1회."""
+        created = []
+        for pct in monitor.crossed_thresholds(self.budget, self.thresholds):
+            key = f"budget:{monitor.today_kst(now)}:{pct}"
+            if not notify.dedupe_ok(self.state, key) or key in self.state["jobs"]:
+                continue
+            self.state["jobs"][key] = dict(
+                notice="budget", thread=None, body=monitor.render_threshold(pct, self.budget)
+            )
+            notify.remember(self.state, key, now)
+            created.append(key)
+        if created:
+            self.save()
+        return created
+
+    def queue_api_alert(self, warn, mail, now):
+        """API 경고 메일을 제공자+종류+시간 구간 키로 묶어 한 번만 알린다."""
+        provider, kind = warn["provider"], warn["kind"]
+        bucket = monitor.api_bucket(now, kind, self.api_bucket_hours)
+        key = f"api:{provider}:{kind}:{bucket}"
+        if not notify.dedupe_ok(self.state, key) or key in self.state["jobs"]:
+            return None
+        notify.remember(self.state, key, now)
+        self.state["jobs"][key] = dict(
+            notice="api_alert", thread=None, level=kind,
+            body=monitor.render_api_alert(provider, kind, [mail]),
+        )
+        return key
+
+    def discard_expired(self, now):
+        """유효 시각이 지난 일정 알림(P0 가 아니거나 보류된 것)은 보내지 않고 버린다."""
+        removed = 0
+        for ts, job in list(self.state["jobs"].items()):
+            expires = job.get("expires")
+            if not expires:
+                continue
+            try:
+                end = datetime.fromisoformat(expires)
+            except (TypeError, ValueError):
+                continue
+            if end <= now and (notify.priority(job) != "P0" or job.get("deferred")):
+                self.state["done"].append(ts)
+                del self.state["jobs"][ts]
+                removed += 1
+        if removed:
+            self.save()
+        return removed
+
+    async def flush_digest(self, quiet):
+        """조용한 시간이 끝나면 보류된 알림(예산·API 경고)을 한 건으로 묶어 보낸다."""
+        if quiet["quiet"] or not self.web:
+            return None
+        held = [
+            ts for ts, job in list(self.state["jobs"].items())
+            if job.get("deferred") and job.get("notice") in {"budget", "api_alert"}
+        ]
+        if not held:
+            return None
+        body = notify.digest([self.state["jobs"][ts] for ts in held])
+        await self.web.post(self.channel, body)
+        for ts in held:
+            self.state["done"].append(ts)
+            del self.state["jobs"][ts]
+        self.save()
+        return len(held)
+
     async def tick(self, now=None):
         if self.mode == "hybrid":
             self.health = "정상 (모의)" if self.fake else await status.ollama_health()
@@ -266,6 +374,8 @@ class Daemon:
         s = self.state
         errors = []
         seen = set(s["done"]) | set(s["jobs"])
+        # 캘린더를 못 읽어도 마지막으로 확인된 근무 일정으로 조용한 시간을 판정한다.
+        shifts = notify.normalize_shifts(notify.shifts_from_state(s))
         for name, source in (("slack", self.watch_slack), ("calendar", self.calendar), ("gmail", self.gmail)):
             if not source:
                 continue
@@ -277,6 +387,8 @@ class Daemon:
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                     rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
                     events = briefing.schedule(rows)
+                    shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
+                    s["last_shifts"] = notify.shifts_to_state(shifts)
                     items = calendar.detect(events, now)
                 else:
                     items = await gmail.poll(source)
@@ -285,6 +397,14 @@ class Daemon:
                     if key in seen:
                         continue
                     if name == "gmail":
+                        # 규칙 기반 API 경고는 모델 호출이 없으므로 예산 중지 중에도 계속 잡는다.
+                        warn = monitor.api_warning(job["mail"])
+                        if warn:
+                            s["done"].append(key)
+                            seen.add(key)
+                            self.queue_api_alert(warn, job["mail"], now)
+                            self.save()
+                            continue
                         if self.budget.data["paused"]:
                             break
                         try:
@@ -309,17 +429,23 @@ class Daemon:
                 errors.append((name, type(exc).__name__))
             if name == "slack":
                 for key, job in list(s["jobs"].items()):
-                    if job.get("notice") == "status":
+                    if job.get("notice") in {"status", "tokens"}:
                         try:
-                            await self.process(key, job)
+                            await self.process(key, job, now)
                         except Exception as exc:
                             errors.append((key, type(exc).__name__))
         for key, work in briefing.due(events, now, self.lead):
             if key not in seen:
                 seen.add(key)
-                body = briefing.render(work, events, now, mail, self.budget)
+                body = briefing.render(
+                    work, events, now, mail, self.budget,
+                    shifts=shifts,
+                    cost=monitor.usage_line(self.root, self.budget, now),
+                    processed=len(s["done"]),
+                )
                 s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
                 self.save()
+        self.queue_budget_alerts(now)
         await self.alert()
         if s.get("filter_logs"):
             try:
@@ -329,13 +455,28 @@ class Daemon:
                     self.save()
             except Exception as exc:
                 errors.append(("filter_logs", type(exc).__name__))
+        quiet = notify.evaluate(now, shifts, self.quiet)
+        self.discard_expired(now)
+        try:
+            await self.flush_digest(quiet)
+        except Exception as exc:
+            errors.append(("digest", type(exc).__name__))
+        deferred_any = False
         for ts in sorted(s["jobs"], key=lambda k: (not k.startswith("briefing:"), k)):
-            if ts.startswith("status:"):
+            if ts.startswith(("status:", "tokens:")):
+                continue
+            job = s["jobs"][ts]
+            if quiet["quiet"] and notify.priority(job) not in quiet["allowed"]:
+                if not job.get("deferred"):
+                    job["deferred"] = True
+                    deferred_any = True
                 continue
             try:
-                await self.process(ts, s["jobs"][ts])
+                await self.process(ts, job, now)
             except Exception as exc:
                 errors.append((ts, type(exc).__name__))
+        if deferred_any:
+            self.save()                     # 재시작 뒤에도 '보류됨' 표시가 남도록
         if errors:
             raise RuntimeError(errors)
 
