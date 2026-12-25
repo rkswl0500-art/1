@@ -1,6 +1,15 @@
 """Poll top-level messages. Advance only after the caller persists the batch."""
 from debate.slack_bridge import parse_agenda
 
+#: 단독으로 보낸 명령 메시지 → 알림 종류. 대소문자·앞뒤 공백을 무시한다.
+COMMANDS = {
+    "[상태]": "status",
+    "[STATUS]": "status",
+    "[TOKEN-REPORT]": "tokens",
+    "[TOKEN]": "tokens",
+    "[비용]": "tokens",
+}
+
 
 async def poll(web, channel, oldest):
     params = dict(channel=channel, oldest=oldest, limit=100)
@@ -13,8 +22,9 @@ async def poll(web, channel, oldest):
             high = max(high, ts, key=float)
             if m.get("bot_id") or m.get("subtype") or m.get("thread_ts", ts) != ts:
                 continue
-            if (m.get("text") or "").strip().upper() in {"[상태]", "[STATUS]"}:
-                items["status:" + ts] = dict(thread=ts, notice="status")
+            command = COMMANDS.get((m.get("text") or "").strip().upper())
+            if command:
+                items[f"{command}:{ts}"] = dict(thread=ts, notice=command)
                 continue
             a = parse_agenda(m, default_channel=channel)
             if a:

@@ -31,10 +31,20 @@ def usage(budget):
     )
 
 
-def render(watchers, health, budget, done, *, mode="local", route="로컬", fallback="없음"):
+def render(watchers, health, budget, done, *, mode="local", route="로컬", fallback="없음", cost=None):
     flags = " · ".join(f"WATCH_{name}={'ON' if active else 'OFF'}" for name, active in watchers.items())
     recent = " → ".join(escape(key[:100], quote=False) for key in reversed(done[-5:]))
-    return (
-        f"*Jarvis 상태*\n모드 · {mode} / {route} · 폴백 · {fallback}\n{flags}\nOllama · {health}\n{usage(budget)}\n"
-        f"processed.json · 누적 {len(done):,}건\n최근 처리 (최신순) · {recent or '없음'}"
-    )
+    lines = [
+        "*Jarvis 상태*",
+        f"모드 · {mode} / {route} · 폴백 · {fallback}",
+        flags,
+        f"Ollama · {health}",
+        usage(budget),
+    ]
+    if cost:
+        lines.append(cost)
+    lines += [
+        f"processed.json · 누적 {len(done):,}건",
+        f"최근 처리 (최신순) · {recent or '없음'}",
+    ]
+    return "\n".join(lines)
