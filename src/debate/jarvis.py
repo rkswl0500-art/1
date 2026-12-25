@@ -236,13 +236,13 @@ class Daemon:
         elif notice == "tokens":
             job["body"] = monitor.token_report(self.root, self.budget, now)
         if "body" not in job and not job.get("log"):
-            if not self.specs or self.budget.data["paused"]:
-                if not job.get("urgent"):
-                    return
-                # 예산 중지·무료 키 없음일 때도 임박 일정(P0)은 모델 없이 규칙으로 즉시 알린다.
+            if job.get("urgent") and not job.get("notice"):
+                # P0 일정은 모델을 기다리지 않고 규칙 알림을 먼저 보낸다. 토론은 게시 뒤 별도 작업으로 붙는다.
                 job["notice"] = "urgent"
                 job["body"] = notify.urgent_notice(job)
-            else:
+            if "body" not in job and not job.get("log"):
+                if not self.specs or self.budget.data["paused"]:
+                    return
                 rows = []
                 try:
                     await self.brain(ts, job, rows)
@@ -263,6 +263,13 @@ class Daemon:
             reply = await self.web.post(self.channel, job["body"], thread_ts=job["thread"])
             job["posted"] = reply["ts"]
             del job["sending"]
+            self.save()
+        if job.get("notice") == "urgent" and job.get("topic") and not job.get("debate_queued"):
+            # 규칙 알림을 먼저 보낸 뒤, 대응안 논의는 그 알림의 스레드에 별도 작업으로 붙인다.
+            job["debate_queued"] = True
+            self.state["jobs"]["debate:" + ts] = dict(
+                topic=job["topic"], user="", thread=job["posted"], expires=job.get("expires")
+            )
             self.save()
         if not job.get("notice"):
             self.ledger.sync(self.channel, job)

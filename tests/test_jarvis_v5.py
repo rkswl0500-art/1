@@ -286,15 +286,16 @@ async def test_calendar_expired_alert_is_discarded_and_urgent_passes_quiet(tmp_p
            "QUIET_START": "23:00", "QUIET_END": "07:00"}
     app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=calendar.MockCalendar(rows))
     await app.tick(quiet_now)
-    # 급한 일정(P0)은 조용한 시간에도 처리, 충돌 일정(P1)은 보류
+    # 급한 일정(P0)은 모델을 기다리지 않고 규칙 알림으로 조용한 시간에도 바로 나간다
     assert "calendar:임박 미팅:v1" in app.state["done"]
     assert app.state["jobs"]["calendar:늦은 회의:v1"]["deferred"] is True
     posts_before = len(web.posts)
-    assert posts_before == 2                              # TOKEN-LOG + 본문
-    # 보류 중에 일정이 지나가 버림 → 발송 없이 폐기
+    assert posts_before == 1 and "임박 일정 알림" in web.posts[0][0]
+    # 보류 중에 일정이 지나가 버림 → 발송 없이 폐기(붙어 있던 토론 작업도 같이)
     await app.tick(quiet_now + timedelta(hours=4))        # 06:00, 여전히 조용한 시간, 늦은 회의는 05:30 종료
     assert "calendar:늦은 회의:v1" in app.state["done"]
     assert "calendar:늦은 회의:v1" not in app.state["jobs"]
+    assert "debate:calendar:임박 미팅:v1" not in app.state["jobs"]
     assert len(web.posts) == posts_before
     await app.tick(quiet_now + timedelta(hours=6))        # 08:00, 조용한 시간 끝
     assert len(web.posts) == posts_before
@@ -357,8 +358,8 @@ async def test_deferred_calendar_job_is_promoted_to_p0_when_imminent(tmp_path):
     quiet_now = datetime(2026, 1, 10, 2, 0, tzinfo=calendar.KST)
     shift_start = datetime(2026, 1, 9, 8, 0, tzinfo=calendar.KST)
     rows = [
-        cal_event("나이트", shift_start, 10),                                  # 20:00~06:00
-        cal_event("늦은 회의", quiet_now + timedelta(hours=2, minutes=30), 1),   # 04:30~05:30 → 처음엔 P1
+        cal_event("나이트", shift_start, 10),                                        # 20:00~06:00
+        cal_event("늦은 회의", quiet_now + timedelta(hours=2, minutes=50), 2.5),      # 04:50~07:20 → 처음엔 P1
     ]
     web = Web()
     env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "DAILY_TOKENS": "500000",
@@ -366,10 +367,16 @@ async def test_deferred_calendar_job_is_promoted_to_p0_when_imminent(tmp_path):
     app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=calendar.MockCalendar(rows))
     await app.tick(quiet_now)
     assert app.state["jobs"]["calendar:늦은 회의:v1"]["deferred"] is True and not web.posts
-    # 02:50 이 되면 04:30 일정이 2시간 이내 → 같은 키의 우선순위가 P0 로 올라 조용한 시간에도 나간다
-    await app.tick(quiet_now + timedelta(minutes=50))
+    # 02:55 가 되면 04:50 일정이 2시간 이내 → 같은 키의 우선순위가 P0 로 올라 조용한 시간에도 나간다
+    await app.tick(quiet_now + timedelta(minutes=55))
     assert "calendar:늦은 회의:v1" in app.state["done"]
-    assert len(web.posts) == 2
+    assert len(web.posts) == 1 and "임박 일정 알림" in web.posts[0][0]
+    # 대응안 토론(P1)은 별도 작업으로 붙어 조용한 시간이 끝난 뒤 알림 스레드에 달린다
+    assert app.state["jobs"]["debate:calendar:늦은 회의:v1"]["thread"] == "1001"
+    await app.tick(quiet_now + timedelta(hours=5, minutes=5))     # 07:05, 조용한 시간 끝·일정은 아직 진행 중
+    assert "debate:calendar:늦은 회의:v1" in app.state["done"]
+    assert len(web.posts) == 3
+    assert all(kw.get("thread_ts") == "1001" for _, kw in web.posts[1:])
 
 
 async def test_urgent_calendar_posts_without_model_when_no_specs(tmp_path):
@@ -379,11 +386,13 @@ async def test_urgent_calendar_posts_without_model_when_no_specs(tmp_path):
     env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "EXECUTION_MODE": "cloud"}   # 무료 키 없음 → specs 빈 목록
     app = Daemon(tmp_path, web, None, env, True, calendar_source=calendar.MockCalendar(rows))
     await app.tick(now)
-    assert app.state["done"] == ["calendar:임박 미팅:v1"]
+    assert "calendar:임박 미팅:v1" in app.state["done"]
     assert len(web.posts) == 1
     body = web.posts[0][0]
     assert "임박 일정 알림" in body and "모델 호출 없음" in body and "임박 미팅" in body
-    assert app.state["jobs"] == {}
+    # 토론은 별도 작업으로 남아 키·예산이 준비되면 그 스레드에 붙는다
+    assert set(app.state["jobs"]) == {"debate:calendar:임박 미팅:v1"}
+    assert app.state["jobs"]["debate:calendar:임박 미팅:v1"]["thread"] == "1001"
 
 
 async def test_urgent_calendar_posts_rule_notice_when_budget_paused(tmp_path):
@@ -396,6 +405,23 @@ async def test_urgent_calendar_posts_rule_notice_when_budget_paused(tmp_path):
     await app.tick(now)
     assert "calendar:임박 미팅:v1" in app.state["done"]
     assert "임박 일정 알림" in web.posts[0][0]
+    assert set(app.state["jobs"]) == {"debate:calendar:임박 미팅:v1"}
+
+
+async def test_urgent_calendar_rule_notice_first_then_debate_in_thread(tmp_path):
+    now = NOW.replace(hour=12)
+    rows = [cal_event("임박 미팅", now + timedelta(hours=1), 1)]
+    web = Web()
+    env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "DAILY_TOKENS": "500000"}
+    app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=calendar.MockCalendar(rows))
+    await app.tick(now)
+    # 모델과 예산이 정상이어도 첫 알림은 규칙 메시지로 즉시 나간다
+    assert len(web.posts) == 1 and "임박 일정 알림" in web.posts[0][0]
+    assert app.state["jobs"]["debate:calendar:임박 미팅:v1"]["thread"] == "1001"
+    await app.tick(now + timedelta(minutes=5))
+    assert "debate:calendar:임박 미팅:v1" in app.state["done"]
+    assert len(web.posts) == 3
+    assert all(kw.get("thread_ts") == "1001" for _, kw in web.posts[1:])
 
 
 async def test_digest_ambiguous_state_blocks_repost(tmp_path):
@@ -416,6 +442,28 @@ async def test_digest_ambiguous_state_blocks_repost(tmp_path):
     app.save()
     await app.tick(NOW + timedelta(minutes=5))
     assert len(web.posts) == 1 and "조용한 시간 보류 알림" in web.posts[0][0]
+
+
+async def test_digest_recovery_when_post_was_confirmed(tmp_path):
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    key = "budget:2026-01-10:50"
+    app.state["jobs"][key] = dict(notice="budget", thread=None, body="body", deferred=True)
+    app.state["digest"] = {"keys": [key], "body": "sent"}
+    app.save()
+    # 게시 성공을 확인한 경우: 작업을 done 으로 옮기고 digest 만 지운다 → 다시 안 나간다
+    app.state["done"].append(key)
+    del app.state["jobs"][key]
+    del app.state["digest"]
+    app.save()
+    await app.tick(NOW)
+    assert not web.posts
+    # 아직 안 지웠으면 그대로 보류
+    app.state["digest"] = {"keys": [], "body": "sent"}
+    app.save()
+    with pytest.raises(RuntimeError):
+        await app.tick(NOW + timedelta(minutes=5))
+    assert not web.posts
 
 
 async def test_digest_sends_in_batches_without_dropping_items(tmp_path):
