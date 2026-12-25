@@ -399,29 +399,46 @@ class FallbackNotifier:
 
         반환 (상태, ts):
           - ("found", ts): 이력에서 찾았다 → 이미 게시됨.
-          - ("absent", None): 이력 조회가 성공했고 항목이 없다 → 확실히 미게시(재전송 가능).
-          - ("unknown", None): 이력이 없거나 조회 실패·스레드 답글 미조회 → 판단 보류(재전송하지 않음).
+          - ("absent", None): 이력 조회가 성공했고 **그 뒤에 항목이 없다고 확정**했다 → 재전송 가능.
+          - ("unknown", None): 확정할 수 없다(이력 없음·조회 실패·범위 잘림·metadata 미반환·스레드 답글) → 재전송 금지.
         """
         history = getattr(self.web, "history", None)
         if history is None:
             return "unknown", None
+        limit = 200
+        kwargs: dict = {"limit": limit}
         try:
-            messages = await history(entry.get("channel"), limit=100)
+            params = inspect.signature(history).parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            accepts_oldest = "oldest" in params or accepts_kw
+        except (TypeError, ValueError):
+            accepts_oldest = False
+        epoch = _parse_iso(entry.get("created_at"))
+        if epoch is not None and accepts_oldest:
+            # 실패 시각 이후의 메시지만 본다 — "그 구간을 전부 봤다"고 말할 수 있어야 absent 로 판정한다.
+            kwargs["oldest"] = f"{epoch.timestamp():.6f}"
+        try:
+            messages = await history(entry.get("channel"), **kwargs)
         except Exception:  # noqa: BLE001 - 조회 실패는 '모름'이다. 추측으로 재전송하지 않는다.
             return "unknown", None
         if messages is None:
             return "unknown", None
-        for m in messages or []:
-            if not isinstance(m, dict):
-                continue
+        list_ = [m for m in messages if isinstance(m, dict)]
+        for m in list_:
             meta = m.get("metadata")
             payload = meta.get("event_payload") if isinstance(meta, dict) else None
             if isinstance(payload, dict) and payload.get("id") == entry.get("id"):
                 ts = m.get("ts")
                 return "found", ts if isinstance(ts, str) else None
+        # 못 찾았다 — '정말 없다'고 확정할 수 있을 때만 absent
         if entry.get("thread_ts"):
-            # 스레드 답글은 최상위 history 로 확인할 수 없다 → 모름으로 둔다.
-            return "unknown", None
+            return "unknown", None                      # 스레드 답글은 최상위 history 로 확인할 수 없다
+        if len(list_) >= limit:
+            return "unknown", None                      # 조회 범위가 잘렸을 수 있다
+        if "oldest" not in kwargs:
+            return "unknown", None                      # 구간을 좁혀 전부 봤다고 확인할 수 없다
+        if list_ and not any("metadata" in m for m in list_):
+            return "unknown", None                      # 이 서버가 metadata 를 안 돌려주면 대조 자체가 불가
         return "absent", None
 
     async def _flush(self, channel: str, now: datetime) -> dict:
@@ -544,6 +561,21 @@ class FallbackNotifier:
             key_id = hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12] if key else None
             prior = next((e for e in self.entries if e.get("status") in {"queued", "ambiguous"} and (
                 e.get("content_id") == content or (key_id and e.get("id") == key_id))), None)
+            if prior is not None and prior.get("status") == "ambiguous":
+                # 같은 업무를 다시 보내려 할 때도 먼저 이력으로 대조한다 — 대조 없이 바로 보내면 중복 게시.
+                verdict, found = await self._reconcile(prior)
+                if verdict == "found":
+                    prior["status"] = "delivered"
+                    prior["delivered_at"] = now.isoformat()
+                    prior["ts"] = found or prior.get("ts")
+                    prior.pop("last_error", None)
+                    self._save_queue()
+                    self._record_success(now, active)
+                    return {"ok": True, "ts": prior.get("ts")}
+                if verdict == "unknown":
+                    return {"ts": None, "fallback": True, "queued_id": prior["id"],
+                            "fallback_file": prior.get("payload_file"), "ambiguous": True, "skipped": True}
+                # absent: 이력에 없음을 확인했으니 같은 ID 로 다시 보낸다
             entry_id = prior["id"] if prior else (key_id or uuid.uuid4().hex[:12])
             try:
                 reply = await self._send(channel, text, thread_ts, entry_id)

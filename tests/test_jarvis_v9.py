@@ -836,3 +836,58 @@ class OutboxWeb:
     async def post(self, channel, text, **kwargs):
         self.posts.append(text)
         return {"ts": str(len(self.posts))}
+
+
+async def test_repeat_post_same_key_with_ambiguous_prior_reconciles_first(tmp_path):
+    web = TimeoutAfterPostWeb(record_on_timeout=True)
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="5"), clock=clock)
+    r1 = await notifier.post("C1", "같은 키 알림", key="k1")
+    assert r1["ambiguous"] is True and len(web.posted) == 1
+
+    # 같은 키로 다시 post — 이력에 있으므로 바로 _send 하지 않고 대조해서 delivered 로 정리한다
+    r2 = await notifier.post("C1", "같은 키 알림", key="k1")
+    assert len(web.posted) == 1                       # 두 번 보내지 않았다
+    assert notifier.entries[0]["status"] == "delivered" and r2.get("ts") == "7001.1"
+
+
+async def test_repeat_post_same_key_with_unknown_history_does_not_send(tmp_path):
+    web = NoHistoryWeb()
+    clock = Clock()
+    notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="5"), clock=clock)
+    r1 = await notifier.post("C1", "같은 키 알림", key="k1")
+    assert r1["ambiguous"] is True and web.attempts == 1
+    web.fail = False
+    r2 = await notifier.post("C1", "같은 키 알림", key="k1")
+    assert web.attempts == 1                          # 대조 불가 → 재전송하지 않았다
+    assert r2["fallback"] is True and r2["queued_id"] == r1["queued_id"]
+    assert notifier.entries[0]["status"] == "ambiguous"
+
+
+async def test_reconcile_unknown_when_history_truncated_or_metadata_missing(tmp_path):
+    class TruncatedWeb(TimeoutAfterPostWeb):
+        def __init__(self, mode):
+            super().__init__(record_on_timeout=False)
+            self.mode = mode
+
+        async def history(self, channel, *, limit=50, oldest=None):
+            if self.mode == "full":
+                return [{"ts": f"{i}.0", "text": "x"} for i in range(limit)]
+            return [{"ts": "1.0", "text": "다른 메시지"}]        # metadata 없는 서버
+
+    for mode in ("full", "nometa"):
+        root = tmp_path / mode
+        web = TruncatedWeb(mode)
+
+        async def timeout_post(channel, text, *, thread_ts=None, client_msg_id=None, metadata=None, _web=web):
+            _web.attempts += 1
+            raise TimeoutError("read timed out")
+
+        web.post = timeout_post
+        notifier = FallbackNotifier(web, root, _env(FALLBACK_AFTER="5"), clock=Clock())
+        await notifier.post("C1", "알림")
+        assert notifier.entries[0]["status"] == "ambiguous"
+        res = await notifier.flush_pending("C1")
+        assert res["delivered"] == 0, mode
+        assert notifier.entries[0]["status"] == "ambiguous", mode
+        assert web.attempts == 1, mode
