@@ -393,9 +393,12 @@ async def archive_cli(args):
     web = SlackWeb(token)
     try:
         team = os.getenv("SLACK_TEAM_ID", "").strip() or await archive.team_id(web) or "default"
-        manifest = await archive.export(
-            web, channel, out_root=out, team=team, oldest=os.getenv("OLDEST") or None, free_plan=free_plan
-        )
+        try:
+            manifest = await archive.export(
+                web, channel, out_root=out, team=team, oldest=os.getenv("OLDEST") or None, free_plan=free_plan
+            )
+        except ValueError as exc:
+            raise SystemExit(f"아카이브 중단: {exc}") from exc
     finally:
         await web.aclose()
     c = manifest["counts"]
@@ -406,6 +409,9 @@ async def archive_cli(args):
     )
     print("누락:", json.dumps(manifest["missing_ranges"], ensure_ascii=False) if manifest["missing_ranges"] else "없음")
     print("complete:", manifest["complete"])
+    if not manifest["complete"]:
+        # 부분 수집은 비정상 종료로 알린다 — 이미 받은 데이터는 저장되어 있다.
+        raise SystemExit(2)
 
 
 async def run(args):

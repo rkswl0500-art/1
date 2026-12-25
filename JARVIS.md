@@ -109,5 +109,7 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 - `messages.json`: 최상위 메시지(`messages`), 스레드 답글(`threads`), `[DOPI-REQ]`·`[DOPI-DONE]`·`[안건]`·`[상태]`·`[TOKEN-LOG]` 신호(`signals`), DOPI-DONE이 없는 미완료 업무(`pending_tasks`), 누락 구간(`missing_ranges`). 첨부파일은 id·name·size·mimetype 메타데이터만 남기고 내려받지 않는다.
 - `manifest.json`: 요청/수집 범위, 개수, 누락 구간, 파일별 SHA-256, `complete`(누락이 없을 때만 true).
 - Slack의 `conversations.history`는 스레드 답글을 다 주지 않으므로 `thread_ts`가 달린 메시지는 `conversations.replies`로 따로 받는다. 얻지 못한 구간은 성공으로 처리하지 않고 `missing_ranges`에 남긴다.
-- `SLACK_FREE_PLAN=0`(기본, 전환 전)이면 `OLDEST`부터 끝까지 받는다. 전환 뒤 `SLACK_FREE_PLAN=1`로 켜면 `OLDEST`가 90일보다 오래돼 있을 때 90일 경계로 자르고 그 앞 구간을 `free_plan_90d_limit` 누락으로 기록한다.
-- Slack API가 HTTP 429(`Retry-After`) 또는 `ratelimited`를 주면 SlackWeb이 짧게 쉬었다가 최대 3회까지 다시 보낸다. 그래도 실패하면 예외로 알리고, 아카이브에서는 그 구간을 누락으로 남긴다.
+- `SLACK_FREE_PLAN=0`(기본, 전환 전)이면 `OLDEST`부터 끝까지 받는다. 전환 뒤 `SLACK_FREE_PLAN=1`로 켜면 `OLDEST`가 90일보다 오래돼 있을 때 90일 경계로 자르고 그 앞 구간을 `free_plan_90d_limit` 누락으로 기록한다. 경계는 `inclusive=true`로 요청하고, OLDEST가 정확히 90일 경계면 자르지 않는다.
+- 중간 페이지에서 API 오류·권한 오류·타임아웃이 나도 이미 받은 페이지는 저장한다. 실패 구간은 `missing_ranges`(`history_api_error`·`thread_api_error`)로, 답글 수가 `reply_count`보다 적으면 `reply_count_mismatch`로, Slack이 이력 제한을 알리면(`is_limited`) `slack_is_limited`로 남기고 `complete=false`, 종료 코드 2로 끝난다. 실행 전체 시간은 600초에서 끊고 `time_budget_exceeded`로 남긴다.
+- 아카이브 파일은 0600·폴더는 0700 권한으로 쓰고, Git 저장소 안이면서 `.gitignore`로 무시되지 않는 출력 경로(`--out`)는 거부한다. 원문이 커밋으로 새는 것을 막기 위해서다.
+- Slack API가 HTTP 429(`Retry-After`) 또는 `ratelimited`를 주면 짧게 쉬었다가 최대 3회까지 다시 보낸다. 다만 `Retry-After`가 상한(기본 30초)을 넘으면 기다려서 다시 보내지 않고 그 자리에서 보류한다(아카이브에서는 해당 구간 누락으로 기록).

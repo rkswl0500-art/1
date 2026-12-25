@@ -8,19 +8,26 @@ dobi 워크스페이스의 Slack Pro 체험이 2027-01-01에 끝나 2027-01-02 �
   - conversations.history 는 최상위 메시지만 준다. 스레드가 달린 메시지는
     conversations.replies 로 답글 전체를 따로 받는다.
   - 얻지 못한 구간은 누락(missing_ranges)으로 기록해 '수집 성공'과 구분한다.
-    무료 플랜 90일 가드는 SLACK_FREE_PLAN=1 일 때만 적용한다 — 전환 전에 과거
+    API 오류·타임아웃이 나도 이미 받은 페이지는 잃지 않고, 실패 구간만
+    누락으로 남기고 계속 간다. 결과는 complete=false, 종료 코드 비정상.
+  - 무료 플랜 90일 가드는 SLACK_FREE_PLAN=1 일 때만 적용한다 — 전환 전에 과거
     기록을 백업하면서 90일 제한을 먼저 걸면 오히려 보존해야 할 데이터를 놓친다.
+    경계는 inclusive=true 로 요청하고, 90일 경계에 정확히 걸친 구간은 자르지 않는다.
   - 파일은 내려받지 않고 id·name·size·mimetype 메타데이터만 남긴다.
   - manifest.json 에 요청/수집 범위, 개수, 누락 구간, 파일별 SHA-256, complete
     여부를 남겨 나중에 무결성을 확인할 수 있게 한다.
-  - 아카이브 폴더(기본 archive/)는 .gitignore 로 커밋에서 제외한다.
+  - 아카이브는 0700/0600 권한으로 쓰고, Git 저장소 안이면서 .gitignore 로
+    무시되지 않는 경로에는 쓰지 않는다 (원문이 커밋으로 새는 것을 막는다).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +37,7 @@ SCHEMA_VERSION = 1
 FREE_PLAN_HISTORY_DAYS = 90
 DEFAULT_PAGE_LIMIT = 200
 MAX_PAGES = 60
+DEFAULT_MAX_SECONDS = 600.0
 #: 예: 20261226T023000+0900
 STAMP_FORMAT = "%Y%m%dT%H%M%S%z"
 
@@ -54,12 +62,38 @@ def sha256_file(path: Path) -> str:
 
 
 def _atomic_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """0600 파일, 0700 폴더로 원자적 교체. 아카이브 원문이 남는 곳이다."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf8") as f:
         f.write(text)
         f.flush()
-    tmp.replace(path)
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def ensure_safe_out(out_root: Path | str) -> Path:
+    """Git 저장소 안이면서 무시되지 않는 경로에는 아카이브를 쓰지 않는다."""
+    path = Path(out_root).expanduser().resolve()
+    repo_root = next((p for p in (path, *path.parents) if (p / ".git").exists()), None)
+    if repo_root is None:
+        return path
+    if path == repo_root:
+        raise ValueError("아카이브 출력 경로가 Git 저장소 루트입니다 — 별도 폴더나 .gitignore 된 경로를 쓰세요")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "check-ignore", "-q", str(path)],
+            capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"아카이브 경로의 Git 무시 여부를 확인하지 못했습니다: {type(exc).__name__}") from exc
+    if proc.returncode != 0:
+        raise ValueError(
+            f"아카이브 경로 {path} 가 Git 저장소({repo_root}) 안인데 .gitignore 로 무시되지 않습니다 — "
+            "메시지 원문이 커밋될 수 있어 중단합니다 (.gitignore 에 archive/ 를 추가하거나 저장소 밖 경로를 쓰세요)"
+        )
+    return path
 
 
 def _trim(message: dict) -> dict:
@@ -74,30 +108,62 @@ def _trim(message: dict) -> dict:
     return out
 
 
-async def _replies(web, channel: str, ts: str, page_limit: int, max_pages: int) -> tuple[list[dict], bool]:
+def _error_item(kind: str, exc: Exception, **extra: Any) -> dict:
+    return {
+        "kind": kind,
+        "reason": f"{kind}_api_error",
+        "error": type(exc).__name__,
+        "detail": str(exc)[:200],
+        **extra,
+    }
+
+
+async def _replies(
+    web, channel: str, ts: str, page_limit: int, max_pages: int, deadline: float, missing: list[dict]
+) -> tuple[list[dict], dict[int, int]]:
+    """스레드 답글(부모 제외)을 페이지 단위로 모은다.
+
+    중간 페이지에서 실패해도 이미 받은 답글은 돌려준다. 누락은 missing 에 남긴다.
+    반환: (답글 목록, {ts: 개수} 중복 카운트)
+    """
     collected: list[dict] = []
+    seen: set[str] = set()
+    duplicates: dict[int, int] = {}
     cursor = None
     pages = 0
-    ok = True
     while True:
+        if pages and time.monotonic() > deadline:
+            missing.append({"kind": "thread", "ts": ts, "reason": "time_budget_exceeded", "pages": pages})
+            break
         params: dict[str, Any] = {"channel": channel, "ts": ts, "limit": page_limit}
         if cursor:
             params["cursor"] = cursor
-        page = await web._call("conversations.replies", params)
+        try:
+            page = await web._call("conversations.replies", params)
+        except Exception as exc:  # noqa: BLE001 - 페이지 실패를 누락으로 남기고 계속
+            missing.append(_error_item("thread", exc, ts=ts, pages=pages))
+            break
         pages += 1
         for m in page.get("messages") or []:
-            if isinstance(m, dict) and "ts" in m and m["ts"] != ts:
-                collected.append(_trim(m))
+            if not isinstance(m, dict) or "ts" not in m or m["ts"] == ts:
+                continue
+            if m["ts"] in seen:
+                duplicates[pages] = duplicates.get(pages, 0) + 1
+                continue
+            seen.add(m["ts"])
+            collected.append(_trim(m))
+        if page.get("is_limited"):
+            missing.append({"kind": "thread", "ts": ts, "reason": "slack_is_limited"})
         cursor = (page.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             if page.get("has_more"):
-                ok = False
+                missing.append({"kind": "thread", "ts": ts, "reason": "replies_pagination_incomplete"})
             break
         if pages >= max_pages:
-            ok = False
+            missing.append({"kind": "thread", "ts": ts, "reason": "max_pages_reached", "pages": pages})
             break
     collected.sort(key=lambda m: float(m["ts"]))
-    return collected, ok
+    return collected, duplicates
 
 
 async def collect(
@@ -105,52 +171,81 @@ async def collect(
     channel: str,
     *,
     oldest: str | None = None,
+    oldest_inclusive: bool = False,
     page_limit: int = DEFAULT_PAGE_LIMIT,
     max_pages: int = MAX_PAGES,
+    max_seconds: float = DEFAULT_MAX_SECONDS,
     missing: list[dict] | None = None,
 ) -> dict:
     """채널의 최상위 메시지와 스레드 답글을 모은다. 누락은 missing 에 쌓는다."""
     missing = [] if missing is None else missing
-    messages: list[dict] = []
+    deadline = time.monotonic() + max_seconds
+    collected: list[dict] = []
+    seen: set[str] = set()
+    duplicate_count = 0
     cursor = None
     pages = 0
-    truncated = False
+    limited = False
     while True:
+        if pages and time.monotonic() > deadline:
+            missing.append({"kind": "history", "reason": "time_budget_exceeded", "pages": pages})
+            break
         params: dict[str, Any] = {"channel": channel, "limit": page_limit}
         if oldest:
             params["oldest"] = oldest
+            if oldest_inclusive:
+                params["inclusive"] = True
         if cursor:
             params["cursor"] = cursor
-        page = await web._call("conversations.history", params)
+        try:
+            page = await web._call("conversations.history", params)
+        except Exception as exc:  # noqa: BLE001 - 페이지 실패를 누락으로 남기고 계속
+            missing.append(_error_item("history", exc, pages=pages))
+            break
         pages += 1
+        if page.get("is_limited"):
+            limited = True
+            missing.append({"kind": "history", "reason": "slack_is_limited"})
         for m in page.get("messages") or []:
-            if isinstance(m, dict) and "ts" in m:
-                messages.append(_trim(m))
+            if not isinstance(m, dict) or "ts" not in m:
+                continue
+            if m["ts"] in seen:
+                duplicate_count += 1
+                continue
+            seen.add(m["ts"])
+            collected.append(_trim(m))
         cursor = (page.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             if page.get("has_more"):
-                truncated = True
                 missing.append({"kind": "history", "reason": "history_pagination_incomplete"})
             break
         if pages >= max_pages:
-            truncated = True
             missing.append({"kind": "history", "reason": "max_pages_reached", "pages": pages})
             break
-    messages.sort(key=lambda m: float(m["ts"]))
+    collected.sort(key=lambda m: float(m["ts"]))
 
     threads: dict[str, list[dict]] = {}
-    for m in messages:
+    for m in collected:
         if m.get("thread_ts") != m.get("ts"):
             continue
-        if not (m.get("reply_count") or m.get("latest_reply")):
+        expected = int(m.get("reply_count") or 0)
+        if not (expected or m.get("latest_reply")):
             continue
-        replies, ok = await _replies(web, channel, m["ts"], page_limit, max_pages)
+        replies, dup = await _replies(web, channel, m["ts"], page_limit, max_pages, deadline, missing)
         if replies:
             threads[m["ts"]] = replies
-        if not ok:
-            missing.append({"kind": "thread", "ts": m["ts"], "reason": "replies_pagination_incomplete"})
+        if expected and len(replies) < expected:
+            missing.append(
+                {"kind": "thread", "ts": m["ts"], "reason": "reply_count_mismatch", "expected": expected, "actual": len(replies)}
+            )
 
-    return {"messages": messages, "threads": threads, "pages": pages, "truncated": truncated}
+    return {
+        "messages": collected,
+        "threads": threads,
+        "pages": pages,
+        "duplicate_ts": duplicate_count,
+        "is_limited": limited,
+    }
 
 
 def extract_signals(messages: list[dict], threads: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -195,7 +290,7 @@ def pending_tasks(signals: dict[str, list[dict]]) -> list[dict]:
 
 def _one_line(text: str | None, limit: int = 160) -> str:
     line = " ".join((text or "").split())
-    return line[:limit] + ("…" if len(line) > limit else "")
+    return line[:limit] + ("…" if len(line) > limit else line)
 
 
 def render_summary(doc: dict) -> str:
@@ -268,7 +363,11 @@ def _update_index(out_root: Path, manifest: dict) -> Path:
 
 
 def apply_free_plan_guard(oldest: str | None, now: datetime, free_plan: bool) -> tuple[str | None, dict | None]:
-    """무료 플랜이면 OLDEST 를 90일 경계로 자른다. (적용값, 누락 기록) 을 돌려준다."""
+    """무료 플랜이면 OLDEST 를 90일 경계로 자른다. (적용값, 누락 기록) 을 돌려준다.
+
+    OLDEST 가 정확히 90일 경계와 같으면 자르지 않는다. 그보다 오래됐을 때만
+    경계로 올리고, 잘라낸 앞 구간을 누락으로 기록한다.
+    """
     if not free_plan:
         return oldest, None
     cutoff_ts = f"{(now - timedelta(days=FREE_PLAN_HISTORY_DAYS)).timestamp():.6f}"
@@ -293,25 +392,37 @@ async def export(
     free_plan: bool = False,
     page_limit: int = DEFAULT_PAGE_LIMIT,
     max_pages: int = MAX_PAGES,
+    max_seconds: float = DEFAULT_MAX_SECONDS,
 ) -> dict:
-    """한 번의 스냅샷을 만들고 manifest 를 돌려준다."""
+    """한 번의 스냅샷을 만들고 manifest 를 돌려준다.
+
+    API 오류가 나도 이미 받은 데이터는 저장하고, 실패 구간은 missing_ranges 와
+    complete=false 로 남긴다.
+    """
     now = now.astimezone(KST) if now else datetime.now(KST)
+    safe_root = ensure_safe_out(out_root)
     missing: list[dict] = []
     applied_oldest, gap = apply_free_plan_guard(oldest, now, free_plan)
     if gap:
         missing.append(gap)
 
     data = await collect(
-        web, channel, oldest=applied_oldest, page_limit=page_limit, max_pages=max_pages, missing=missing
+        web,
+        channel,
+        oldest=applied_oldest,
+        oldest_inclusive=gap is not None,
+        page_limit=page_limit,
+        max_pages=max_pages,
+        max_seconds=max_seconds,
+        missing=missing,
     )
     messages, threads = data["messages"], data["threads"]
     signals = extract_signals(messages, threads)
     pending = pending_tasks(signals)
     stamp = now.strftime(STAMP_FORMAT)
     archive_id = f"{channel}-{stamp}"
-    out_root = Path(out_root)
-    archive_dir = out_root / team / channel / stamp
-    archive_dir.mkdir(parents=True, exist_ok=True)
+    archive_dir = safe_root / team / channel / stamp
+    archive_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     doc = {
         "schema_version": SCHEMA_VERSION,
@@ -355,12 +466,13 @@ async def export(
         },
         "counts": doc["counts"],
         "missing_ranges": missing,
+        "duplicate_ts": data["duplicate_ts"],
         "files": files,
-        "complete": not missing and not data["truncated"],
+        "complete": not missing and not data["is_limited"],
     }
     manifest_path = archive_dir / "manifest.json"
     _atomic_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
-    _update_index(out_root, manifest)
+    _update_index(safe_root, manifest)
     return manifest
 
 
@@ -388,7 +500,8 @@ class DemoWeb:
             return {
                 "ok": True,
                 "messages": [
-                    {"ts": "1733700000.000100", "user": "U1", "text": "[안건] 회의록 자동화 방안", "thread_ts": "1733700000.000100", "reply_count": 2},
+                    {"ts": "1733700000.000100", "user": "U1", "text": "[안건] 회의록 자동화 방안",
+                     "thread_ts": "1733700000.000100", "reply_count": 2},
                     {"ts": "1733700000.000200", "user": "U1", "text": "[상태]"},
                     {
                         "ts": "1733700000.000300",
@@ -413,8 +526,10 @@ class DemoWeb:
                     "ok": True,
                     "messages": [
                         {"ts": root, "user": "U1", "text": "[안건] 회의록 자동화 방안"},
-                        {"ts": "1733700000.000110", "user": "U1", "thread_ts": root, "text": "[TOKEN-LOG]\ngroq-free debate 100+20 tokens USD 0.0000"},
-                        {"ts": "1733700000.000120", "user": "U1", "thread_ts": root, "text": "[DOPI-DONE] 토론 종료 — 합의 도달\n• 업무 ID: JARVIS-demo1"},
+                        {"ts": "1733700000.000110", "user": "U1", "thread_ts": root,
+                         "text": "[TOKEN-LOG]\ngroq-free debate 100+20 tokens USD 0.0000"},
+                        {"ts": "1733700000.000120", "user": "U1", "thread_ts": root,
+                         "text": "[DOPI-DONE] 토론 종료 — 합의 도달\n• 업무 ID: JARVIS-demo1"},
                     ],
                 }
             if root == "1733700000.000300":
@@ -422,7 +537,8 @@ class DemoWeb:
                     "ok": True,
                     "messages": [
                         {"ts": root, "user": "U2", "text": "[DOPI-REQ] 합의안 실행 검토\n• 업무 ID: JARVIS-demo1"},
-                        {"ts": "1733700000.000310", "user": "U1", "thread_ts": root, "text": "[DOPI-DONE] 토론 종료 — 합의 도달\n• 업무 ID: JARVIS-demo1"},
+                        {"ts": "1733700000.000310", "user": "U1", "thread_ts": root,
+                         "text": "[DOPI-DONE] 토론 종료 — 합의 도달\n• 업무 ID: JARVIS-demo1"},
                     ],
                 }
             return {"ok": True, "messages": [{"ts": root, "user": "U2", "text": "[DOPI-REQ] 합의안 실행 검토"}]}

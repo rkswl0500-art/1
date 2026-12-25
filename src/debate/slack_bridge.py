@@ -378,13 +378,14 @@ def _slack_hint(method: str, error: str) -> str:
     return f"Slack {method} 실패: {error}"
 
 
-def _retry_after_seconds(raw: Any, attempt: int, cap: float) -> float:
-    """HTTP 429 / ratelimited 의 대기 시간. Retry-After(초)를 우선 따르되 cap 을 넘지 않는다."""
+def _retry_delay(raw: Any, attempt: int, cap: float) -> tuple[float, bool]:
+    """(대기 초, 재시도 상한 초과 여부). Retry-After(초)를 우선 따르고, 없으면 지수 백오프."""
     try:
         value = float(raw)
     except (TypeError, ValueError):
         value = 1.0 * (2 ** (attempt - 1))
-    return min(max(0.0, value), cap)
+    value = max(0.0, value)
+    return (value, True) if value > cap else (value, False)
 
 
 class SlackWeb:
@@ -418,7 +419,12 @@ class SlackWeb:
             except httpx.HTTPError as e:
                 raise SlackError(f"Slack {method} 연결 실패 ({e.__class__.__name__})") from e
             if resp.status_code == 429 and attempt < self._attempts:
-                delay = _retry_after_seconds(resp.headers.get("retry-after"), attempt, self._max_retry_after)
+                delay, exceeded = _retry_delay(resp.headers.get("retry-after"), attempt, self._max_retry_after)
+                if exceeded:
+                    raise SlackError(
+                        _slack_hint(method, "ratelimited")
+                        + f" — Retry-After {delay:.0f}초가 재시도 상한 {self._max_retry_after:.0f}초를 넘어 보류합니다"
+                    )
                 await self._sleep(delay)
                 continue
             try:
@@ -431,7 +437,13 @@ class SlackWeb:
             error = str(body.get("error") or f"HTTP {resp.status_code}")
             if error == "ratelimited" and attempt < self._attempts:
                 raw = body.get("retry_after") or resp.headers.get("retry-after")
-                await self._sleep(_retry_after_seconds(raw, attempt, self._max_retry_after))
+                delay, exceeded = _retry_delay(raw, attempt, self._max_retry_after)
+                if exceeded:
+                    raise SlackError(
+                        _slack_hint(method, "ratelimited")
+                        + f" — Retry-After {delay:.0f}초가 재시도 상한 {self._max_retry_after:.0f}초를 넘어 보류합니다"
+                    )
+                await self._sleep(delay)
                 continue
             raise SlackError(_slack_hint(method, error))
         raise SlackError(_slack_hint(method, "ratelimited"))  # pragma: no cover
