@@ -32,6 +32,7 @@ DOBBY OS 의 `dopi-bridge.cjs` 가 그대로 파싱하는 `[DOPI-DONE]` 블록(�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -377,33 +378,75 @@ def _slack_hint(method: str, error: str) -> str:
     return f"Slack {method} 실패: {error}"
 
 
+def _retry_delay(raw: Any, attempt: int, cap: float) -> tuple[float, bool]:
+    """(대기 초, 재시도 상한 초과 여부). Retry-After(초)를 우선 따르고, 없으면 지수 백오프."""
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 1.0 * (2 ** (attempt - 1))
+    value = max(0.0, value)
+    return (value, True) if value > cap else (value, False)
+
+
 class SlackWeb:
-    """Slack Web API 최소 클라이언트. 토큰은 로그·예외에 절대 찍지 않습니다."""
+    """Slack Web API 최소 클라이언트. 토큰은 로그·예외에 절대 찍지 않습니다.
+
+    Slack 은 HTTP 429(Retry-After 헤더) 또는 200 + error:"ratelimited"
+    (retry_after 필드)로 레이트리밋을 알린다. 무료 플랜 전환 뒤에는 호출 제한이
+    더 자주 걸릴 수 있어, 둘 다 짧게 쉬었다가 다시 보낸다(attempts 회까지).
+    """
 
     def __init__(self, token: str, *, timeout_s: float = 20.0,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.AsyncBaseTransport | None = None,
+                 attempts: int = 3, max_retry_after_s: float = 30.0,
+                 sleep=asyncio.sleep) -> None:
         self._client = httpx.AsyncClient(
             base_url=SLACK_API_BASE,
             headers={"authorization": f"Bearer {token}"},
             timeout=timeout_s,
             transport=transport,
         )
+        self._attempts = max(1, attempts)
+        self._max_retry_after = max(0.0, max_retry_after_s)
+        self._sleep = sleep
 
     async def _call(self, method: str, payload: dict) -> dict:
-        try:
-            resp = await self._client.post(f"/{method}", json=payload)
-        except httpx.TimeoutException as e:
-            raise SlackError(f"Slack {method} 시간 초과 ({e.__class__.__name__})") from e
-        except httpx.HTTPError as e:
-            raise SlackError(f"Slack {method} 연결 실패 ({e.__class__.__name__})") from e
-        try:
-            body = resp.json()
-        except ValueError as e:
-            raise SlackError(
-                f"Slack {method}: JSON 이 아닌 응답 (HTTP {resp.status_code})") from e
-        if not body.get("ok"):
-            raise SlackError(_slack_hint(method, str(body.get("error") or f"HTTP {resp.status_code}")))
-        return body
+        for attempt in range(1, self._attempts + 1):
+            try:
+                resp = await self._client.post(f"/{method}", json=payload)
+            except httpx.TimeoutException as e:
+                raise SlackError(f"Slack {method} 시간 초과 ({e.__class__.__name__})") from e
+            except httpx.HTTPError as e:
+                raise SlackError(f"Slack {method} 연결 실패 ({e.__class__.__name__})") from e
+            if resp.status_code == 429 and attempt < self._attempts:
+                delay, exceeded = _retry_delay(resp.headers.get("retry-after"), attempt, self._max_retry_after)
+                if exceeded:
+                    raise SlackError(
+                        _slack_hint(method, "ratelimited")
+                        + f" — Retry-After {delay:.0f}초가 재시도 상한 {self._max_retry_after:.0f}초를 넘어 보류합니다"
+                    )
+                await self._sleep(delay)
+                continue
+            try:
+                body = resp.json()
+            except ValueError as e:
+                raise SlackError(
+                    f"Slack {method}: JSON 이 아닌 응답 (HTTP {resp.status_code})") from e
+            if body.get("ok"):
+                return body
+            error = str(body.get("error") or f"HTTP {resp.status_code}")
+            if error == "ratelimited" and attempt < self._attempts:
+                raw = body.get("retry_after") or resp.headers.get("retry-after")
+                delay, exceeded = _retry_delay(raw, attempt, self._max_retry_after)
+                if exceeded:
+                    raise SlackError(
+                        _slack_hint(method, "ratelimited")
+                        + f" — Retry-After {delay:.0f}초가 재시도 상한 {self._max_retry_after:.0f}초를 넘어 보류합니다"
+                    )
+                await self._sleep(delay)
+                continue
+            raise SlackError(_slack_hint(method, error))
+        raise SlackError(_slack_hint(method, "ratelimited"))  # pragma: no cover
 
     async def history(self, channel: str, *, limit: int = 50,
                       oldest: str | None = None) -> list[dict]:

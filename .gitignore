@@ -12,3 +12,5 @@ htmlcov/
 
 state/
 logs/
+archive/
+reports/
