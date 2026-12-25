@@ -196,3 +196,23 @@ def ensure_mode(root: Path | str, role: str, *, now: datetime | None = None) -> 
         f"`jarvis-daemon --set-owner-mode {role}` 로 전환하고, 다른 쪽(PC 또는 클라우드) 스케줄을 끄세요. "
         f"(state/{MODE_NAME})"
     )
+
+
+def switch_mode(root: Path | str, mode: str, *, now: datetime | None = None,
+                now_epoch: float | None = None) -> tuple[bool, str]:
+    """운영 주체 모드를 바꾸는 명시적 전환. 임대 잠금을 잡고, 실행 중인 데몬(살아 있는 임대)이 있으면 거부한다."""
+    if mode not in MODES:
+        raise ValueError("JARVIS_ROLE")
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    try:
+        with _lock(root):
+            current = _read(root)
+            if current and _alive(current, now_epoch):
+                return False, (
+                    "실행 중인 데몬이 state/lease.json 임대를 쥐고 있습니다 — 먼저 그 실행을 멈춘 뒤 다시 시도하세요: "
+                    + describe(root)
+                )
+            set_mode(root, mode, now=now)
+            return True, f"운영 주체 모드: {mode}"
+    except Timeout:
+        return False, "임대 잠금(state/lease.lock)을 잡지 못했습니다 — 잠시 뒤 다시 시도하세요"

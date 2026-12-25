@@ -148,6 +148,24 @@ def scan_secrets(root: Path | str, *, max_files: int = 5000) -> dict:
             "max_files": max_files}
 
 
+def tracked_sensitive(root: Path | str) -> dict:
+    """git 이 추적 중인 민감 파일(.env·.env.*·state/·logs/·archive/·*.eml).
+
+    정규식에 걸리지 않아도 — 개인정보·비밀번호는 항상 패턴에 걸리지는 않는다 — 추적되면 안 된다.
+    """
+    tracked = _tracked_files(Path(root))
+    if tracked is None:
+        return {"known": False, "files": []}
+    bad = []
+    for rel in sorted(tracked):
+        name = rel.rsplit("/", 1)[-1]
+        top = rel.split("/", 1)[0]
+        if (name == ".env" or (name.startswith(".env.") and name != ".env.example")
+                or top in {"state", "logs", "archive"} or rel.lower().endswith(".eml")):
+            bad.append(rel)
+    return {"known": True, "files": bad}
+
+
 def _paid_models(env) -> list[str]:
     """RATES 에 0 이 아닌 단가가 있는 모델(= 과금될 수 있는 모델) 목록."""
     try:
@@ -398,6 +416,15 @@ def run_preflight(root: Path | str, env, mode: str | None = None) -> list[dict]:
             parts.append(f"파일 수 한도 {scan['max_files']}개 초과 — 전부 검사하지 못함")
         checks.append(_check("하드코딩 시크릿 스캔", "fail", " ; ".join(parts),
                              "값을 지우고 .env·환경변수로 옮기세요. 값을 돌려준 토큰은 폐기·재발급하세요"))
+    tracked = tracked_sensitive(root)
+    if not tracked["known"]:
+        checks.append(_check("민감 파일 Git 추적", "ok", "git 저장소가 아님 — 확인 생략"))
+    elif tracked["files"]:
+        shown = ", ".join(tracked["files"][:8]) + (f" 외 {len(tracked['files']) - 8}건" if len(tracked["files"]) > 8 else "")
+        checks.append(_check("민감 파일 Git 추적", "fail", f"민감 파일이 Git 에 추적되고 있습니다: {shown}",
+                             "git rm --cached <파일> 로 추적을 끊고 .gitignore 를 확인하세요 — 노출된 토큰은 폐기·재발급하세요"))
+    else:
+        checks.append(_check("민감 파일 Git 추적", "ok", "추적 중인 .env·.env.*·state·logs·archive·.eml 없음"))
     return checks
 
 

@@ -79,3 +79,11 @@ Slack에서 [상태]를 보낸다. 업데이트 전 컨테이너를 정지하고
 - **운영 주체 전환**: `state/owner-mode.json` 이 pc 또는 cloud 를 고정한다. 반대 주체로 실행하면 종료 코드 2 로 거부되므로, 전환은 `jarvis-daemon --set-owner-mode cloud`(또는 `pc`)로 명시한 뒤 다른 쪽 스케줄을 끈다. Actions 는 `JARVIS_ROLE=cloud`, compose 는 `JARVIS_ROLE: cloud`.
 - **임대**: `state/lease.json` 의 `token`(실행별 uuid)으로 내 임대만 갱신·해제한다. FileLock(`state/lease.lock`)으로 감싸 같은 owner 이름의 두 실행이 서로의 임대를 지우지 못한다.
 - **비용 안전**: `ALLOW_PAID_API=0`(기본) 이면 `RATES` 에 0 이 아닌 단가가 있는 모델이 있는 cloud/hybrid 실행은 Daemon 이 시작하지 않는다(`ValueError('ALLOW_PAID_API')`). `SHEET_ID` 는 필수(Ledger 가 요구). preflight 는 git 추적 파일을 우선 검사하고 `.env.*`·`.eml` 도 스캔하며, 스캔 한도 초과·읽기 실패도 실패로 낸다. `.dockerignore` 에 `!deploy/` 가 있어야 `COPY deploy` 가 성공한다.
+
+### v9 리뷰 보강 2
+
+- **불명 게시는 확인될 때만 다시 보낸다**: 이력 대조 결과가 found / absent / unknown 이고, unknown(이력 없음·조회 실패·스레드 답글)이면 재전송하지 않고 ambiguous 로 둔다. 메시지 ID는 업무별 키(잡 ts·digest·daily-cap 등)의 해시, 키가 없으면 uuid. 대기 중 같은 알림이 이번 게시로 성공하면 그 항목도 delivered 로 정리한다.
+- **원장 재시도**: `pending_ledger` 를 매 틱 폴백 큐의 delivered 항목과 대조해 실패·재시작 후에도 다시 시도한다.
+- **전환 절차**: `--set-owner-mode` 는 실행 중 데몬(살아 있는 임대)이 있으면 거부한다. 운영 주체 모드는 `JARVIS_ROLE` 또는 `--set-owner-mode` 로만 정해지고, 실행 루프가 매 주기 모드를 재확인한다. PC state 와 클라우드 state 가 서로 다른 저장소면 서로 보지 못하므로 — **한쪽만 켠다**는 규칙은 그대로다.
+- **단가 미확인 모델 보류**: RATES·단가표 어디에도 0 으로 확인되지 않은 원격 모델은 호출하지 않는다(held). `ALLOW_PAID_API=1` 로만 허용.
+- **민감 파일 추적 차단**: preflight 가 git 추적 중인 `.env`·`.env.*`·`state/`·`logs/`·`archive/`·`*.eml` 을 패턴과 무관하게 실패로 낸다.
