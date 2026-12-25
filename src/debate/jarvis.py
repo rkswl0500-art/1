@@ -798,6 +798,17 @@ async def doctor_cli(args):
         raise SystemExit(1)
 
 
+async def replay_cli(args):
+    """24시간 리플레이 — 하루 전체를 모의 소스로 돌려 증거 리포트를 만들고 PASS/FAIL 을 돌려준다."""
+    from . import replay
+
+    report = await replay.run_replay(Path(args.out) if args.out else None)
+    print(replay.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -807,11 +818,14 @@ def main():
     parser.add_argument("--out", default=None, help="아카이브 출력 폴더 (기본 ARCHIVE_DIR 또는 archive/slack)")
     parser.add_argument("--doctor", action="store_true", help="한국어 체크리스트 진단 (유료 모델 호출 0회)")
     parser.add_argument("--online", action="store_true", help="--doctor 에서 Slack auth.test·Ollama 도 확인")
+    parser.add_argument("--replay", action="store_true", help="24시간 리플레이 시뮬레이션과 증거 리포트(외부 요청 0)")
     args = parser.parse_args()
     if args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:
         asyncio.run(doctor_cli(args))
+    elif args.replay:
+        asyncio.run(replay_cli(args))
     else:
         asyncio.run(run(args))
 
