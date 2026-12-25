@@ -1065,6 +1065,9 @@ def digest_cli(args):
     from . import daily_digest
 
     now = datetime.now(calendar.KST)
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    paid_allowed = (os.environ.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
     sample: list[str] = []
     try:
         if args.digest_calendar:
@@ -1080,7 +1083,7 @@ def digest_cli(args):
         if args.digest_budget:
             budget = daily_digest.load_json(args.digest_budget)
         else:
-            budget = daily_digest.SAMPLE_BUDGET
+            budget = dict(daily_digest.SAMPLE_BUDGET, day=now.strftime("%Y-%m-%d"))
             sample.append("budget")
     except daily_digest.DigestInputError as exc:
         raise SystemExit(f"통합 브리핑 입력 오류: {exc}") from exc
@@ -1090,7 +1093,7 @@ def digest_cli(args):
     try:
         digest = daily_digest.build_digest(
             now, calendar_rows=rows, cards_snapshot=cards, budget=budget, deferred=deferred,
-            fallback_status="폴백 없음", sample_sources=sample,
+            fallback_status="폴백 없음", paid_allowed=paid_allowed, sample_sources=sample,
         )
     except daily_digest.DigestInputError as exc:
         raise SystemExit(f"통합 브리핑 입력 오류: {exc}") from exc

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import shutil
 from datetime import datetime, timedelta
@@ -71,6 +72,25 @@ def _fresh(path: Path) -> Path:
     if path.exists():
         shutil.rmtree(path)
     return path
+
+
+def _usage_rows(path: Path) -> list[dict]:
+    """사용 로그(token_usage.jsonl)의 행들. 없거나 읽을 수 없으면 빈 목록(그 자체가 FAIL 사유)."""
+    try:
+        lines = path.read_text(encoding="utf8").splitlines()
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            rows.append(item)
+    return rows
 
 
 def _copy_deploy_files(src_root: Path, dst: Path) -> None:
@@ -347,16 +367,7 @@ async def run_replay_v10(out_dir: Path | str | None = None) -> dict:
     try:
         # ⓪ 기존 24시간 리플레이(증거 리포트와 상태는 report_dir/base-replay · base-state 에 남긴다)
         base = await replay.run_replay(_fresh(report_dir / "base-replay"), keep_state=_fresh(report_dir / "base-state"))
-        # 유료 호출은 로그에서 실제로 센다 — 리포트에 0 을 하드코딩하지 않는다.
-        usage_rows: list[dict] = []
-        usage_path = report_dir / "base-state" / "logs" / "token_usage.jsonl"
-        if usage_path.is_file():
-            usage_rows = [json.loads(line) for line in usage_path.read_text(encoding="utf8").splitlines() if line.strip()]
-        paid_calls = sum(1 for r in usage_rows if Decimal(str(r.get("usd") or "0")) > 0)
-        measured_usd = sum((Decimal(str(r.get("usd") or "0")) for r in usage_rows), Decimal(0))
-        no_paid_ok = net["blocked"] == 0 and paid_calls == 0 and measured_usd == 0 and Decimal(base["total_usd"]) == 0
 
-        v10_assertions: list[dict] = []
         details: dict = {}
         base_ok = {"name": "기존 24시간 리플레이 — 전 항목 통과", "ok": base["result"]["ok"],
                    "detail": f"{base['result']['passed']} / {base['result']['total']} · "
@@ -364,11 +375,26 @@ async def run_replay_v10(out_dir: Path | str | None = None) -> dict:
         arc_asserts, details["archive"] = _archive_scenario(report_dir, base)
         fb_asserts, details["fallback"] = await _fallback_async(report_dir)
         pf_asserts, details["preflight"] = _preflight_scenario(report_dir)
-        dg_asserts, details["digest"] = _digest_scenario(report_dir, base)
+        dg_result = _digest_scenario(report_dir, base)
+        if inspect.isawaitable(dg_result):                        # 시험 주입용 비동기 래퍼 허용
+            dg_result = await dg_result
+        dg_asserts, details["digest"] = dg_result
+
+        # 판정은 **모든 시나리오가 끝난 뒤** — 시나리오 도중 생긴 외부 요청·사용 로그 상태를 반영한다.
+        # 유료 호출은 사용 로그에서 실측하고, 로그가 없거나 비면 PASS 가 아니라 FAIL 이다.
+        usage_path = report_dir / "base-state" / "logs" / "token_usage.jsonl"
+        usage_rows = _usage_rows(usage_path)
+        paid_calls = sum(1 for r in usage_rows if Decimal(str(r.get("usd") or "0")) > 0)
+        measured_usd = sum((Decimal(str(r.get("usd") or "0")) for r in usage_rows), Decimal(0))
+        no_usage = len(usage_rows) == 0
+        no_paid_ok = (net["blocked"] == 0 and not no_usage and paid_calls == 0
+                      and measured_usd == 0 and Decimal(base["total_usd"]) == 0)
         v10_assertions = [base_ok] + arc_asserts + fb_asserts + pf_asserts + dg_asserts + [
-            {"name": "v10 구간 외부 요청 0 · 유료 호출 0(로그 실측)", "ok": no_paid_ok,
+            {"name": "전체 시나리오 종료 후 판정 — 외부 요청 0 · 유료 호출 0(사용 로그 실측)",
+             "ok": no_paid_ok,
              "detail": f"차단된 외부 HTTP {net['blocked']}회 · 사용 로그 {len(usage_rows)}행 중 유료(USD>0) {paid_calls}행 · "
-                       f"USD 합계 {measured_usd} · 기존 리플레이 총 USD {base['total_usd']}"},
+                       f"USD 합계 {measured_usd} · 기존 리플레이 총 USD {base['total_usd']}"
+                       + (" · ⚠ 사용 로그 없음/비어 있음" if no_usage else "")},
         ]
     finally:
         httpx.AsyncClient.send = original_send

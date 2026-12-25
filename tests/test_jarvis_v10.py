@@ -301,3 +301,67 @@ async def test_replay_v10_runs_and_reports(tmp_path):
     assert sum(1 for n in names if n.startswith("통합 브리핑")) == 4
     assert sum(1 for n in names if n.startswith("폴백")) == 2
     assert sum(1 for n in names if n.startswith("preflight")) == 2
+
+
+def test_api_section_flags_stale_budget_day():
+    stale = {"day": "2026-12-26", "tokens": 100, "limit_tokens": 1000, "usd": "0", "limit_usd": "1"}
+    sec = daily_digest.api_section(stale, None, today=NOW.date())
+    joined = " / ".join(sec["warnings"])
+    assert "예산 스냅샷 날짜(2026-12-26)가 오늘이 아닙니다" in joined
+    assert "한도 여유 있음" not in "\n".join(sec["lines"])          # 오래된 스냅샷을 지금 예산으로 보이지 않는다
+    fresh = daily_digest.api_section(dict(stale, day="2026-12-27"), None, today=NOW.date())
+    assert fresh["warnings"] == []
+    # build_digest 는 now 날짜를 자동으로 넘긴다
+    dg = daily_digest.build_digest(NOW, budget=stale)
+    assert any("오늘이 아닙니다" in w for w in dg["api"]["warnings"])
+
+
+def test_digest_cli_passes_paid_allowed_from_env(tmp_path):
+    import os
+    env = dict(os.environ, ALLOW_PAID_API="1")
+    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--digest", "--dry-run"],
+                          cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert proc.returncode == 0, proc.stderr[-500:]
+    assert "유료 호출 허용(ALLOW_PAID_API=1)" in proc.stdout
+    assert "오늘이 아닙니다" not in proc.stdout                    # 샘플 예산 날짜는 오늘로 맞춰진다
+    plain = subprocess.run([sys.executable, "-m", "debate.jarvis", "--digest", "--dry-run"],
+                           cwd=tmp_path, env=dict(os.environ, ALLOW_PAID_API="0"),
+                           capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert "ALLOW_PAID_API=1" not in plain.stdout
+
+
+async def test_replay_v10_passes_only_after_all_scenarios(tmp_path, monkeypatch):
+    import httpx
+
+    orig = replay_v10._digest_scenario
+
+    async def leaky(report_dir, base):
+        out = orig(report_dir, base)
+        async with httpx.AsyncClient() as client:                  # 나중 시나리오에서 외부 요청 1회 시도
+            try:
+                await client.get("https://example.invalid/leak")
+            except RuntimeError:
+                pass
+        return out
+
+    monkeypatch.setattr(replay_v10, "_digest_scenario", leaky)
+    report = await replay_v10.run_replay_v10(tmp_path / "leak")
+    assert report["result"]["ok"] is False
+    final = report["assertions"][-1]
+    assert final["ok"] is False and "차단된 외부 HTTP 1회" in final["detail"]
+    assert report["v10_result"]["ok"] is False
+
+
+async def test_replay_v10_fails_when_usage_log_is_missing(tmp_path, monkeypatch):
+    orig = replay_v10._digest_scenario
+
+    def wipe(report_dir, base):
+        out = orig(report_dir, base)
+        (report_dir / "base-state" / "logs" / "token_usage.jsonl").unlink()
+        return out
+
+    monkeypatch.setattr(replay_v10, "_digest_scenario", wipe)
+    report = await replay_v10.run_replay_v10(tmp_path / "nolog")
+    assert report["result"]["ok"] is False and report["usage_log_rows"] == 0
+    final = report["assertions"][-1]
+    assert final["ok"] is False and "사용 로그 없음" in final["detail"]

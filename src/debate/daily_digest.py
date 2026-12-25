@@ -307,8 +307,11 @@ def _card_lines(summary: dict) -> list[str]:
 # ── ③ API 한도·비용·결제 경고 + 보류 알림 ────────────────────────────────────
 def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 80),
                 cost_line: str | None = None, fallback_status: str | None = None,
-                paid_allowed: bool = False) -> dict:
-    """예산 스냅샷과 보류 알림 → 경고 줄과 상태. 예산 스냅샷은 필수 필드를 모두 검증한다."""
+                paid_allowed: bool = False, today: date | None = None) -> dict:
+    """예산 스냅샷과 보류 알림 → 경고 줄과 상태. 예산 스냅샷은 필수 필드를 모두 검증한다.
+
+    today: 지금 KST 날짜. 주어지면 예산 스냅샷의 day 가 오늘인지 확인한다(오래된 스냅샷을 오늘 예산으로 보이지 않는다).
+    """
     warnings: list[str] = []
     lines: list[str] = []
     if budget is None:
@@ -339,6 +342,8 @@ def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 8
             raise DigestInputError("budget.limit_usd: 0 보다 커야 합니다")
         pct_tokens = tokens / limit_tokens * 100
         pct_usd = float(usd) / float(limit_usd) * 100
+        if today is not None and day != today.isoformat():
+            warnings.append(f"⚠ 예산 스냅샷 날짜({day})가 오늘이 아닙니다 (오늘 {today.isoformat()}) — 오래된 스냅샷으로 보고 기준으로 쓰지 않습니다")
         lines.append(f"오늘 {day} KST · 토큰 {int(tokens):,} / {int(limit_tokens):,} ({pct_tokens:.0f}%)")
         lines.append(f"비용 USD {usd} / {limit_usd} ({pct_usd:.0f}%)")
         if paused:
@@ -387,7 +392,7 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
     plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes)
     cards = card_summary(cards_snapshot, now)
     api = api_section(budget, deferred, thresholds=thresholds, cost_line=cost_line,
-                      fallback_status=fallback_status, paid_allowed=paid_allowed)
+                      fallback_status=fallback_status, paid_allowed=paid_allowed, today=now.date())
     sections = [
         {"id": "shift", "title": "근무 (3교대)", "lines": _shift_lines(plan)},
         {"id": "cards", "title": "카드·고정비", "lines": _card_lines(cards)},
@@ -514,6 +519,6 @@ def sample_calendar(now: datetime) -> list[dict]:
 def sample_digest(now: datetime) -> dict:
     return build_digest(
         now, calendar_rows=sample_calendar(now), cards_snapshot=SAMPLE_CARDS,
-        budget=SAMPLE_BUDGET, deferred=SAMPLE_DEFERRED, fallback_status="폴백 없음",
-        sample_sources=["calendar", "cards", "budget", "deferred"],
+        budget=dict(SAMPLE_BUDGET, day=now.astimezone(KST).strftime("%Y-%m-%d")), deferred=SAMPLE_DEFERRED,
+        fallback_status="폴백 없음", sample_sources=["calendar", "cards", "budget", "deferred"],
     )
