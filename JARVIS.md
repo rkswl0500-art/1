@@ -150,10 +150,12 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 
 - `jarvis-daemon --replay [--out 폴더]` — 2026-12-27 하루(KST)를 가상 시계(`Daemon(clock=...)`)로 돌려 24개 항목을 검증하고 `replay-report.md`·`replay-report.json`을 남긴다(기본 `reports/replay-2026-12-27/`, `reports/`는 .gitignore). 모의 Slack·시각에 맞춰 공개되는 캘린더/메일·결정론적 FakeProvider·dry-run 원장만 쓰므로 **외부 요청 0회·유료 호출 0회**다.
 - 리플레이가 다루는 하루: 00:05 조용한 시간에 [안건] 보류 → 01:30 OpenRouter 한도 경고 메일 → 06:00 [비용] 즉시 응답 → 07:00 보류 요약 + [안건]·주간 회의(근무 충돌) 토론 → 09:00 [실행] 안건 DOPI-REQ → 09:30 중요 메일 토론이 일일 토큰 상한에서 Kill-switch → 12:05 groq-free 429 회로 차단 → gemini-free 폴백 → 12:07 [상태] → 19:00 나이트 출근 브리핑 → 20:30 22:30 일정 임박 규칙 알림(P0, 토론은 별도 대기) → 20:35 나이트 근무 중 P2 [안건] 보류 → 23:40 보류 유지 → Slack 아카이브 완료. 검증 항목이 하나라도 실패하면 리포트에 ✗로 남고 종료 코드 1이다.
-- `deploy/setup-windows.ps1` — Windows PowerShell에서 한 번 실행하면 Python 3.12 확인 → `.venv`(있으면 재사용하고 Python 3.12가 맞는지 확인, 아니면 멈추고 삭제 안내) → pip 업그레이드(실패 시 멈춤) → `pip install -e "[dev,api]"` → `.env`가 없을 때만 `.env.example` 복사(있으면 그대로 둠) → pytest → `--dry-run`(`-Cloud`면 `--cloud`도) → `--doctor`(`-Online`이면 Slack·Ollama까지)를 차례로 실행한다. 실제 게시·시트 쓰기·유료 호출은 하지 않는다. `-SkipTests`로 테스트만 건너뛸 수 있다. 종료 코드는 0 성공 · 1 설치/검증 실패 · 2 진단(--doctor) 실패로 구분한다.
+- `deploy/setup-windows.ps1` — Windows PowerShell에서 한 번 실행하면 Python 3.12 확인 → `.venv`(있으면 재사용하고 Python 3.12가 맞는지 확인, 아니면 멈추고 삭제 안내) → pip 업그레이드(실패 시 멈춤) → `pip install -e ".[dev,api]"` → `.env`가 없을 때만 `.env.example` 복사(있으면 그대로 둠) → pytest → `--dry-run`(`-Cloud`면 `--cloud`도) → `--doctor`(`-Online`이면 Slack·Ollama까지)를 차례로 실행한다. 실제 게시·시트 쓰기·유료 호출은 하지 않는다. `-SkipTests`로 테스트만 건너뛸 수 있다. 종료 코드는 0 성공 · 1 설치/검증 실패 · 2 진단(--doctor) 실패로 구분한다.
 - 리플레이 검증(24항목): 하루 20항목 + 회로 차단기 실제 경로 3항목(429 예외를 내는 가짜 제공자로 차단→게이트 거부→폴백 호출·예산 정산) + 예상 밖 예외 1항목. 외부 HTTP는 `httpx.AsyncClient.send`를 막아 호출 횟수 0회를 실제로 세고, 아카이브는 모든 메시지 ts 집합을 기대 집합과 대조한다. 익일 00:00 예산 자동 초기화·데몬 재시작 복구·나이트 08:00 종료와 수면창 09:00~17:00 경계도 확인한다.
 
 ## 처음 쓰는 사람을 위한 5줄 안내
+
+(자세한 설치 순서는 `GUIDE.md`, 장애 조치·롤백은 `RECOVERY.md` 를 보세요.)
 
 1. Windows PowerShell에서 `.\deploy\setup-windows.ps1` 실행 (Python 3.12 설치 후).
 2. `.env`를 열어 `SLACK_BOT_TOKEN`·`SLACK_CHANNEL`·`SHEET_ID`와 무료 API 키 중 하나를 채운다.
