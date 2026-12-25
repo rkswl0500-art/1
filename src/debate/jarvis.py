@@ -114,7 +114,7 @@ def _positive_int(raw, name):
 class Daemon:
     def __init__(
         self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None,
-        clock=None,
+        clock=None, provider_factory=None,
     ):
         self.lead = int(env.get("BRIEFING_MINUTES", "60"))
         if not 1 <= self.lead <= 1440:
@@ -134,6 +134,7 @@ class Daemon:
         self.free_plan = (env.get("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"})
         self._now = None
         self._clock = clock                    # 가상 시계(리플레이 테스트). None 이면 실제 시각
+        self.provider_factory = provider_factory   # 리플레이·장애 시험용 제공자 주입
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
         configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
@@ -271,9 +272,12 @@ class Daemon:
             providers = {}
             for name in {spec.provider for spec in self.specs}:
                 slot = self.slots[name]
-                inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
+                if self.provider_factory is not None:
+                    inner = self.provider_factory(slot)
+                else:
+                    inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
                 now_fn = self.call_now
-                if not self.fake:
+                if self.provider_factory is not None or not self.fake:
                     # 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다(BreakerGate).
                     inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=now_fn, on_trip=self.provider_failed)
                 guarded = Guard(name, inner, self.budget, ts, rows)
@@ -798,6 +802,17 @@ async def doctor_cli(args):
         raise SystemExit(1)
 
 
+async def replay_cli(args):
+    """24시간 리플레이 — 하루 전체를 모의 소스로 돌려 증거 리포트를 만들고 PASS/FAIL 을 돌려준다."""
+    from . import replay
+
+    report = await replay.run_replay(Path(args.out) if args.out else None)
+    print(replay.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -807,11 +822,14 @@ def main():
     parser.add_argument("--out", default=None, help="아카이브 출력 폴더 (기본 ARCHIVE_DIR 또는 archive/slack)")
     parser.add_argument("--doctor", action="store_true", help="한국어 체크리스트 진단 (유료 모델 호출 0회)")
     parser.add_argument("--online", action="store_true", help="--doctor 에서 Slack auth.test·Ollama 도 확인")
+    parser.add_argument("--replay", action="store_true", help="24시간 리플레이 시뮬레이션과 증거 리포트(외부 요청 0)")
     args = parser.parse_args()
     if args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:
         asyncio.run(doctor_cli(args))
+    elif args.replay:
+        asyncio.run(replay_cli(args))
     else:
         asyncio.run(run(args))
 
