@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import parseaddr
 from html import escape
 import json
 from pathlib import Path
@@ -48,18 +49,31 @@ def today_kst(now: datetime | None = None) -> str:
     return now.date().isoformat()
 
 
+def _int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def load_usage(root: Path | str, day: str | None = None) -> list[dict]:
-    """token_usage.jsonl 에서 KST 날짜가 day 인 행만 돌려준다."""
-    path = Path(root) / "logs" / "token_usage.jsonl"
-    if not path.exists():
+    """token_usage.jsonl 에서 KST 날짜가 day 인 행만 돌려준다. 깨진 줄은 건넌다."""
+    try:
+        path = Path(root) / "logs" / "token_usage.jsonl"
+        if not path.exists():
+            return []
+        text = path.read_text(encoding="utf8")
+    except OSError:
         return []
     rows: list[dict] = []
-    for line in path.read_text(encoding="utf8").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
             at = datetime.fromisoformat(str(row.get("at", "")).replace("Z", "+00:00"))
         except (ValueError, TypeError):
             continue
@@ -78,8 +92,8 @@ def summarize(rows: list[dict]) -> dict[str, dict]:
         model = str(row.get("model") or "?")
         item = out.setdefault(model, {"calls": 0, "input": 0, "output": 0, "usd": Decimal(0)})
         item["calls"] += 1
-        item["input"] += int(row.get("input") or 0)
-        item["output"] += int(row.get("output") or 0)
+        item["input"] += _int(row.get("input"))
+        item["output"] += _int(row.get("output"))
         try:
             item["usd"] += Decimal(str(row.get("usd") or "0"))
         except ArithmeticError:
@@ -88,39 +102,48 @@ def summarize(rows: list[dict]) -> dict[str, dict]:
 
 
 def usage_line(root: Path | str, budget, now: datetime | None = None) -> str:
-    """한 줄 요약. status/briefing 에 덧붙인다."""
-    day = today_kst(now)
-    rows = load_usage(root, day)
-    total_tokens = sum(int(r.get("input") or 0) + int(r.get("output") or 0) for r in rows)
-    total_usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows), Decimal(0))
-    return f"오늘 호출 {len(rows)}회 · {total_tokens:,} tok · USD {total_usd:f} (로그 합계)"
+    """한 줄 요약. status/briefing 에 덧붙인다. 로그가 깨져도 상태·브리핑은 계속 나가게 예외를 격리한다."""
+    try:
+        day = today_kst(now)
+        rows = load_usage(root, day)
+        total_tokens = sum(_int(r.get("input")) + _int(r.get("output")) for r in rows)
+        total_usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows), Decimal(0))
+        return f"오늘 호출 {len(rows)}회 · {total_tokens:,} tok · USD {total_usd:f} (로그 합계)"
+    except (ArithmeticError, ValueError, TypeError):
+        return "오늘 기록 조회 실패"
 
 
 def token_report(root: Path | str, budget, now: datetime | None = None) -> str:
     """[비용]/[TOKEN-REPORT] 응답 본문."""
-    now = now.astimezone(KST) if now else datetime.now(KST)
-    day = today_kst(now)
-    rows = load_usage(root, day)
-    summary = summarize(rows)
-    limit_tokens, limit_usd = budget.limit
-    data = budget.data
-    lines = [f"*토큰·비용 리포트* · {day} KST"]
-    if summary:
-        for model, item in sorted(summary.items(), key=lambda kv: -(kv[1]["input"] + kv[1]["output"])):
-            tokens = item["input"] + item["output"]
-            lines.append(f"· {model} — 호출 {item['calls']}회 · {tokens:,} tok (in {item['input']:,} / out {item['output']:,}) · USD {item['usd']:f}")
-    else:
-        lines.append("· 오늘 기록된 호출 없음")
-    lines.append(
-        f"예산 · 사용 {data['tokens']:,}/{limit_tokens:,} 토큰 · USD {data['usd']}/{limit_usd}"
-        + (" · 호출 중지" if data["paused"] else "")
-    )
-    diverged = data["tokens"] - sum(int(r.get("input") or 0) + int(r.get("output") or 0) for r in rows)
-    if diverged:
-        # 예산 상태는 로그와 별개로 정산된다(중단된 예약은 추정치로 전액 청구).
-        lines.append(f"예산-로그 차이 {diverged:+,} tok (중단·추정 정산분)")
-    lines.append("무료 할당량은 제공자 콘솔에서 확인하세요. 이 데몬은 추정 단가 0을 가정합니다.")
-    return "\n".join(lines)
+    try:
+        now = now.astimezone(KST) if now else datetime.now(KST)
+        day = today_kst(now)
+        rows = load_usage(root, day)
+        summary = summarize(rows)
+        limit_tokens, limit_usd = budget.limit
+        data = budget.data
+        lines = [f"*토큰·비용 리포트* · {day} KST"]
+        if summary:
+            for model, item in sorted(summary.items(), key=lambda kv: -(kv[1]["input"] + kv[1]["output"])):
+                tokens = item["input"] + item["output"]
+                lines.append(
+                    f"· {model} — 호출 {item['calls']}회 · {tokens:,} tok "
+                    f"(in {item['input']:,} / out {item['output']:,}) · USD {item['usd']:f}"
+                )
+        else:
+            lines.append("· 오늘 기록된 호출 없음")
+        lines.append(
+            f"예산 · 사용 {data['tokens']:,}/{limit_tokens:,} 토큰 · USD {data['usd']}/{limit_usd}"
+            + (" · 호출 중지" if data["paused"] else "")
+        )
+        diverged = data["tokens"] - sum(_int(r.get("input")) + _int(r.get("output")) for r in rows)
+        if diverged:
+            # 예산 상태는 로그와 별개로 정산된다(중단된 예약은 추정치로 전액 청구).
+            lines.append(f"예산-로그 차이 {diverged:+,} tok (중단·추정 정산분)")
+        lines.append("무료 할당량은 제공자 콘솔에서 확인하세요. 이 데몬은 추정 단가 0을 가정합니다.")
+        return "\n".join(lines)
+    except (ArithmeticError, KeyError, ValueError, TypeError):
+        return "*토큰·비용 리포트* · 리포트를 만들지 못했습니다 (로그·예산 파일 확인 필요)"
 
 
 def _ratio(value, limit) -> float:
@@ -152,15 +175,34 @@ def render_threshold(pct: int, budget) -> str:
     )
 
 
+def _sender_domain(sender: str) -> str:
+    """'이름 <a@b.com>' 에서 실제 주소의 도메인만 꺼낸다."""
+    _, addr = parseaddr(sender or "")
+    addr = addr.strip().lower()
+    if "@" not in addr:
+        return ""
+    return addr.rsplit("@", 1)[1].rstrip(".")
+
+
+def _domain_match(domain: str, allowed: tuple[str, ...]) -> bool:
+    return any(domain == d or domain.endswith("." + d) for d in allowed)
+
+
 def api_warning(mail: dict) -> dict | None:
-    """API 한도·과금 경고 메일이면 {'provider','kind','matched'} 를 돌려준다."""
+    """API 한도·과금 경고 메일이면 {'provider','kind','matched'} 를 돌려준다.
+
+    표시 이름이나 부분 문자열이 아니라 실제 발신 주소의 도메인을 정확히 비교한다.
+    Gmail 인증(SPF/DKIM) 결과는 이 입력에 없으므로 결과·본문에 '인증 미확인'을 밝힌다.
+    """
     labels = set(mail.get("labels") or [])
     if labels & {"CATEGORY_PROMOTIONS", "SPAM"}:
         return None
-    sender = (mail.get("from") or "").lower()
+    domain = _sender_domain(mail.get("from") or "")
+    if not domain:
+        return None
     text = ((mail.get("subject") or "") + "\n" + (mail.get("snippet") or "")).lower()
     for provider, spec in PROVIDERS.items():
-        if not any(domain in sender for domain in spec["domains"]):
+        if not _domain_match(domain, spec["domains"]):
             continue
         matched = next((kw for kw in spec["keywords"] if kw in text), None)
         billing = next((word for word in BILLING_WORDS if word in text), None)
@@ -186,5 +228,6 @@ def render_api_alert(provider: str, kind: str, mails: list[dict]) -> str:
     return (
         f"⚠ *API 경고* · {provider} ({label})\n"
         f"메일 {len(mails)}건 — {titles}{more}\n"
+        "발신 도메인 규칙 판정(인증 헤더 미확인) — 과금·결제 메일은 Gmail에서 발신자를 직접 확인하세요.\n"
         "자체 일일 상한(DAILY_TOKENS·DAILY_USD)과 제공자 콘솔의 무료 할당량을 함께 확인하세요."
     )

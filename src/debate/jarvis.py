@@ -237,15 +237,20 @@ class Daemon:
             job["body"] = monitor.token_report(self.root, self.budget, now)
         if "body" not in job and not job.get("log"):
             if not self.specs or self.budget.data["paused"]:
-                return
-            rows = []
-            try:
-                await self.brain(ts, job, rows)
-            finally:
-                if rows:
-                    job["log"] = report(rows)
-                self.save()
-                await self.alert()
+                if not job.get("urgent"):
+                    return
+                # 예산 중지·무료 키 없음일 때도 임박 일정(P0)은 모델 없이 규칙으로 즉시 알린다.
+                job["notice"] = "urgent"
+                job["body"] = notify.urgent_notice(job)
+            else:
+                rows = []
+                try:
+                    await self.brain(ts, job, rows)
+                finally:
+                    if rows:
+                        job["log"] = report(rows)
+                    self.save()
+                    await self.alert()
         if job.get("log"):
             await self.web.post(self.channel, job["log"], thread_ts=job["thread"])
             del job["log"]
@@ -342,22 +347,33 @@ class Daemon:
         return removed
 
     async def flush_digest(self, quiet):
-        """조용한 시간이 끝나면 보류된 알림(예산·API 경고)을 한 건으로 묶어 보낸다."""
+        """조용한 시간이 끝나면 보류된 알림(예산·API 경고)을 한 건으로 묶어 보낸다.
+
+        10건씩 나눠 보내고 남은 건 다음 주기에 다시 보낸다(유실 없음).
+        게시 도중 종료됐을 수 있으면 state.digest 가 남아 있어 재게시하지 않고
+        보류한다 — jobs 의 sending/posted 복구 규약과 같다.
+        """
         if quiet["quiet"] or not self.web:
             return None
+        if self.state.get("digest"):
+            raise RuntimeError("ambiguous digest")
         held = [
             ts for ts, job in list(self.state["jobs"].items())
             if job.get("deferred") and job.get("notice") in {"budget", "api_alert"}
         ]
         if not held:
             return None
-        body = notify.digest([self.state["jobs"][ts] for ts in held])
-        await self.web.post(self.channel, body)
-        for ts in held:
-            self.state["done"].append(ts)
-            del self.state["jobs"][ts]
+        batch = held[:10]
+        body = notify.digest([self.state["jobs"][ts] for ts in batch])
+        self.state["digest"] = {"keys": batch, "body": body}
         self.save()
-        return len(held)
+        await self.web.post(self.channel, body)
+        for ts in batch:
+            self.state["done"].append(ts)
+            self.state["jobs"].pop(ts, None)
+        del self.state["digest"]
+        self.save()
+        return len(batch)
 
     async def tick(self, now=None):
         if self.mode == "hybrid":
@@ -394,6 +410,12 @@ class Daemon:
                     items = await gmail.poll(source)
                     accepted = set(s.get("important", [])) & items.keys()
                 for key, job in items.items():
+                    if key in s["jobs"]:
+                        # 보류 중이던 일정이 2시간 이내로 임박하면 기존 키를 버리지 않고 P0로 올린다
+                        if job.get("urgent") and not s["jobs"][key].get("urgent"):
+                            s["jobs"][key]["urgent"] = True
+                            self.save()
+                        continue
                     if key in seen:
                         continue
                     if name == "gmail":
@@ -406,7 +428,8 @@ class Daemon:
                             self.save()
                             continue
                         if self.budget.data["paused"]:
-                            break
+                            # 일반 메일은 건넌다 — 뒤에 있는 긴급 API 경고 메일을 놓치지 않게.
+                            continue
                         try:
                             topic = await self.filter_mail(key, job["mail"])
                         except Exception as exc:
@@ -447,7 +470,8 @@ class Daemon:
                 self.save()
         self.queue_budget_alerts(now)
         await self.alert()
-        if s.get("filter_logs"):
+        quiet = notify.evaluate(now, shifts, self.quiet)
+        if s.get("filter_logs") and not quiet["quiet"]:
             try:
                 while s["filter_logs"]:
                     await self.web.post(self.channel, report(s["filter_logs"][:25]))
@@ -455,7 +479,6 @@ class Daemon:
                     self.save()
             except Exception as exc:
                 errors.append(("filter_logs", type(exc).__name__))
-        quiet = notify.evaluate(now, shifts, self.quiet)
         self.discard_expired(now)
         try:
             await self.flush_digest(quiet)
@@ -466,6 +489,9 @@ class Daemon:
             if ts.startswith(("status:", "tokens:")):
                 continue
             job = s["jobs"][ts]
+            if job.get("deferred") and job.get("notice") in {"budget", "api_alert"}:
+                # 보류된 알림은 flush_digest 가 요약으로 보낸다(게시 모호 시 재게시 방지).
+                continue
             if quiet["quiet"] and notify.priority(job) not in quiet["allowed"]:
                 if not job.get("deferred"):
                     job["deferred"] = True

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from debate import monitor, notify
+from debate import briefing, monitor, notify
 from debate.jarvis import Daemon, Demo
 from debate.watchers import calendar, gmail
 
@@ -72,11 +72,16 @@ def test_quiet_config_validation_and_off_by_default():
 
 
 def test_quiet_auto_follows_normalized_night_shift():
-    start = datetime(2026, 1, 9, 20, 0, tzinfo=calendar.KST)
-    end = datetime(2026, 1, 10, 8, 0, tzinfo=calendar.KST)
-    # 캘린더가 로깅용으로 길게 잡아도 나이트는 출근+12시간(08:00)에서 자른다
-    shifts = notify.normalize_shifts([(start, end + timedelta(hours=12), "나이트")])
-    assert shifts == [(start, end, "나이트")]
+    # 캘린더에 24시간으로 길게 적어도 briefing.schedule 이 나이트를 20:00~익일 08:00으로 정규화한다
+    rows = [cal_event("나이트", datetime(2026, 1, 9, 8, 0, tzinfo=calendar.KST), 24)]
+    events = briefing.schedule(rows)
+    start, end, _, shift, _ = events[0]
+    assert (start, end, shift) == (
+        datetime(2026, 1, 9, 20, 0, tzinfo=calendar.KST),
+        datetime(2026, 1, 10, 8, 0, tzinfo=calendar.KST),
+        "나이트",
+    )
+    shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
     cfg = notify.quiet_config({"QUIET_AUTO": "1"})
 
     during = notify.evaluate(start + timedelta(hours=2), shifts, cfg)
@@ -228,6 +233,12 @@ def test_api_warning_rules():
     assert monitor.api_warning(mail("noreply@openai.com", "usage limit", labels=["SPAM"])) is None
     assert monitor.api_warning(mail("promo@random.example", "OpenAI quota sale")) is None
     assert monitor.api_warning(mail("noreply@openai.com", "Welcome to ChatGPT")) is None
+    # 표시 이름 위조·비슷한 도메인은 통과시키지 않는다 (실제 주소의 도메인을 정확히 비교)
+    assert monitor.api_warning(mail("OpenAI Billing <attacker@evil-openai.com>", "usage limit")) is None
+    assert monitor.api_warning(mail("billing@openai.com.evil.example", "usage limit")) is None
+    assert monitor.api_warning(mail("billing@groq.com.attacker.example", "usage limit")) is None
+    # 진짜 서브도메인은 허용
+    assert monitor.api_warning(mail("노Reply <no-reply@mail.openai.com>", "usage limit"))["provider"] == "OpenAI"
 
 
 def test_api_alert_dedupe_buckets(tmp_path):
@@ -323,3 +334,115 @@ def test_usage_summary_ignores_other_days_and_bad_lines(tmp_path):
     summary = monitor.summarize(usage)
     assert summary["m1"] == {"calls": 1, "input": 10, "output": 5, "usd": summary["m1"]["usd"]}
     assert summary["m2"]["calls"] == 1
+
+
+async def test_paused_budget_skips_plain_mail_but_still_catches_later_api_warning(tmp_path):
+    mailbox = gmail.MockGmail([
+        dict(id="plain", **{"from": "friend@example.com"}, subject="안녕", snippet="", labels=["IMPORTANT"]),
+        dict(id="bill", **{"from": "billing@openai.com"}, subject="Payment failed on OpenAI account", snippet="", labels=[]),
+    ])
+    web = Web()
+    env = {"WATCH_SLACK": "0", "WATCH_GMAIL": "1", "EXECUTION_MODE": "cloud"}
+    app = Daemon(tmp_path, web, None, env, True, gmail_source=mailbox)
+    app.budget.data.update(paused=True, warned=True)
+    app.fallback = ""
+    await app.tick(NOW)
+    # 일반 메일은 모델이 멈춰 있어 건너뛰지만, 뒤에 온 과금 경고는 그대로 잡힌다
+    assert "gmail:plain" not in app.state["done"] and "gmail:plain" not in app.state["jobs"]
+    assert "gmail:bill" in app.state["done"]
+    assert any("API 경고" in text and "OpenAI" in text for text, _ in web.posts)
+
+
+async def test_deferred_calendar_job_is_promoted_to_p0_when_imminent(tmp_path):
+    quiet_now = datetime(2026, 1, 10, 2, 0, tzinfo=calendar.KST)
+    shift_start = datetime(2026, 1, 9, 8, 0, tzinfo=calendar.KST)
+    rows = [
+        cal_event("나이트", shift_start, 10),                                  # 20:00~06:00
+        cal_event("늦은 회의", quiet_now + timedelta(hours=2, minutes=30), 1),   # 04:30~05:30 → 처음엔 P1
+    ]
+    web = Web()
+    env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "DAILY_TOKENS": "500000",
+           "QUIET_START": "23:00", "QUIET_END": "07:00"}
+    app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=calendar.MockCalendar(rows))
+    await app.tick(quiet_now)
+    assert app.state["jobs"]["calendar:늦은 회의:v1"]["deferred"] is True and not web.posts
+    # 02:50 이 되면 04:30 일정이 2시간 이내 → 같은 키의 우선순위가 P0 로 올라 조용한 시간에도 나간다
+    await app.tick(quiet_now + timedelta(minutes=50))
+    assert "calendar:늦은 회의:v1" in app.state["done"]
+    assert len(web.posts) == 2
+
+
+async def test_urgent_calendar_posts_without_model_when_no_specs(tmp_path):
+    now = NOW.replace(hour=12)
+    rows = [cal_event("임박 미팅", now + timedelta(hours=1), 1)]
+    web = Web()
+    env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "EXECUTION_MODE": "cloud"}   # 무료 키 없음 → specs 빈 목록
+    app = Daemon(tmp_path, web, None, env, True, calendar_source=calendar.MockCalendar(rows))
+    await app.tick(now)
+    assert app.state["done"] == ["calendar:임박 미팅:v1"]
+    assert len(web.posts) == 1
+    body = web.posts[0][0]
+    assert "임박 일정 알림" in body and "모델 호출 없음" in body and "임박 미팅" in body
+    assert app.state["jobs"] == {}
+
+
+async def test_urgent_calendar_posts_rule_notice_when_budget_paused(tmp_path):
+    now = NOW.replace(hour=12)
+    rows = [cal_event("임박 미팅", now + timedelta(hours=1), 1)]
+    web = Web()
+    env = {"WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "DAILY_TOKENS": "500000"}
+    app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=calendar.MockCalendar(rows))
+    app.budget.data.update(paused=True, warned=True)
+    await app.tick(now)
+    assert "calendar:임박 미팅:v1" in app.state["done"]
+    assert "임박 일정 알림" in web.posts[0][0]
+
+
+async def test_digest_ambiguous_state_blocks_repost(tmp_path):
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    app.state["jobs"]["budget:2026-01-10:50"] = dict(
+        notice="budget", thread=None, body="body", deferred=True
+    )
+    app.state["digest"] = {"keys": ["budget:2026-01-10:50"], "body": "sent?"}
+    app.save()
+    with pytest.raises(RuntimeError) as exc:
+        await app.tick(NOW)
+    assert "digest" in str(exc.value)
+    assert not web.posts                       # 재게시하지 않고 보류
+    assert "budget:2026-01-10:50" in app.state["jobs"]
+    # 사람이 Slack 을 대조한 뒤 state.digest 를 지우면 이어서 나간다
+    del app.state["digest"]
+    app.save()
+    await app.tick(NOW + timedelta(minutes=5))
+    assert len(web.posts) == 1 and "조용한 시간 보류 알림" in web.posts[0][0]
+
+
+async def test_digest_sends_in_batches_without_dropping_items(tmp_path):
+    web = Web()
+    app = Daemon(tmp_path, web, None, {"WATCH_SLACK": "0", "DAILY_TOKENS": "500000"}, True)
+    for i in range(12):
+        app.state["jobs"][f"api:Groq:limit:2026-01-10T{i % 24:02d}:{i}"] = dict(
+            notice="api_alert", level="limit", thread=None, body=f"API 경고 {i}", deferred=True
+        )
+    app.save()
+    await app.tick(NOW)
+    assert len(web.posts) == 1 and "10건" in web.posts[0][0]
+    assert len([k for k in app.state["jobs"] if k.startswith("api:")]) == 2
+    await app.tick(NOW + timedelta(minutes=5))
+    assert len(web.posts) == 2 and "2건" in web.posts[1][0]
+    assert not app.state["jobs"]
+
+
+async def test_filter_logs_waits_until_quiet_ends(tmp_path):
+    web = Web()
+    env = {"WATCH_SLACK": "0", "QUIET_START": "23:00", "QUIET_END": "07:00", "DAILY_TOKENS": "500000"}
+    app = Daemon(tmp_path, web, None, env, True)
+    app.state["filter_logs"] = [{"model": "ollama/qwen2.5:14b", "purpose": "gmail_filter", "input": 1,
+                                 "output": 1, "usd": "0", "estimated": False}]
+    app.save()
+    await app.tick(NOW.replace(hour=2))
+    assert not web.posts and len(app.state["filter_logs"]) == 1
+    await app.tick(NOW.replace(hour=8))
+    assert len(web.posts) == 1 and "[TOKEN-LOG]" in web.posts[0][0]
+    assert not app.state["filter_logs"]

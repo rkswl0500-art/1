@@ -2,7 +2,7 @@
 
 원칙:
   - 조용한 시간은 '일정'이 아니라 '실제 근무'에서 나온다. briefings.schedule 이
-    나이트를 20:00 출근으로 보정한 결과(정규화된 근무 구간)를 받는다.
+    나이트를 20:00 출근·최대 12시간(익일 08:00)으로 정규화한 근무 구간을 받는다.
       오피스·데이 근무일  : 23:00~07:00  (P0 만)
       나이트 근무 중      : 제한 없음     (P0·P1, P2 는 보류)
       나이트 퇴근 후      : 09:00~17:00  (P0 만)  ← 종료 08:00 기준 1시간 뒤부터 9시간
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from html import escape
 from typing import Iterable
 
 KST = timezone(timedelta(hours=9))
@@ -77,7 +78,7 @@ def quiet_config(env) -> QuietConfig:
 def priority(job: dict) -> str:
     """작업 하나의 알림 우선순위."""
     notice = job.get("notice")
-    if notice in {"status", "tokens", "briefing"}:
+    if notice in {"status", "tokens", "briefing", "urgent"}:
         return "P0"
     if notice == "api_alert":
         return "P0" if job.get("level") == "billing" else "P1"
@@ -102,14 +103,10 @@ def _in_window(minutes: int, start: int, end: int) -> bool:
 
 
 def normalize_shifts(shifts: Iterable[tuple[datetime, datetime, str]]) -> list[tuple[datetime, datetime, str]]:
-    """나이트 근무 종료는 최대 출근 + 12시간(08:00)으로 본다."""
+    """KST 로 맞추고 중복을 없앤 근무 목록. 나이트 12시간 상한은 briefing.schedule 이 한다."""
     out: list[tuple[datetime, datetime, str]] = []
     for start, end, kind in shifts:
-        start = start.astimezone(KST)
-        end = end.astimezone(KST)
-        if kind == "나이트":
-            end = min(end, start + timedelta(hours=12))
-        out.append((start, end, kind))
+        out.append((start.astimezone(KST), end.astimezone(KST), kind))
     return sorted(set(out), key=lambda item: item[0])
 
 
@@ -174,13 +171,17 @@ def remember(state: dict, key: str, now: datetime, keep_days: int = 14) -> None:
             del seen[old_key]
 
 
-def digest(jobs: list[dict], limit: int = 8) -> str:
-    """조용한 시간 동안 보류된 알림을 한 건의 요약으로 묶는다."""
+def digest(jobs: list[dict]) -> str:
+    """조용한 시간 동안 보류된 알림을 한 건의 요약으로 묶는다. 자르지 않는다 — 나눠 보내는 건 호출자 몫."""
     lines = [f"*조용한 시간 보류 알림* {len(jobs)}건"]
-    for job in jobs[:limit]:
+    for job in jobs:
         body = job.get("body") or ""
         first = " ".join(body.split())[:200]
         lines.append(f"• {first}")
-    if len(jobs) > limit:
-        lines.append(f"• 외 {len(jobs) - limit}건")
     return "\n".join(lines)
+
+
+def urgent_notice(job: dict) -> str:
+    """모델을 못 부를 때도 임박 일정(P0)을 규칙만으로 알리는 본문."""
+    topic = " ".join((job.get("topic") or "").split())[:600]
+    return "⏰ *임박 일정 알림* (모델 호출 없음 — 규칙 알림)\n" + escape(topic, quote=False)

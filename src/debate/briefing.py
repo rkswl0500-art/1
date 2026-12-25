@@ -14,6 +14,10 @@ def schedule(rows):
             duration = end - start
             start = start.replace(hour=20 if shift == "나이트" else 8, minute=0, second=0, microsecond=0)
             end = start + duration
+            if shift == "나이트":
+                # 로깅용으로 길게 잡아도 실제 나이트 근무는 20:00~익일 08:00(12시간)을 넘지 않는다.
+                # 브리핑·일정 충돌·조용한 시간이 모두 이 하나의 정규화를 쓴다.
+                end = min(end, start + timedelta(hours=12))
         events.append((start, end, title, shift, row))
     return sorted(events, key=lambda item: item[0])
 
