@@ -27,7 +27,7 @@ async def test_export_demo_manifest_and_summary(tmp_path):
     }
     folder = Path(manifest["dir"])
     assert folder == tmp_path / "TDEMO" / "CDEMO" / "20261226T023000+0900"
-    assert sorted(p.name for p in folder.iterdir()) == ["manifest.json", "messages.json", "summary.md"]
+    assert sorted(p.name for p in folder.iterdir()) == ["manifest.json", "messages.json", "summary.md", "transcript.md"]
 
     doc = json.loads((folder / "messages.json").read_text(encoding="utf8"))
     assert [t["task_id"] for t in doc["pending_tasks"]] == ["JARVIS-demo2"]

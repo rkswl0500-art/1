@@ -153,6 +153,13 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 - `deploy/setup-windows.ps1` — Windows PowerShell에서 한 번 실행하면 Python 3.12 확인 → `.venv`(있으면 재사용하고 Python 3.12가 맞는지 확인, 아니면 멈추고 삭제 안내) → pip 업그레이드(실패 시 멈춤) → `pip install -e ".[dev,api]"` → `.env`가 없을 때만 `.env.example` 복사(있으면 그대로 둠) → pytest → `--dry-run`(`-Cloud`면 `--cloud`도) → `--doctor`(`-Online`이면 Slack·Ollama까지)를 차례로 실행한다. 실제 게시·시트 쓰기·유료 호출은 하지 않는다. `-SkipTests`로 테스트만 건너뛸 수 있다. 종료 코드는 0 성공 · 1 설치/검증 실패 · 2 진단(--doctor) 실패로 구분한다.
 - 리플레이 검증(24항목): 하루 20항목 + 회로 차단기 실제 경로 3항목(429 예외를 내는 가짜 제공자로 차단→게이트 거부→폴백 호출·예산 정산) + 예상 밖 예외 1항목. 외부 HTTP는 `httpx.AsyncClient.send`를 막아 호출 횟수 0회를 실제로 세고, 아카이브는 모든 메시지 ts 집합을 기대 집합과 대조한다. 익일 00:00 예산 자동 초기화·데몬 재시작 복구·나이트 08:00 종료와 수면창 09:00~17:00 경계도 확인한다.
 
+## v8 아카이브 대화록·무결성 검증·무료 플랜 점검표
+
+- `--archive` 스냅샷은 이제 네 파일이다: `messages.json`(구조화 JSON) · `summary.md`(요약) · **`transcript.md`(사람이 읽는 Markdown 대화록)** · `manifest.json`(SHA-256 매니페스트). `transcript.md`는 날짜별로 묶어 `### HH:MM:SS · 사용자 · ts …` 제목 아래에 본문을 인용(>)하고, 스레드 답글은 부모 바로 아래 `#### ↳ …`로 붙이며, 첨부는 이름·크기·형식만 적는다. 매니페스트 `files`에 세 파일의 sha256·bytes가 모두 들어간다(`schema_version` 2).
+- **`jarvis-daemon --verify-archive <폴더|루트>`** — 외부 요청 없이 아카이브를 다시 대조한다: 매니페스트의 파일별 SHA-256·바이트 크기, 필수 파일(messages.json·summary.md·transcript.md), `counts`와 messages.json 실제 건수(메시지·스레드·답글·신호·미완료), `archive_id` 일치. 폴더 대신 루트를 주면 `index.json`의 모든 run과 `manifest_sha256`까지 대조하고, 다른 PC로 복사한 아카이브는 기록된 절대경로 대신 루트 안의 `archive_id`로 찾는다. 문제가 있으면 종료 코드 2. 매니페스트에 없는 파일은 경고만. `archive.export()` 뒤에는 자동으로 그 폴더를 검증하고 실패하면 종료 코드 3이다.
+- **무료 플랜 전환 점검표** — `--archive`가 아카이브 루트에 `free-plan-checklist.md`(0600)를 쓴다. 90일 경계(= 전환일 − 90일, 기본 00:00 KST)와 남은 일수(D-n), 수집된 메시지 중 경계 이전/최신이 하루 넘게 지난 경우의 경고, 채널 수(`SLACK_CHANNEL_COUNT` 대비 아카이브한 채널 — `index.json` 기준), 연동 앱 수(`SLACK_APP_COUNT` / 무료 플랜 한도 10개, 8개부터 주의)를 점검하고 체크리스트를 남긴다. `jarvis-daemon --free-plan-checklist`로 출력만 할 수도 있다. 전환일은 `.env`의 `SLACK_FREE_PLAN_DATE=YYYY-MM-DD`(예: `2027-01-02`).
+- 무료 플랜 전환 전에는 `SLACK_FREE_PLAN=0`으로 과거 전체를 받고, 전환 뒤에는 `SLACK_FREE_PLAN=1`로 90일 경계 가드를 켠다. 아카이브 원문은 `.gitignore`의 `archive/` 또는 저장소 밖에만 두고 공개 저장소에 커밋하지 않는다.
+
 ## 처음 쓰는 사람을 위한 5줄 안내
 
 (자세한 설치 순서는 `GUIDE.md`, 장애 조치·롤백은 `RECOVERY.md` 를 보세요.)

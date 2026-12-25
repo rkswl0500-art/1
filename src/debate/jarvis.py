@@ -649,6 +649,32 @@ class Demo:
         print("MOCK ledger", job["task"])
 
 
+def _env_int(env, name):
+    """환경변수의 선택 정수(빈 값은 None). 잘못된 값은 ValueError(name)."""
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(name) from None
+    if value < 0:
+        raise ValueError(name)
+    return value
+
+
+def _checklist_from_env(env, out, manifest=None, now=None):
+    """환경변수(SLACK_FREE_PLAN_DATE·SLACK_CHANNEL_COUNT·SLACK_APP_COUNT)로 무료 플랜 점검 결과를 만든다."""
+    return archive.free_plan_report(
+        now or datetime.now(calendar.KST),
+        transition=(env.get("SLACK_FREE_PLAN_DATE") or "") or None,
+        channel_count=_env_int(env, "SLACK_CHANNEL_COUNT"),
+        archived_channels=archive.channel_count_from_index(out),
+        app_count=_env_int(env, "SLACK_APP_COUNT"),
+        manifest=manifest,
+    )
+
+
 async def archive_cli(args):
     """Slack 채널 스냅샷. --dry-run 은 모의 Slack 으로 검증만 하고 네트워크를 쓰지 않는다."""
     from . import archive
@@ -668,16 +694,39 @@ async def archive_cli(args):
                 or len(doc["signals"]["token_log"]) != 1
             ):
                 raise RuntimeError("archive dry-run failed")
-            import hashlib
-
+            if sorted(manifest["files"]) != ["messages.json", "summary.md", "transcript.md"]:
+                raise RuntimeError("archive files missing")
+            transcript = (folder / "transcript.md").read_text(encoding="utf8")
+            if "[안건] 회의록 자동화 방안" not in transcript or "↳" not in transcript or "##" not in transcript:
+                raise RuntimeError("archive transcript failed")
             for name, meta in manifest["files"].items():
-                digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
-                if digest != meta["sha256"]:
+                if archive.sha256_file(folder / name) != meta["sha256"]:
                     raise RuntimeError("archive sha256 mismatch")
             index = json.loads((Path(d) / "index.json").read_text(encoding="utf8"))
             if len(index["runs"]) != 1:
                 raise RuntimeError("archive index failed")
-            print("PASS — Slack 아카이브 dry-run: 메시지 4 · 스레드 2 · 답글 3 · 신호 7 · 미완료 1 · 누락 0 · 유료 호출 0")
+            # 무결성 검증: 정상이면 ok, 한 글자를 바꾸면 잡아야 한다
+            good = archive.verify_archive(folder)
+            if not good["ok"] or good["files_checked"] != 3:
+                raise RuntimeError("verify-archive good case failed")
+            tampered = folder / "messages.json"
+            tampered.write_text(tampered.read_text(encoding="utf8") + " ", encoding="utf8")
+            bad = archive.verify_archive(folder)
+            if bad["ok"] or not any("SHA-256" in p for p in bad["problems"]):
+                raise RuntimeError("verify-archive tamper case failed")
+            root_check = archive.verify_archive(Path(d))
+            if root_check["ok"]:      # manifest.json 이 index 의 해시와 달라진 뒤라 실패해야 한다
+                raise RuntimeError("verify-archive index hash failed")
+            report = archive.free_plan_report(
+                now, transition="2027-01-02", channel_count=1, app_count=3, manifest=manifest,
+            )
+            if report["days_left"] != 7 or not str(report["boundary"]).startswith("2026-10-04"):
+                raise RuntimeError("free plan checklist boundary failed")
+            checklist = archive.write_checklist(Path(d), report)
+            if "체크리스트" not in checklist.read_text(encoding="utf8"):
+                raise RuntimeError("free plan checklist failed")
+            print("PASS — Slack 아카이브 dry-run: 메시지 4 · 스레드 2 · 답글 3 · 신호 7 · 미완료 1 · 누락 0 · "
+                  "대화록+JSON+매니페스트 · 무결성 검증(정상 통과/변조 탐지) · 무료 플랜 점검표 · 유료 호출 0")
         return
 
     load_dotenv(".env", encoding="utf-8-sig")
@@ -706,9 +755,41 @@ async def archive_cli(args):
     )
     print("누락:", json.dumps(manifest["missing_ranges"], ensure_ascii=False) if manifest["missing_ranges"] else "없음")
     print("complete:", manifest["complete"])
+    try:
+        report = _checklist_from_env(os.environ, out, manifest=manifest)
+    except ValueError as exc:
+        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
+    checklist = archive.write_checklist(out, report)
+    print(f"무료 플랜 점검표: {checklist} (경고 {len(report['warnings'])}건)")
+    verified = archive.verify_archive(Path(manifest["dir"]))
+    print(f"무결성 검증: {'통과' if verified['ok'] else '실패'} (파일 {verified['files_checked']}개)")
+    if not verified["ok"]:
+        for msg in verified["problems"]:
+            print("  -", msg)
+        raise SystemExit(3)
     if not manifest["complete"]:
         # 부분 수집은 비정상 종료로 알린다 — 이미 받은 데이터는 저장되어 있다.
         raise SystemExit(2)
+
+
+def verify_archive_cli(args):
+    """--verify-archive DIR: 파일 해시·크기·건수·index 를 다시 대조한다. 외부 요청 없음."""
+    report = archive.verify_archive(args.verify_archive)
+    print(archive.render_verify(report))
+    if not report["ok"]:
+        raise SystemExit(2)
+
+
+def free_plan_checklist_cli(args):
+    """--free-plan-checklist: 지금 설정으로 무료 플랜 전환 점검표를 출력만 한다."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
+    try:
+        report = _checklist_from_env(os.environ, out)
+    except ValueError as exc:
+        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
+    print(archive.render_free_plan_checklist(report))
 
 
 async def run(args):
@@ -823,8 +904,16 @@ def main():
     parser.add_argument("--doctor", action="store_true", help="한국어 체크리스트 진단 (유료 모델 호출 0회)")
     parser.add_argument("--online", action="store_true", help="--doctor 에서 Slack auth.test·Ollama 도 확인")
     parser.add_argument("--replay", action="store_true", help="24시간 리플레이 시뮬레이션과 증거 리포트(외부 요청 0)")
+    parser.add_argument("--verify-archive", metavar="DIR", default=None,
+                        help="아카이브 폴더(또는 루트)의 파일 해시·크기·건수·index 를 검증 (외부 요청 0)")
+    parser.add_argument("--free-plan-checklist", action="store_true",
+                        help="Slack 무료 플랜 전환 점검표(90일 경계·채널 수·연동 앱 수)를 출력")
     args = parser.parse_args()
-    if args.archive:
+    if args.verify_archive:
+        verify_archive_cli(args)
+    elif args.free_plan_checklist:
+        free_plan_checklist_cli(args)
+    elif args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:
         asyncio.run(doctor_cli(args))
