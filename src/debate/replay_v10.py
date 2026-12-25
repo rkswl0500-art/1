@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 from . import archive, daily_digest, preflight, replay
@@ -65,6 +66,13 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _fresh(path: Path) -> Path:
+    """다시 돌려도 같은 결과가 나오도록 시나리오 폴더를 비우고 시작한다."""
+    if path.exists():
+        shutil.rmtree(path)
+    return path
+
+
 def _copy_deploy_files(src_root: Path, dst: Path) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     for name in ("Dockerfile", "docker-compose.yml"):
@@ -78,7 +86,7 @@ def _copy_deploy_files(src_root: Path, dst: Path) -> None:
 
 def _preflight_scenario(report_dir: Path) -> tuple[list[dict], dict]:
     """정상 배포 구성은 실패 0, 결함 구성은 실패 검출. 실제 저장소도 시크릿 스캔만 확인한다."""
-    good_root = report_dir / "preflight" / "good"
+    good_root = _fresh(report_dir / "preflight" / "good")
     _copy_deploy_files(_repo_root(), good_root)
     (good_root / ".gitignore").write_text(".env\nstate\nlogs\narchive\n", encoding="utf8")
     (good_root / ".env").write_text("SHEET_ID=demo-sheet\n", encoding="utf8")
@@ -93,9 +101,11 @@ def _preflight_scenario(report_dir: Path) -> tuple[list[dict], dict]:
     }
     good = preflight.run_preflight(good_root, good_env, "cloud")
     good_fails = [c for c in good if c["status"] == "fail"]
-    good_ok = not good_fails and any(c["name"] == "하드코딩 시크릿 스캔" and c["status"] == "ok" for c in good)
+    repo_scan = preflight.scan_secrets(_repo_root())
+    good_ok = (not good_fails and repo_scan["ok"] is True
+               and any(c["name"] == "하드코딩 시크릿 스캔" and c["status"] == "ok" for c in good))
 
-    bad_root = report_dir / "preflight" / "bad"
+    bad_root = _fresh(report_dir / "preflight" / "bad")
     _copy_deploy_files(_repo_root(), bad_root)
     (bad_root / ".gitignore").write_text(".env\nstate\nlogs\narchive\n", encoding="utf8")
     (bad_root / "leak.txt").write_text("SLACK_BOT_TOKEN=xoxb-" + "9" * 28 + "\n", encoding="utf8")
@@ -105,7 +115,6 @@ def _preflight_scenario(report_dir: Path) -> tuple[list[dict], dict]:
     bad_fails = {c["name"] for c in bad if c["status"] == "fail"}
     bad_ok = "SHEET_ID (필수)" in bad_fails and "하드코딩 시크릿 스캔" in bad_fails
 
-    repo_scan = preflight.scan_secrets(_repo_root())
     detail = {"good_checks": len(good), "good_fails": len(good_fails), "bad_fails": sorted(bad_fails),
               "repo_scan_ok": repo_scan["ok"], "repo_scan_files": repo_scan["scanned_files"]}
     assertions = [
@@ -118,7 +127,7 @@ def _preflight_scenario(report_dir: Path) -> tuple[list[dict], dict]:
 
 
 async def _fallback_async(report_dir: Path) -> tuple[list[dict], dict]:
-    fb_root = report_dir / "fallback-scenario"
+    fb_root = _fresh(report_dir / "fallback-scenario")
     clock = replay.Clock()
     clock.now = _at(19, 0)
     web = _OutageWeb()
@@ -152,7 +161,7 @@ async def _fallback_async(report_dir: Path) -> tuple[list[dict], dict]:
                       f"게시 {len(web.posts)}건(알림 2 + 복구 안내 1)")
 
     # 게시 여부 불명(시간 초과) — 이력에서 같은 ID 를 확인해 재게시 없이 delivered
-    amb_root = report_dir / "ambiguous-scenario"
+    amb_root = _fresh(report_dir / "ambiguous-scenario")
     clock3 = replay.Clock()
     clock3.now = _at(19, 10)
     tweb = _TimeoutAfterPostWeb()
@@ -301,7 +310,7 @@ def _digest_scenario(report_dir: Path, base: dict) -> tuple[list[dict], dict]:
     )
     md = daily_digest.render_markdown(digest)
     md_ok = all(h in md for h in ("## 근무 (3교대)", "## 카드·고정비", "## API 한도·비용·결제", "**한눈에 경고**"))
-    out = daily_digest.write_outputs(digest, report_dir / "digest")
+    out = daily_digest.write_outputs(digest, _fresh(report_dir / "digest"))
     files_ok = all(Path(p).is_file() for p in out.values())
 
     detail = {"title": digest["title"], "digest_shift": shift, "warnings": digest["warnings"],
@@ -336,8 +345,16 @@ async def run_replay_v10(out_dir: Path | str | None = None) -> dict:
 
     httpx.AsyncClient.send = blocked_send
     try:
-        # ⓪ 기존 24시간 리플레이(증거 리포트는 report_dir/base-replay 에 따로 남긴다)
-        base = await replay.run_replay(report_dir / "base-replay")
+        # ⓪ 기존 24시간 리플레이(증거 리포트와 상태는 report_dir/base-replay · base-state 에 남긴다)
+        base = await replay.run_replay(_fresh(report_dir / "base-replay"), keep_state=_fresh(report_dir / "base-state"))
+        # 유료 호출은 로그에서 실제로 센다 — 리포트에 0 을 하드코딩하지 않는다.
+        usage_rows: list[dict] = []
+        usage_path = report_dir / "base-state" / "logs" / "token_usage.jsonl"
+        if usage_path.is_file():
+            usage_rows = [json.loads(line) for line in usage_path.read_text(encoding="utf8").splitlines() if line.strip()]
+        paid_calls = sum(1 for r in usage_rows if Decimal(str(r.get("usd") or "0")) > 0)
+        measured_usd = sum((Decimal(str(r.get("usd") or "0")) for r in usage_rows), Decimal(0))
+        no_paid_ok = net["blocked"] == 0 and paid_calls == 0 and measured_usd == 0 and Decimal(base["total_usd"]) == 0
 
         v10_assertions: list[dict] = []
         details: dict = {}
@@ -349,8 +366,9 @@ async def run_replay_v10(out_dir: Path | str | None = None) -> dict:
         pf_asserts, details["preflight"] = _preflight_scenario(report_dir)
         dg_asserts, details["digest"] = _digest_scenario(report_dir, base)
         v10_assertions = [base_ok] + arc_asserts + fb_asserts + pf_asserts + dg_asserts + [
-            {"name": "v10 구간 외부 요청 0 · 유료 호출 0", "ok": net["blocked"] == 0 and base["paid_model_calls"] == 0,
-             "detail": f"차단된 외부 HTTP {net['blocked']}회 · 유료 모델 호출 {base['paid_model_calls']}회"},
+            {"name": "v10 구간 외부 요청 0 · 유료 호출 0(로그 실측)", "ok": no_paid_ok,
+             "detail": f"차단된 외부 HTTP {net['blocked']}회 · 사용 로그 {len(usage_rows)}행 중 유료(USD>0) {paid_calls}행 · "
+                       f"USD 합계 {measured_usd} · 기존 리플레이 총 USD {base['total_usd']}"},
         ]
     finally:
         httpx.AsyncClient.send = original_send
@@ -365,7 +383,7 @@ async def run_replay_v10(out_dir: Path | str | None = None) -> dict:
         "v10_result": {"ok": all(a["ok"] for a in v10_assertions),
                        "passed": sum(1 for a in v10_assertions if a["ok"]), "total": len(v10_assertions)},
         "external_requests_blocked": net["blocked"] + base["external_requests_blocked"],
-        "paid_model_calls": 0, "total_usd": base["total_usd"],
+        "paid_model_calls": paid_calls, "usage_log_rows": len(usage_rows), "total_usd": str(measured_usd),
         "assertions": v10_assertions, "base_assertions": base["assertions"],
         "details": details,
     }
@@ -387,7 +405,7 @@ def render_markdown(report: dict) -> str:
         f"- 생성: {report['generated_at']}",
         f"- 결과: **{'통과' if res['ok'] else '실패'} {res['passed']} / {res['total']}** "
         f"(기존 24시간 리플레이 {base['passed']}/{base['total']} + v8~v10 통합 검증 {v10['passed']}/{v10['total']})",
-        f"- 차단된 외부 HTTP {report['external_requests_blocked']}회 · 유료 모델 호출 0회 · USD {report['total_usd']}",
+        f"- 차단된 외부 HTTP {report['external_requests_blocked']}회 · 유료 모델 호출 {report.get('paid_model_calls', 0)}회(사용 로그 {report.get('usage_log_rows', 0)}행 실측) · USD {report['total_usd']}",
         f"- 기존 리플레이 리포트: {base['files']['markdown']}",
         "",
         "## v8~v10 통합 검증 항목",

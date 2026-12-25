@@ -45,6 +45,20 @@ def test_shift_plan_normalizes_night_logging_to_2000():
     assert daily_digest.shift_plan(None, NOW)["provided"] is False
 
 
+def test_shift_plan_start_end_boundaries():
+    # 정확히 출근 시각(20:00): 근무 중이고 브리핑 예정(due)은 아니다
+    at_start = daily_digest.shift_plan(_night_rows(), datetime(2026, 12, 27, 20, 0, tzinfo=KST))
+    assert at_start["on_shift"] is not None and at_start["due"] is False and at_start["next"] is None
+    # 종료 직전(익일 07:59:59)은 근무 중, 종료 시각(08:00)에는 근무가 끝나 다음 근무 없음
+    before_end = daily_digest.shift_plan(_night_rows(), datetime(2026, 12, 28, 7, 59, 59, tzinfo=KST))
+    assert before_end["on_shift"] is not None
+    at_end = daily_digest.shift_plan(_night_rows(), datetime(2026, 12, 28, 8, 0, tzinfo=KST))
+    assert at_end["on_shift"] is None and at_end["next"] is None
+    # 60분 창 경계: 19:00:01 → 59분 남음(due), 18:59 → 61분 남음(아님)
+    assert daily_digest.shift_plan(_night_rows(), datetime(2026, 12, 27, 19, 0, 1, tzinfo=KST))["due"] is True
+    assert daily_digest.shift_plan(_night_rows(), datetime(2026, 12, 27, 18, 59, tzinfo=KST))["due"] is False
+
+
 def test_shift_plan_rejects_bad_rows():
     with pytest.raises(DigestInputError):
         daily_digest.shift_plan({"not": "a list"}, NOW)
@@ -54,7 +68,9 @@ def test_card_summary_math_and_warnings():
     summary = daily_digest.card_summary(daily_digest.SAMPLE_CARDS, datetime(2026, 12, 27, 7, 0, tzinfo=KST))
     t = summary["totals"]
     assert t == {"spend": 1022000, "expected_cashback": 38900, "cashback_so_far": 12000,
-                 "remaining_cashback": 26900, "fixed_cost_total": 98000}
+                 "remaining_cashback": 26900, "fixed_cost_total": 98000, "fixed_cost_overdue": 0}
+    assert summary["totals"]["fixed_cost_overdue"] == 0 and summary["overdue_fixed_costs"] == []
+    assert summary["today"] == "2026-12-27"
     a, b = summary["cards"]
     assert a["progress_pct"] == 82.4 and a["remaining_to_target"] == 88000
     assert int(a["expected_cashback"]) == 20600 and int(a["remaining_cashback"]) == 8600
@@ -77,6 +93,43 @@ def test_card_summary_math_and_warnings():
     assert "캐시백 한도 20,000원 도달" in " / ".join(capped["warnings"])
     # 스냅샷 없음
     assert daily_digest.card_summary(None, NOW)["provided"] is False
+
+
+def test_card_summary_fixed_costs_use_now_and_boundaries():
+    # 스냅샷은 12/20 에 만들었지만 '지금'은 12/27 → 12/28 납부가 임박(1일)으로 잡혀야 한다
+    snap = {"as_of": "2026-12-20T07:00:00+09:00", "cards": [], "fixed_costs": [
+        {"name": "old-snap-due", "amount": 10000, "due": "2026-12-28", "autopay": False},
+        {"name": "edge-7d", "amount": 20000, "due": "2027-01-03", "autopay": True},      # today+7 포함
+        {"name": "beyond-8d", "amount": 40000, "due": "2027-01-04", "autopay": True},   # today+8 제외
+        {"name": "overdue", "amount": 30000, "due": "2026-12-26", "autopay": True},     # 경과 → 따로
+        {"name": "today", "amount": 5000, "due": "2026-12-27", "autopay": False},
+    ]}
+    s = daily_digest.card_summary(snap, NOW)
+    assert [f["name"] for f in s["fixed_costs"]] == ["today", "old-snap-due", "edge-7d"]
+    assert [f["name"] for f in s["overdue_fixed_costs"]] == ["overdue"]
+    assert s["totals"]["fixed_cost_total"] == 35000           # 경과·8일 밖 제외
+    assert s["totals"]["fixed_cost_overdue"] == 30000
+    joined = " / ".join(s["warnings"])
+    assert "⚠ old-snap-due 10,000원 12/28 마감 · 자동납부 아님" in joined
+    assert "⚠ overdue 30,000원 납부일(2026-12-26) 지남" in joined
+    lines = "\n".join(daily_digest._card_lines(s))
+    assert "⚠ 미납 overdue 30,000원 · 납부일 12/26 경과" in lines and "미납 30,000원" in lines
+
+
+def test_card_summary_rejects_string_autopay():
+    with pytest.raises(DigestInputError):
+        daily_digest.card_summary({"cards": [], "fixed_costs": [
+            {"name": "F", "amount": 1000, "due": "2026-12-28", "autopay": "false"}]}, NOW)
+
+
+def test_cashback_cap_boundary_exact_and_exceeded():
+    for spend in (400000, 450000):                            # 400,000×5% = 20,000 = cap (경계) / 초과
+        s = daily_digest.card_summary({"cards": [{"name": "C", "spend": spend, "rate": 0.05, "cap": 20000}]}, NOW)
+        assert int(s["cards"][0]["expected_cashback"]) == 20000
+        assert "캐시백 한도 20,000원 도달" in " / ".join(s["warnings"])
+    under = daily_digest.card_summary({"cards": [{"name": "C", "spend": 399000, "rate": 0.05, "cap": 20000}]}, NOW)
+    assert int(under["cards"][0]["expected_cashback"]) == 19950
+    assert "한도" not in " / ".join(under["warnings"])
 
 
 @pytest.mark.parametrize("bad", [
@@ -108,11 +161,29 @@ def test_api_section_warnings_thresholds_paused_paid():
                                        "usd": "0", "limit_usd": "1"}, None)
     assert calmer["warnings"] == [] and "한도 여유 있음 · 결제 경고 없음" in "\n".join(calmer["lines"])
     assert "예산 스냅샷 없음" in "\n".join(daily_digest.api_section(None, None)["lines"])
+    # 유료 허용 경고는 예산 스냅샷 유무와 무관하게 표시된다
+    none_paid = daily_digest.api_section(None, None, paid_allowed=True)
+    assert any("ALLOW_PAID_API=1" in w for w in none_paid["warnings"])
 
     paused = daily_digest.api_section(dict(budget, paused=True, usd="1.5"), [], paid_allowed=True)
     joined2 = " / ".join(paused["warnings"])
     assert "호출 중지 상태" in joined2 and "비용 한도 50% 돌파" in joined2
     assert "유료 호출 허용(ALLOW_PAID_API=1)" in joined2
+
+
+@pytest.mark.parametrize("bad", [
+    {},                                                                  # 빈 예산 JSON → 거짓 '여유 있음' 금지
+    {"day": "2026-12-27", "tokens": 1, "limit_tokens": 10, "usd": "0"},
+    {"day": "2026/12/27", "tokens": 1, "limit_tokens": 10, "usd": "0", "limit_usd": "1"},
+    {"day": "2026-12-27", "tokens": "many", "limit_tokens": 10, "usd": "0", "limit_usd": "1"},
+    {"day": "2026-12-27", "tokens": 1, "limit_tokens": 0, "usd": "0", "limit_usd": "1"},
+    {"day": "2026-12-27", "tokens": 1, "limit_tokens": 10, "usd": "0", "limit_usd": "0"},
+    {"day": "2026-12-27", "tokens": 1, "limit_tokens": 10, "usd": "-1", "limit_usd": "1"},
+    {"day": "2026-12-27", "tokens": 1, "limit_tokens": 10, "usd": "0", "limit_usd": "1", "paused": "no"},
+])
+def test_api_section_rejects_bad_budget_snapshot(bad):
+    with pytest.raises(DigestInputError):
+        daily_digest.api_section(bad, None)
 
 
 def test_build_digest_sections_blocks_and_escaping():
@@ -127,10 +198,9 @@ def test_build_digest_sections_blocks_and_escaping():
     assert digest["title"] == "나이트 출근 60분 전 통합 브리핑 · 12/27 20:00 KST"
     ids = [s["id"] for s in digest["sections"]]
     assert ids == ["shift", "cards", "api", "mail"]
+    # 데이터(섹션)에는 원문, 출력(Markdown·Slack Block)에서만 이스케이프한다
     cards_text = "\n".join(next(s for s in digest["sections"] if s["id"] == "cards")["lines"])
-    assert "&lt;script&gt;x&lt;/script&gt;&amp;" in cards_text and "<script>" not in cards_text
-    mail_text = "\n".join(next(s for s in digest["sections"] if s["id"] == "mail")["lines"])
-    assert "&lt;b&gt;" in mail_text
+    assert "<script>x</script>&" in cards_text
 
     blocks = daily_digest.render_slack_blocks(digest)
     assert blocks["blocks"][0]["type"] == "header"
@@ -138,8 +208,27 @@ def test_build_digest_sections_blocks_and_escaping():
                for b in blocks["blocks"][1:])
     assert len(blocks["blocks"]) == 1 + 1 + len(digest["sections"])      # 헤더 + 경고 + 섹션
     assert json.dumps(blocks, ensure_ascii=False)
+    slack_all = "\n".join([blocks["text"]] + [b["text"]["text"] for b in blocks["blocks"][1:]])
+    assert "<script>" not in slack_all and "&lt;script&gt;x&lt;/script&gt;&amp;" in slack_all
+    assert "<b>" not in slack_all and "&lt;b&gt;" in slack_all
     md = daily_digest.render_markdown(digest)
     assert "## 근무 (3교대)" in md and "## 카드·고정비" in md and "## API 한도·비용·결제" in md
+    assert "<script>" not in md and "<b>" not in md and "&lt;script&gt;" in md
+
+
+def test_render_blocks_escapes_channel_mention_and_markdown_images():
+    digest = daily_digest.build_digest(
+        NOW, calendar_rows=_night_rows(),
+        cards_snapshot={"cards": [{"name": "<!channel> ![x](https://evil.example/p.png)", "spend": 1000,
+                                   "target": 5000, "rate": 0.1}]},
+        budget={"day": "2026-12-27", "tokens": 100, "limit_tokens": 1000, "usd": "0", "limit_usd": "1"},
+    )
+    blocks = daily_digest.render_slack_blocks(digest)
+    slack_all = "\n".join([blocks["text"]] + [b["text"]["text"] for b in blocks["blocks"][1:]])
+    assert "<!channel>" not in slack_all and "&lt;!channel&gt;" in slack_all
+    md = daily_digest.render_markdown(digest)
+    assert "<!channel>" not in md
+    assert "![x]" not in md and "![\u200b" in md.replace("\\", "")    # 이미지 문법 무력화(ZWSP 삽입)
 
 
 def test_write_outputs(tmp_path):
@@ -198,6 +287,7 @@ async def test_replay_v10_runs_and_reports(tmp_path):
     assert report["v10_result"]["ok"] is True and report["v10_result"]["total"] == 15
     assert report["result"]["passed"] == report["result"]["total"] == 39
     assert report["external_requests_blocked"] == 0 and report["paid_model_calls"] == 0
+    assert report["usage_log_rows"] > 0 and report["total_usd"] in ("0", "0.0")
     md = Path(report["files"]["markdown"])
     js = Path(report["files"]["json"])
     assert md.is_file() and js.is_file()

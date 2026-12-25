@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 
-from . import briefing
+from . import archive, briefing
 from .watchers.calendar import KST, entries
 
 SCHEMA = 1
@@ -36,9 +37,13 @@ class DigestInputError(ValueError):
     """입력 스냅샷이 스키마와 맞지 않을 때. 메시지에 필드 경로를 담는다."""
 
 
-def _esc(value) -> str:
-    """Slack mrkdwn·Markdown 에서 모양을 바꿀 수 있는 문자를 무력화한다."""
-    return escape(str(value), quote=False)
+def _safe(line) -> str:
+    """출력 직전 이스케이프 — HTML 태그·Slack 멘션(<!channel> 등)·Markdown 이미지 문법을 무력화한다.
+
+    데이터(경고·섹션)에는 원문을 두고, Markdown·Slack Block 으로 내보내는 모든 줄에 이걸 통과시킨다.
+    """
+    text = escape(str(line), quote=False)
+    return re.sub(r"!\[", lambda _m: "\\![\u200b", text)
 
 
 def _num(value, field: str, *, minimum: float | None = 0) -> float:
@@ -190,7 +195,7 @@ def _card_entry(item, idx: int) -> dict:
     return out
 
 
-def _fixed_entry(item, idx: int, today: date, horizon_days: int) -> dict | None:
+def _fixed_entry(item, idx: int, today: date, horizon_days: int) -> dict:
     if not isinstance(item, dict):
         raise DigestInputError(f"fixed_costs[{idx}]: 객체가 필요합니다")
     name = str(item.get("name") or "").strip()
@@ -203,19 +208,26 @@ def _fixed_entry(item, idx: int, today: date, horizon_days: int) -> dict | None:
         due = date.fromisoformat(item["due"])
     except ValueError:
         raise DigestInputError(f"fixed_costs[{idx}].due: YYYY-MM-DD 형식이 아닙니다") from None
+    autopay = item.get("autopay", False)
+    if not isinstance(autopay, bool):                                 # "false" 같은 문자열 거부
+        raise DigestInputError(f"fixed_costs[{idx}].autopay: true/false 가 필요합니다")
     days = (due - today).days
     if days > horizon_days:
         return None
     return {"name": name, "amount": amount, "due": due, "days_left": days,
-            "autopay": bool(item.get("autopay", False)), "soon": 0 <= days <= FIXED_COST_SOON_DAYS,
-            "overdue": days < 0}
+            "autopay": autopay, "soon": 0 <= days <= FIXED_COST_SOON_DAYS, "overdue": days < 0}
 
 
 def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORIZON_DAYS) -> dict:
-    """카드 캐시백·고정비 스냅샷 요약. 스키마: `SAMPLE_CARDS` 참고."""
+    """카드 캐시백·고정비 스냅샷 요약. 스키마: `SAMPLE_CARDS` 참고.
+
+    고정비 날짜 계산은 스냅샷 작성일(as_of)이 아니라 **지금(now, KST)** 기준이다 —
+    오래된 스냅샷을 봐도 임박한 납부를 놓치지 않는다. 0~`horizon_days`일 합계와 납부일 경과 항목을 나눈다.
+    """
     now = now.astimezone(KST)
     if snapshot is None:
-        return {"provided": False, "as_of": None, "cards": [], "fixed_costs": [], "warnings": [], "totals": {}}
+        return {"provided": False, "as_of": None, "cards": [], "fixed_costs": [], "overdue_fixed_costs": [],
+                "warnings": [], "totals": {}}
     if not isinstance(snapshot, dict):
         raise DigestInputError("cards_snapshot: 객체가 필요합니다")
     as_of = _parse_iso(snapshot["as_of"], "as_of") if snapshot.get("as_of") else now
@@ -226,19 +238,24 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
     if not isinstance(raw_fixed, list):
         raise DigestInputError("fixed_costs: 목록(list)이 필요합니다")
     cards = [_card_entry(item, i) for i, item in enumerate(raw_cards)]
-    fixed_all = []
+    today = now.date()
+    upcoming = []
+    overdue = []
     for i, item in enumerate(raw_fixed):
-        entry_ = _fixed_entry(item, i, as_of.date(), horizon_days)
-        if entry_ is not None:
-            fixed_all.append(entry_)
-    fixed_all.sort(key=lambda f: f["due"])
+        entry_ = _fixed_entry(item, i, today, horizon_days)
+        if entry_ is None:
+            continue
+        (overdue if entry_["overdue"] else upcoming).append(entry_)
+    upcoming.sort(key=lambda f: f["due"])
+    overdue.sort(key=lambda f: f["due"])
     warnings = []
     totals = {
         "spend": int(sum((c["spend"] for c in cards), Decimal(0))),
         "expected_cashback": int(sum((c["expected_cashback"] for c in cards), Decimal(0))),
         "cashback_so_far": int(sum((c["cashback_so_far"] for c in cards), Decimal(0))),
         "remaining_cashback": int(sum((c["remaining_cashback"] for c in cards), Decimal(0))),
-        "fixed_cost_total": int(sum(f["amount"] for f in fixed_all)),
+        "fixed_cost_total": int(sum(f["amount"] for f in upcoming)),
+        "fixed_cost_overdue": int(sum(f["amount"] for f in overdue)),
     }
     for c in cards:
         if c["target"] is not None and c["remaining_to_target"]:
@@ -247,15 +264,15 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
             warnings.append(f"{c['name']} 캐시백 한도 {int(c['cap']):,}원 도달")
         if c["remaining_cashback"] > 0:
             warnings.append(f"{c['name']} 받을 캐시백 {int(c['remaining_cashback']):,}원 남음")
-    for f in fixed_all:
-        if f["overdue"]:
-            warnings.append(f"⚠ {f['name']} {f['amount']:,}원 납부일({f['due'].isoformat()}) 지남")
-        elif f["soon"] and not f["autopay"]:
+    for f in overdue:
+        warnings.append(f"⚠ {f['name']} {f['amount']:,}원 납부일({f['due'].isoformat()}) 지남")
+    for f in upcoming:
+        if f["soon"] and not f["autopay"]:
             warnings.append(f"⚠ {f['name']} {f['amount']:,}원 {f['due'].month}/{f['due'].day} 마감 · 자동납부 아님")
         elif f["soon"]:
             warnings.append(f"{f['name']} {f['amount']:,}원 {f['due'].month}/{f['due'].day} 자동납부 예정")
-    return {"provided": True, "as_of": as_of, "cards": cards, "fixed_costs": fixed_all,
-            "warnings": warnings, "totals": totals}
+    return {"provided": True, "as_of": as_of, "today": today.isoformat(), "cards": cards,
+            "fixed_costs": upcoming, "overdue_fixed_costs": overdue, "warnings": warnings, "totals": totals}
 
 
 def _card_lines(summary: dict) -> list[str]:
@@ -263,7 +280,7 @@ def _card_lines(summary: dict) -> list[str]:
         return ["카드·고정비 스냅샷 없음 — 건너뜀"]
     lines = []
     for c in summary["cards"]:
-        line = f"{_esc(c['name'])} · {int(c['spend']):,}원"
+        line = f"{c['name']} · {int(c['spend']):,}원"
         if c["target"] is not None:
             line += f" / {int(c['target']):,}원 ({c['progress_pct']}%) · 남은 실적 {c['remaining_to_target']:,}원"
         if c["rate"] > 0:
@@ -271,14 +288,19 @@ def _card_lines(summary: dict) -> list[str]:
             if c["cap"] is not None:
                 line += f" (한도 {int(c['cap']):,})"
         lines.append(line)
+    for f in summary.get("overdue_fixed_costs", []):
+        lines.append(f"⚠ 미납 {f['name']} {f['amount']:,}원 · 납부일 {f['due'].month}/{f['due'].day} 경과")
     for f in summary["fixed_costs"][:5]:
-        mark = "⚠ " if (f["soon"] and not f["autopay"]) or f["overdue"] else ""
+        mark = "⚠ " if (f["soon"] and not f["autopay"]) else ""
         pay = "자동납부" if f["autopay"] else "수동 납부"
-        lines.append(f"{mark}{_esc(f['name'])} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · {pay}")
+        lines.append(f"{mark}{f['name']} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · {pay}")
     if summary.get("totals"):
         t = summary["totals"]
-        lines.append(f"합계 · 사용 {t['spend']:,}원 · 예상 캐시백 {t['expected_cashback']:,}원 · "
-                     f"7일 내 고정비 {t['fixed_cost_total']:,}원")
+        line = (f"합계 · 사용 {t['spend']:,}원 · 예상 캐시백 {t['expected_cashback']:,}원 · "
+                f"{FIXED_COST_HORIZON_DAYS}일 내 고정비 {t['fixed_cost_total']:,}원")
+        if t.get("fixed_cost_overdue"):
+            line += f" · 미납 {t['fixed_cost_overdue']:,}원"
+        lines.append(line)
     return lines
 
 
@@ -286,7 +308,7 @@ def _card_lines(summary: dict) -> list[str]:
 def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 80),
                 cost_line: str | None = None, fallback_status: str | None = None,
                 paid_allowed: bool = False) -> dict:
-    """예산 스냅샷과 보류 알림 → 경고 줄과 상태."""
+    """예산 스냅샷과 보류 알림 → 경고 줄과 상태. 예산 스냅샷은 필수 필드를 모두 검증한다."""
     warnings: list[str] = []
     lines: list[str] = []
     if budget is None:
@@ -294,29 +316,45 @@ def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 8
     elif not isinstance(budget, dict):
         raise DigestInputError("budget: 객체가 필요합니다")
     else:
-        tokens = _num(budget.get("tokens", 0), "budget.tokens")
-        limit_tokens = _num(budget.get("limit_tokens", 0), "budget.limit_tokens")
-        usd = _decimal(budget.get("usd", "0"), "budget.usd")
-        limit_usd = _decimal(budget.get("limit_usd", "0"), "budget.limit_usd")
-        paused = bool(budget.get("paused", False))
-        pct_tokens = (tokens / limit_tokens * 100) if limit_tokens > 0 else None
-        pct_usd = (float(usd) / float(limit_usd) * 100) if float(limit_usd) > 0 else None
-        lines.append(f"오늘 {budget.get('day', '-')} KST · 토큰 {int(tokens):,} / {int(limit_tokens):,}"
-                     + (f" ({pct_tokens:.0f}%)" if pct_tokens is not None else ""))
-        lines.append(f"비용 USD {usd} / {limit_usd}" + (f" ({pct_usd:.0f}%)" if pct_usd is not None else ""))
+        for key in ("day", "tokens", "limit_tokens", "usd", "limit_usd"):
+            if key not in budget:
+                raise DigestInputError(f"budget.{key}: 필요합니다")
+        day = budget["day"]
+        if not isinstance(day, str):
+            raise DigestInputError("budget.day: YYYY-MM-DD 문자열이 필요합니다")
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            raise DigestInputError("budget.day: YYYY-MM-DD 형식이 아닙니다") from None
+        paused = budget.get("paused", False)
+        if not isinstance(paused, bool):
+            raise DigestInputError("budget.paused: true/false 가 필요합니다")
+        tokens = _num(budget.get("tokens"), "budget.tokens")
+        limit_tokens = _num(budget.get("limit_tokens"), "budget.limit_tokens")
+        usd = _decimal(budget.get("usd"), "budget.usd")
+        limit_usd = _decimal(budget.get("limit_usd"), "budget.limit_usd")
+        if limit_tokens <= 0:
+            raise DigestInputError("budget.limit_tokens: 0 보다 커야 합니다")
+        if float(limit_usd) <= 0:
+            raise DigestInputError("budget.limit_usd: 0 보다 커야 합니다")
+        pct_tokens = tokens / limit_tokens * 100
+        pct_usd = float(usd) / float(limit_usd) * 100
+        lines.append(f"오늘 {day} KST · 토큰 {int(tokens):,} / {int(limit_tokens):,} ({pct_tokens:.0f}%)")
+        lines.append(f"비용 USD {usd} / {limit_usd} ({pct_usd:.0f}%)")
         if paused:
             warnings.append("⚠ 호출 중지 상태 — KST 자정까지 새 무료 API 호출이 막혀 있습니다")
         for pct in sorted(thresholds):
-            if pct_tokens is not None and pct_tokens >= pct:
+            if pct_tokens >= pct:
                 warnings.append(f"⚠ 무료 토큰 상한 {pct}% 돌파 ({pct_tokens:.0f}%)")
-            if pct_usd is not None and pct_usd >= pct:
+            if pct_usd >= pct:
                 warnings.append(f"⚠ 비용 한도 {pct}% 돌파 ({pct_usd:.0f}%) — 결제·과금 확인")
-        if paid_allowed:
-            warnings.append("⚠ 유료 호출 허용(ALLOW_PAID_API=1) 상태 — 실제 과금이 생길 수 있습니다")
-        elif usd > 0:
+        if not paid_allowed and usd > 0:
             warnings.append("ℹ USD 사용 기록 있음 — 이번 달 명세서에서 결제 여부를 확인하세요")
-        if not warnings:
+        if not warnings and not paid_allowed:
             lines.append("한도 여유 있음 · 결제 경고 없음")
+    if paid_allowed:
+        # 유료 호출 허용은 예산 스냅샷이 있든 없든 항상 경고한다.
+        warnings.append("⚠ 유료 호출 허용(ALLOW_PAID_API=1) 상태 — 실제 과금이 생길 수 있습니다")
     deferred_list = deferred or []
     if not isinstance(deferred_list, list):
         raise DigestInputError("deferred: 목록(list)이 필요합니다")
@@ -328,13 +366,13 @@ def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 8
                 text = " ".join(str(item.get("summary") or item.get("text") or item.get("body") or "").split())
             else:
                 label, text = "알림", " ".join(str(item).split())
-            lines.append(f"· [{_esc(label)}] {_esc(text[:100])}")
+            lines.append(f"· [{label}] {text[:100]}")
         if len(deferred_list) > 3:
             lines.append(f"· 외 {len(deferred_list) - 3}건")
     if cost_line:
-        lines.append(_esc(cost_line))
+        lines.append(str(cost_line))
     if fallback_status:
-        lines.append(f"알림 경로 · {_esc(fallback_status)}")
+        lines.append(f"알림 경로 · {fallback_status}")
     return {"warnings": warnings, "lines": lines, "deferred_count": len(deferred_list)}
 
 
@@ -356,9 +394,9 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         {"id": "api", "title": "API 한도·비용·결제", "lines": api["warnings"] + api["lines"]},
     ]
     if mail:
-        sections.append({"id": "mail", "title": "중요 메일", "lines": [_esc(s[:100]) for s in mail[:5]]})
+        sections.append({"id": "mail", "title": "중요 메일", "lines": [s[:100] for s in mail[:5]]})
     if agenda:
-        sections.append({"id": "agenda", "title": "다음 일정", "lines": [_esc(s[:100]) for s in agenda[:5]]})
+        sections.append({"id": "agenda", "title": "다음 일정", "lines": [s[:100] for s in agenda[:5]]})
     warnings = list(cards.get("warnings") or []) + list(api["warnings"])
     title = f"출근 60분 전 통합 브리핑 · {now:%m/%d %H:%M} KST"
     if plan.get("next"):
@@ -373,54 +411,62 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
                             "end": plan["next"]["end"].isoformat(),
                             "logged_start": plan["next"]["logged_start"].isoformat(),
                             "corrected": plan["next"]["corrected"]} if plan.get("next") else None)},
-        "cards": {"totals": cards.get("totals"), "warnings": cards.get("warnings")},
+        "cards": {"totals": cards.get("totals"), "warnings": cards.get("warnings"),
+                  "overdue_count": len(cards.get("overdue_fixed_costs") or [])},
         "api": {"warnings": api["warnings"], "deferred_count": api["deferred_count"]},
     }
     return digest
 
 
 def render_markdown(digest: dict) -> str:
-    lines = [f"# {digest['title']}", ""]
+    lines = [f"# {_safe(digest['title'])}", ""]
     if digest.get("sample_sources"):
-        lines.append(f"> 샘플 데이터 사용: {', '.join(digest['sample_sources'])} (실제 개인정보 아님)")
+        lines.append(f"> 샘플 데이터 사용: {_safe(', '.join(digest['sample_sources']))} (실제 개인정보 아님)")
         lines.append("")
     if digest.get("warnings"):
         lines.append("**한눈에 경고**")
-        lines += [f"- {w}" for w in digest["warnings"]]
+        lines += [f"- {_safe(w)}" for w in digest["warnings"]]
         lines.append("")
     for sec in digest["sections"]:
-        lines.append(f"## {sec['title']}")
-        lines += [f"- {line}" for line in sec["lines"]] or ["- 없음"]
+        lines.append(f"## {_safe(sec['title'])}")
+        lines += [f"- {_safe(line)}" for line in sec["lines"]] or ["- 없음"]
         lines.append("")
     lines.append(f"_생성 {digest['generated_at']} · 외부 호출 0_")
     return "\n".join(lines) + "\n"
 
 
 def render_slack_blocks(digest: dict) -> dict:
-    """Slack Block Kit 호환 dict — text 는 알림 미리보기용 평문, blocks 는 header+section 목록."""
-    blocks: list[dict] = [{"type": "header", "text": {"type": "plain_text", "text": digest["title"][:150]}}]
+    """Slack Block Kit 호환 dict — text 는 알림 미리보기용 평문, blocks 는 header+section 목록.
+
+    모든 줄을 `_safe()` 로 이스케이프해 <!channel> 같은 멘션·HTML 태그·이미지 문법이 살아나지 않게 한다.
+    """
+    blocks: list[dict] = [{"type": "header", "text": {"type": "plain_text", "text": _safe(digest["title"])[:150]}}]
     if digest.get("warnings"):
-        warn = "\n".join(f"• {w}" for w in digest["warnings"])[:SLACK_SECTION_LIMIT]
+        warn = "\n".join(f"• {_safe(w)}" for w in digest["warnings"])[:SLACK_SECTION_LIMIT]
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*한눈에 경고*\n{warn}"}})
     for sec in digest["sections"]:
-        body = f"*{sec['title']}*\n" + ("\n".join(sec["lines"]) or "없음")
+        body = f"*{_safe(sec['title'])}*\n" + ("\n".join(_safe(line) for line in sec["lines"]) or "없음")
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": body[:SLACK_SECTION_LIMIT]}})
     plain = digest["title"] + "\n" + "\n".join(
         f"[{sec['title']}] " + " / ".join(sec["lines"][:2]) for sec in digest["sections"]
     )
-    return {"text": plain[:SLACK_SECTION_LIMIT], "blocks": blocks}
+    return {"text": _safe(plain)[:SLACK_SECTION_LIMIT], "blocks": blocks}
 
 
 def write_outputs(digest: dict, out_dir: Path | str) -> dict:
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    md = out / "digest.md"
-    js = out / "digest.json"
-    bl = out / "digest.slack.json"
-    md.write_text(render_markdown(digest), encoding="utf8")
-    js.write_text(json.dumps(digest, ensure_ascii=False, indent=2, default=str), encoding="utf8")
-    bl.write_text(json.dumps(render_slack_blocks(digest), ensure_ascii=False, indent=2), encoding="utf8")
-    return {"markdown": str(md), "json": str(js), "slack_blocks": str(bl)}
+    """Markdown·JSON·Slack Block 파일로 저장. 아카이브와 같은 보호를 쓴다 —
+    Git 저장소 안이면 .gitignore 된 경로만(아니면 오류), 파일 0600·폴더 0700, 원자적 쓰기."""
+    out = archive.ensure_safe_out(out_dir)
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        out.chmod(0o700)
+    except OSError:
+        pass
+    paths = {"markdown": out / "digest.md", "json": out / "digest.json", "slack_blocks": out / "digest.slack.json"}
+    archive._atomic_text(paths["markdown"], render_markdown(digest))
+    archive._atomic_text(paths["json"], json.dumps(digest, ensure_ascii=False, indent=2, default=str))
+    archive._atomic_text(paths["slack_blocks"], json.dumps(render_slack_blocks(digest), ensure_ascii=False, indent=2))
+    return {key: str(path) for key, path in paths.items()}
 
 
 def load_json(path: Path | str):
