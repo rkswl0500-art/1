@@ -248,7 +248,7 @@ class FallbackNotifier:
             first = " ".join(e["text"].split())[:90]
             where = f"채널 `{e.get('channel')}`" + (f" · thread {e.get('thread_ts')}" if e.get("thread_ts") else "")
             mark = " [게시 여부 불명 — 복구 시 이력에서 확인]" if e.get("status") == "ambiguous" else ""
-            lines.append(f"{i}. [{str(e.get('created_at'))[:16].replace('T', ' ')}] {where} — {first}{mark}")
+            lines.append(f"{i}. [{str(e.get('created_at'))[:16].replace('T', ' ')}] id `{e.get('id')}` · {where} — {first}{mark}")
             lines.append(f"   - 재시도 {e.get('attempts', 0)}/{self.max_retries} · 이메일 초안 `{e.get('email_file')}`")
         if dead:
             lines += ["", f"## 실패(dead) 알림 ({len(dead)}건)"]
@@ -397,16 +397,14 @@ class FallbackNotifier:
     async def _reconcile(self, entry: dict) -> tuple[str, str | None]:
         """게시 여부 불명 항목을 채널 이력에서 같은 ID(metadata)로 찾는다.
 
-        반환 (상태, ts):
-          - ("found", ts): 이력에서 찾았다 → 이미 게시됨.
-          - ("absent", None): 이력 조회가 성공했고 **그 뒤에 항목이 없다고 확정**했다 → 재전송 가능.
-          - ("unknown", None): 확정할 수 없다(이력 없음·조회 실패·범위 잘림·metadata 미반환·스레드 답글) → 재전송 금지.
+        반환: ("found", ts) — 이미 게시됨 / ("unknown", None) — 확인하지 못함.
+        원칙: 불명 항목은 확인되었을 때만 delivered 로 넘기고, 확인하지 못하면 ambiguous 로 두며
+        자동 재전송하지 않는다(재전송은 사람이 대조한 뒤 `--fallback-approve <id>` 로만).
         """
         history = getattr(self.web, "history", None)
         if history is None:
             return "unknown", None
-        limit = 200
-        kwargs: dict = {"limit": limit}
+        kwargs: dict = {"limit": 200}
         try:
             params = inspect.signature(history).parameters
             accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -415,7 +413,7 @@ class FallbackNotifier:
             accepts_oldest = False
         epoch = _parse_iso(entry.get("created_at"))
         if epoch is not None and accepts_oldest:
-            # 실패 시각 이후의 메시지만 본다 — "그 구간을 전부 봤다"고 말할 수 있어야 absent 로 판정한다.
+            # 실패 시각 이후의 메시지만 본다.
             kwargs["oldest"] = f"{epoch.timestamp():.6f}"
         try:
             messages = await history(entry.get("channel"), **kwargs)
@@ -423,23 +421,15 @@ class FallbackNotifier:
             return "unknown", None
         if messages is None:
             return "unknown", None
-        list_ = [m for m in messages if isinstance(m, dict)]
-        for m in list_:
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
             meta = m.get("metadata")
             payload = meta.get("event_payload") if isinstance(meta, dict) else None
             if isinstance(payload, dict) and payload.get("id") == entry.get("id"):
                 ts = m.get("ts")
                 return "found", ts if isinstance(ts, str) else None
-        # 못 찾았다 — '정말 없다'고 확정할 수 있을 때만 absent
-        if entry.get("thread_ts"):
-            return "unknown", None                      # 스레드 답글은 최상위 history 로 확인할 수 없다
-        if len(list_) >= limit:
-            return "unknown", None                      # 조회 범위가 잘렸을 수 있다
-        if "oldest" not in kwargs:
-            return "unknown", None                      # 구간을 좁혀 전부 봤다고 확인할 수 없다
-        if list_ and not any("metadata" in m for m in list_):
-            return "unknown", None                      # 이 서버가 metadata 를 안 돌려주면 대조 자체가 불가
-        return "absent", None
+        return "unknown", None
 
     async def _flush(self, channel: str, now: datetime) -> dict:
         """대기 중인 알림을 순서대로 Slack 에 전달한다(불명 항목은 이력 대조 후 필요한 것만)."""
@@ -456,11 +446,8 @@ class FallbackNotifier:
                     delivered += 1
                     items.append({"id": e["id"], "ts": e["ts"]})
                     self._save_queue()
-                    continue
-                if verdict == "unknown":
-                    # 확인하지 못한 불명 항목은 재전송하지 않고 ambiguous 로 둔다(다음 틱에 다시 대조).
-                    continue
-                # verdict == "absent": 이력에 없음을 확인했으니 같은 client_msg_id 로 다시 보낸다
+                # 확인하지 못한 불명 항목은 ambiguous 로 둔다 — 자동 재전송 금지(사람이 대조 후 --fallback-approve)
+                continue
             target = e.get("channel") or channel
             thread = e.get("thread_ts")
             body = e["text"]
@@ -541,6 +528,22 @@ class FallbackNotifier:
             self._enter_fallback(now, "⚠ Slack 게시 연속 실패 — 폴백 모드로 전환")
         return result
 
+    def approve(self, entry_id: str) -> str | None:
+        """불명(ambiguous) 항목을 사람이 대조한 뒤 다시 보내도록 queued 로 되돌린다(관리자 승인).
+
+        다음 틱의 flush 가 같은 메시지 ID(client_msg_id·metadata)로 다시 보낸다.
+        """
+        for e in self.entries:
+            if e.get("id") == entry_id:
+                if e.get("status") != "ambiguous":
+                    return f"{entry_id}: 게시 여부 불명 항목이 아닙니다 (status={e.get('status')}) — 승인 불필요"
+                e["status"] = "queued"
+                e["approved_at"] = self._now().isoformat()
+                self._save_queue()
+                self._write_summary(self._now())
+                return f"{entry_id}: 승인됨 — 다음 틱에 같은 메시지 ID 로 다시 보냅니다"
+        return None
+
     # ── 게시 ────────────────────────────────────────────────────────────────
     async def post(self, channel: str, text: str, *, thread_ts: str | None = None, key: str | None = None) -> dict:
         """Slack 게시를 시도한다. 안 되면 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다.
@@ -575,7 +578,7 @@ class FallbackNotifier:
                 if verdict == "unknown":
                     return {"ts": None, "fallback": True, "queued_id": prior["id"],
                             "fallback_file": prior.get("payload_file"), "ambiguous": True, "skipped": True}
-                # absent: 이력에 없음을 확인했으니 같은 ID 로 다시 보낸다
+                # found → 위에서 처리. 그 밖의 결과는 없으므로 여기 도달하지 않는다.
             entry_id = prior["id"] if prior else (key_id or uuid.uuid4().hex[:12])
             try:
                 reply = await self._send(channel, text, thread_ts, entry_id)

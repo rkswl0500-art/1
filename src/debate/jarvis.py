@@ -1069,7 +1069,17 @@ def main():
                         help="--check-deploy 의 점검 모드 (기본: EXECUTION_MODE)")
     parser.add_argument("--set-owner-mode", choices=["pc", "cloud"], default=None,
                         help="운영 주체 모드를 명시적으로 바꿉니다 (state/owner-mode.json). 반대 주체 실행은 거부됩니다")
+    parser.add_argument("--fallback-approve", default=None, metavar="ID",
+                        help="게시 여부 불명(ambiguous) 폴백 항목을 사람이 대조한 뒤 다시 보내도록 승인합니다")
     args = parser.parse_args()
+    if args.fallback_approve:
+        checker = fallback.FallbackNotifier(Demo(), Path.cwd(), os.environ)
+        result = checker.approve(args.fallback_approve)
+        if result is None:
+            print(f"폴백 항목 {args.fallback_approve} 을(를) 찾지 못했습니다")
+            raise SystemExit(2)
+        print(result)
+        return
     if args.set_owner_mode:
         switched, message = lease.switch_mode(Path.cwd(), args.set_owner_mode)
         print(message)

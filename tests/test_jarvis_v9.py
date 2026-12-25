@@ -504,34 +504,40 @@ async def test_ambiguous_timeout_is_reconciled_from_history_without_double_post(
     assert notifier.status()["queued"] == 0 and notifier.status()["delivered"] == 1
 
 
-async def test_ambiguous_without_history_match_is_reposted_with_same_client_msg_id(tmp_path):
-    web = TimeoutAfterPostWeb(record_on_timeout=True)
-    web.record_on_timeout = False        # 기존에 받은 기록이 없음 → 이력 대조에서 못 찾음
+async def test_ambiguous_is_not_auto_resent_even_when_history_has_no_match(tmp_path):
+    web = TimeoutAfterPostWeb(record_on_timeout=False)
     clock = Clock()
     notifier = FallbackNotifier(web, tmp_path, _env(FALLBACK_AFTER="5"), clock=clock)
-    # 시간 초과를 직접 흉내: post 는 기록하지 않고 TimeoutError
-    web.posted.clear()
 
     async def timeout_post(channel, text, *, thread_ts=None, client_msg_id=None, metadata=None):
         web.attempts += 1
         raise TimeoutError("read timed out")
+
     web.post = timeout_post                        # type: ignore[method-assign]
     reply = await notifier.post("C1", "다시 보내야 할 알림")
-    assert reply["ambiguous"] is True
-    assert notifier.entries[0]["status"] == "ambiguous"
+    assert reply["ambiguous"] is True and notifier.entries[0]["status"] == "ambiguous"
 
-    sent_kwargs: list[dict] = []
+    # 이력이 비어 있어도(확인 못 함) 불명 항목은 자동 재전송하지 않는다 — ambiguous 유지
+    res = await notifier.flush_pending("C1", clock.now)
+    assert res["delivered"] == 0 and res["failed"] is False
+    assert web.attempts == 1 and notifier.entries[0]["status"] == "ambiguous"
+
+    # 사람이 대조한 뒤 승인(--fallback-approve)하면 같은 client_msg_id·metadata ID 로 다시 보낸다
+    eid = notifier.entries[0]["id"]
+    assert "승인" in notifier.approve(eid)
+    assert notifier.entries[0]["status"] == "queued"
+    sent: list[dict] = []
 
     async def ok_post(channel, text, *, thread_ts=None, client_msg_id=None, metadata=None):
-        sent_kwargs.append({"text": text, "client_msg_id": client_msg_id, "metadata": metadata})
+        sent.append({"text": text, "client_msg_id": client_msg_id, "metadata": metadata})
         return {"ok": True, "ts": "8888.1"}
-    web.post = ok_post                             # type: ignore[method-assign]
 
-    res = await notifier.flush_pending("C1", clock.now)
-    assert res["delivered"] == 1 and notifier.entries[0]["status"] == "delivered"
-    target = next(k for k in sent_kwargs if k["text"] == "다시 보내야 할 알림")
-    assert target["client_msg_id"] == fallback.client_msg_id(notifier.entries[0]["id"])
-    assert target["metadata"]["event_payload"]["id"] == notifier.entries[0]["id"]
+    web.post = ok_post                             # type: ignore[method-assign]
+    res2 = await notifier.flush_pending("C1", clock.now)
+    assert res2["delivered"] == 1 and notifier.entries[0]["status"] == "delivered"
+    target = next(k for k in sent if k["text"] == "다시 보내야 할 알림")
+    assert target["client_msg_id"] == fallback.client_msg_id(eid)
+    assert target["metadata"]["event_payload"]["id"] == eid
 
 
 async def test_single_failure_then_success_flushes_the_queue(tmp_path):

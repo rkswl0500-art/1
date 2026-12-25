@@ -88,3 +88,4 @@ Slack에서 [상태]를 보낸다. 업데이트 전 컨테이너를 정지하고
 - **단가 미확인 모델 보류**: RATES·단가표 어디에도 0 으로 확인되지 않은 원격 모델은 호출하지 않는다(held). `ALLOW_PAID_API=1` 로만 허용.
 - **민감 파일 추적 차단**: preflight 가 git 추적 중인 `.env`·`.env.*`·`state/`·`logs/`·`archive/`·`*.eml` 을 패턴과 무관하게 실패로 낸다.
 - **v9 리뷰 보강 3**: 같은 키 재호출도 ambiguous 기존 항목이면 이력 대조를 먼저 한다. 이력 대조의 `absent` 는 `oldest=실패시각` 으로 그 구간을 전부 봤을 때(len < 200, metadata 반환 확인, 비스레드)만 인정하고, 그 외는 unknown → 재전송 금지.
+- **v9 리뷰 보강 4 (최종 원칙)**: 불명 게시는 이력에서 확인된 경우에만 delivered, 확인 못 하면 ambiguous 유지·자동 재전송 금지. 재전송은 `jarvis-daemon --fallback-approve <id>` 승인 후에만.
