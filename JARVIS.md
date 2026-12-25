@@ -127,3 +127,21 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 - 조용한 시간 동안 `filter_logs`(메일 분류 토큰 로그) 요약은 보내지 않고 깨어 있을 때 보낸다. 보류 알림 요약은 10건씩 나눠 보내고 남은 건 다음 주기에 다시 보낸다(유실 없음). 요약 게시 도중 종료됐을 수 있으면 `state.digest`(`keys`·`body`)가 남아 재게시하지 않고 보류한다. 복구는 Slack 스레드를 대조해: 게시 성공을 확인했으면 해당 `keys`를 `done`으로 옮기고 `digest`를 지운다. 게시되지 않은 것을 확인했으면 `digest`만 지우면 다음 주기에 다시 보낸다. 확인할 수 없으면 그대로 둔다(중복 발송 방지).
 - 예산 중지 중에는 일반 메일만 건너뛰고(`continue`) 뒤의 API 경고 메일은 계속 잡는다. API 경고 판정은 `이름 <주소>`에서 실제 주소의 도메인을 정확히 비교하며(서브도메인만 허용, 표시 이름 위조·비슷한 도메인 불통과), 인증 헤더는 확인하지 않으므로 알림 본문에 그 사실을 밝힌다.
 - 나이트 근무의 12시간(익일 08:00) 상한은 `briefing.schedule` 한 곳에서 정규화하고, 브리핑 표시·일정 충돌 판정·조용한 시간이 모두 이 값을 쓴다.
+
+## v6 회로 차단기·상태 복구·진단
+
+- **회로 차단기 (`state/breaker.json`)**: 프로바이더 호출이 실패하면(429·타임아웃·5xx) 연속 실패를 기록한다. `BREAKER_THRESHOLD`(기본 3)에 닿으면 `BREAKER_COOLDOWN_S`(기본 600초) 동안 그 제공자를 건너뛰고 다음 후보로 폴백한다. 쿨다운이 지나면 한 번 시험(반열림)해 보고 성공하면 닫고, 실패하면 쿨다운을 두 배(최대 `BREAKER_MAX_COOLDOWN_S`, 기본 3600초)로 늘린다. 401/403 같은 설정 오류는 한 번에 열고 최소 3600초 유지한다.
+- **폴백 체인**: cloud 모드 후보 순서는 MODELS에 적은 원격 모델 → 키가 있는 나머지 무료 프리셋의 첫 모델(Gemini → OpenRouter → Groq 순) → 전부 열리면 규칙 필터만(토론 대기). 하이브리드에서 Ollama가 정상이어도 회로가 열려 있으면 클라우드로 간다. `[상태]`의 '폴백' 줄에 `groq-free 회로 열림 → gemini-free`처럼 표시한다. 회로가 새로 열리면 `⚠ 회로 차단` 알림(P1, 제공자·시간당 1회)을 남긴다.
+- **토론 참가자 고정**: 토론은 시작 전 고른 참가자로만 돌린다. 도중 실패는 그 토론의 실패(미합의·중단)이며 참가자를 바꿔 끼우지 않는다. 폴백 제공자는 다음 주기의 새 토론으로 처음부터 시작한다.
+- **원자적 저장과 복구**: `state/processed.json`·`state/budget.json`·`state/breaker.json`은 임시 파일 → replace로 쓰고, 이전 파일이 유효한 JSON이면 `*.bak`에 남긴다. 읽을 때 원본이 손상됐으면 `.bak`으로 복구한다(손상된 원본으로 저장해도 `.bak`은 덮어쓰지 않는다). processed.json을 복구하면 `⚠ 상태 복구` 알림(P1)이 한 번 나간다. 둘 다 깨졌으면 조용히 초기화하지 않고 오류로 멈춘다.
+- **호출 단위 정산(call_id)**: 예약(`pending`)과 `logs/token_usage.jsonl` 행에 `call_id`를 남긴다. 로그에는 행이 써졌는데 상태 반영 전에 멈춘 경우 다시 청구하지 않고 반영만 하고, 로그에도 없으면 예약량 전액을 추정치로 청구한다.
+- **무료 플랜 가드**: `SLACK_FREE_PLAN=1`이면 Slack 커서(`OLDEST`)가 90일보다 오래됐을 때 90일 경계로 자르고 잘린 구간을 `state.clamped_ranges`에 남긴다(최근 20건).
+- **`jarvis-daemon --doctor [--online]`**: 한국어 체크리스트로 Python·의존성·`.env`(BOM 포함)·EXECUTION_MODE·Slack 토큰/채널·무료 API 키·MODELS·INTERVAL·예산·브리핑·조용한 시간·Node.js(22+)·dobby 스크립트·gog·SHEET_ID·state 파일 손상/복구 가능·예산 중지·폴더 쓰기·아카이브 경로 안전을 점검한다. `--online`을 주면 Slack `auth.test`(무료)와 Ollama `/api/tags`까지 확인한다. 유료 모델 호출은 0회이며 실패 항목이 있으면 종료 코드 1이다. 비밀값은 출력하지 않는다(토큰은 끝 4자리만).
+- Actions 체크포인트에는 `logs/token_usage.jsonl`과 `state/breaker.json`도 포함된다(`deploy/jarvis-cloud.yml`, `CLOUD.md`).
+- **회로 검사 위치·반열림 1회**: `BreakerGate`가 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다. 회로가 열린 제공자는 호출·예산 예약·토큰 차감·실패 횟수 증가 없이 거부된다. 반열림 시험은 직렬 호출에서 한 번만 시도되고, 실패하면 바로 cooldown을 두 배로 늘려 다시 연다.
+- **정상 팀과 예비 후보 분리**: 정상일 때는 primary(설정한 원격 모델, 없으면 키 있는 프리셋 전체)만 쓴다. primary가 모두 열렸을 때만 예비 후보(fallback)로 바꾸므로 참가자 수가 늘거나 다른 제공자가 섞이지 않는다. local 모드는 회로가 닫히면 `self.specs`를 자동으로 되돌린다.
+- **`.bak` 복구 시 보류(hold)**: processed.json을 `.bak`에서 불러오면 `state.hold = "recovered_from_bak"`가 서서, 사람이 Slack 스레드를 대조하고 hold를 지울 때까지 외부 게시·원장 쓰기를 하지 않는다(틱이 오류로 알린다). doctor도 hold를 경고한다. 예산은 원본·백업이 모두 손상되면 오늘 사용 로그로 다시 계산하고, 로그도 없으면 조용히 0으로 초기화하지 않고 `paused`(호출 중지)로 선다. 복구 뒤에도 상태 사용량은 로그 합계보다 적어지지 않게 큰 쪽을 택한다. `.bak` 자체도 원자적으로 교체하며 Actions 체크포인트에 `state/*.bak`도 들어간다.
+- **무료 플랜 경계**: 커서가 90일 경계로 잘리거나 경계와 같으면 `conversations.history`를 `inclusive=true`로 요청해 경계에 정확히 걸친 메시지도 받는다.
+- **doctor 보강**: state 파일은 JSON 문법뿐 아니라 필수 필드(processed: channel·done·jobs / budget: day·tokens·usd·paused / breaker: providers)까지 확인하고, `hold`·`corrupt`·회로 차단기 설정(`BREAKER_*`)·`ALERT_THRESHOLDS`·`API_ALERT_BUCKET_HOURS`도 점검한다. 오류 메시지에 섞인 키 모양 문자열(`sk-`·`xoxb-`·`gsk_`·`AIza` 등)은 `***`로 지운다.
+- **손상 복구의 안전장치**: 예산은 최초 실행과 손상을 구분하고, 원본·백업이 모두 손상이거나 필수 필드(`day·tokens·usd·paused`)가 없으면 오늘 사용 로그로 사용량을 다시 계산하되 `paused`·`corrupt`로 세워 사람이 대조할 때까지 호출을 중지한다(자정이 지나면 해제). processed.json은 원본이 없고 `.bak`만 있어도 복구하며 hold를 적용한다. 첫 실행에는 빈 `logs/token_usage.jsonl`을 만들어 두고, 사용 기록이 있는데 로그만 없는 경우에는 자동으로 빈 로그를 만들지 않는다(Actions 복원 단계도 같다).
+- **호출 시각 기준(가상 시계)**: 회로 차단기 cooldown 등은 tick 시작 시각이 아니라 호출 순간의 시각(`Daemon.call_now`)으로 계산한다. `Daemon(..., clock=...)`로 가상 시계를 주입할 수 있고 리플레이 테스트가 이걸 쓴다.

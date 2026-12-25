@@ -13,8 +13,8 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import briefing, monitor, notify, status
-from .budget import Budget, Guard, atomic
+from . import archive, breaker, briefing, monitor, notify, status
+from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
 from .models import AgentSpec
@@ -56,7 +56,7 @@ def report(rows):
 
 
 def action(job, key, c, channel, allowed):
-    external = key.startswith(("calendar:", "gmail:"))
+    external = key.startswith(("calendar:", "gmail:", "debate:"))
     if external:
         key = hashlib.sha256(key.encode()).hexdigest()[:24]
     task = "JARVIS-" + key.replace(".", "")
@@ -113,7 +113,8 @@ def _positive_int(raw, name):
 
 class Daemon:
     def __init__(
-        self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None
+        self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None,
+        clock=None,
     ):
         self.lead = int(env.get("BRIEFING_MINUTES", "60"))
         if not 1 <= self.lead <= 1440:
@@ -130,6 +131,9 @@ class Daemon:
         self.quiet = notify.quiet_config(env)
         self.thresholds = _thresholds(env.get("ALERT_THRESHOLDS", "50,80"))
         self.api_bucket_hours = _positive_int(env.get("API_ALERT_BUCKET_HOURS", "6"), "API_ALERT_BUCKET_HOURS")
+        self.free_plan = (env.get("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"})
+        self._now = None
+        self._clock = clock                    # 가상 시계(리플레이 테스트). None 이면 실제 시각
         self.allowed = set(env.get("EXEC_USERS", "").split(",")) - {""}
         self.mode = execution_mode(env)
         configured = [m.strip() for m in env.get("MODELS", LOCAL).split(",")]
@@ -137,13 +141,22 @@ class Daemon:
         remote = [m for m in configured if not m.startswith("ollama/")]
         self.local_team = team(",".join(configured if self.mode == "local" else local) or LOCAL)
         self.cloud_team = []
+        self.primary_models = []
+        self.fallback_models = []
+        self.cloud_candidates = []
         if self.mode != "local":
             available = [p for p in FREE_TIER_PRESETS if env.get(p.api_key_env, "").strip()]
             choices = [m for m in remote if any(m.startswith(p.name + "/") for p in available)]
             if not choices:
                 choices = [p.name + "/" + p.models[0] for p in available]
+            # 정상 팀 = 설정한 원격 모델(없으면 키 있는 프리셋 전체). 예비 후보는 그것들이 회로로 막혔을 때만.
+            used = {c.split("/", 1)[0] for c in choices}
+            self.primary_models = choices
+            self.fallback_models = [p.name + "/" + p.models[0] for p in available if p.name not in used]
+            self.cloud_candidates = self.primary_models + self.fallback_models
             if choices:
                 self.cloud_team = team(",".join(choices))
+        self.cloud_specs = team(",".join(self.cloud_candidates)) if self.cloud_candidates else []
         self.specs = self.cloud_team if self.mode == "cloud" else self.local_team
         self.health = "미사용"
         self.fallback = "없음"
@@ -151,7 +164,7 @@ class Daemon:
         rates = json.loads(env.get("RATES", "{}"))
         if self.gmail:
             rates["ollama/" + self.filter_model] = [0, 0]
-        for spec in self.local_team + self.cloud_team:
+        for spec in self.local_team + self.cloud_specs:
             p = PRESETS[spec.provider]
             key = env.get(p.api_key_env)
             if not fake and p != OLLAMA and not key:
@@ -167,13 +180,24 @@ class Daemon:
                 raise ValueError("invalid rates")
         for folder in ("logs", "state"):
             (root / folder).mkdir(exist_ok=True)
-        self.budget = Budget(root, int(env.get("DAILY_TOKENS", 100000)), env.get("DAILY_USD", "1"), rates)
-        self.path = root / "state/processed.json"
-        self.state = (
-            json.loads(self.path.read_text(encoding="utf8"))
-            if self.path.exists()
-            else dict(channel=self.channel, done=[], jobs={}, cursors={"slack": env.get("OLDEST") or str(time.time())})
+        self.breaker = breaker.Breaker(
+            root / "state/breaker.json",
+            threshold=_positive_int(env.get("BREAKER_THRESHOLD", "3"), "BREAKER_THRESHOLD"),
+            cooldown_s=_positive_int(env.get("BREAKER_COOLDOWN_S", "600"), "BREAKER_COOLDOWN_S"),
+            max_cooldown_s=_positive_int(env.get("BREAKER_MAX_COOLDOWN_S", "3600"), "BREAKER_MAX_COOLDOWN_S"),
         )
+        self.budget = Budget(root, int(env.get("DAILY_TOKENS", 100000)), env.get("DAILY_USD", "1"), rates,
+                             clock=self._clock)
+        self.path = root / "state/processed.json"
+        bak_path = self.path.with_name(self.path.name + ".bak")
+        if self.path.exists() or bak_path.exists():
+            state, self.recovered = load_json(self.path, None)
+            if not isinstance(state, dict) or not isinstance(state.get("jobs"), dict):
+                raise ValueError("processed.json corrupted")
+            self.state = state
+        else:
+            self.recovered = False
+            self.state = dict(channel=self.channel, done=[], jobs={}, cursors={"slack": env.get("OLDEST") or str(time.time())})
         if self.state["channel"] != self.channel:
             raise ValueError("channel changed")
         # v5 상태 기본값 — v4 processed.json 도 그대로 이어 쓴다.
@@ -181,6 +205,62 @@ class Daemon:
             self.state["alert_keys"] = {}
         if not isinstance(self.state.get("last_shifts"), list):
             self.state["last_shifts"] = []
+        if self.recovered:
+            # .bak 은 한 박자 늦은 상태다. Slack과 대조하기 전에는 아무것도 게시·원장 쓰기를 하지 않는다.
+            self.state["hold"] = "recovered_from_bak"
+        self.save()
+
+    def call_now(self):
+        """제공자 호출 시각 기준 — 회로 차단기 cooldown 등에 쓴다.
+
+        가상 시계(clock)가 있으면 그것, 테스트가 tick(now)로 시각을 지정했으면 그 시각,
+        실제 운영에서는 tick 시작이 아니라 호출하는 그 순간의 시각을 돌려준다.
+        """
+        if self._clock is not None:
+            return self._clock()
+        if self._now is not None:
+            return self._now
+        return datetime.now(calendar.KST)
+
+    def choose_cloud(self, now):
+        """회로가 열린 제공자를 건너뛰고 지금 쓸 무료 팀을 고른다.
+
+        정상모드에서는 정상 팀(primary)만 쓴다. primary 가 모두 열렸을 때만 예비 후보(fallback)로
+        바꾼다 — 정상 때 후보 전체를 섮으면 참가자가 3–4명이 되거나 다른 제공자에게 섞여 나간다.
+        """
+        if not self.primary_models:
+            return [], "무료 키 없음 → 규칙 필터"
+        open_names = self.breaker.open_providers(now)
+        primary = [m for m in self.primary_models if m.split("/", 1)[0] not in open_names]
+        skipped = list(dict.fromkeys(
+            m.split("/", 1)[0] for m in self.primary_models if m.split("/", 1)[0] in open_names
+        ))
+        if primary:
+            specs = team(",".join(primary))
+            if skipped:
+                providers = ", ".join(dict.fromkeys(m.split("/", 1)[0] for m in primary))
+                return specs, f"{', '.join(skipped)} 회로 열림 → {providers}"
+            return specs, "없음"
+        backup = [m for m in self.fallback_models if m.split("/", 1)[0] not in open_names]
+        if backup:
+            specs = team(",".join(backup))
+            providers = ", ".join(dict.fromkeys(m.split("/", 1)[0] for m in backup))
+            return specs, f"{', '.join(skipped)} 회로 열림 → {providers}"
+        return [], "전 제공자 회로 열림 → 규칙 필터"
+
+    def provider_failed(self, provider, now, error, fatal):
+        """회로가 새로 열렸을 때 한 번 알린다(제공자·시간당 구간 dedupe)."""
+        bucket = monitor.api_bucket(now, "billing", 1)
+        key = f"breaker:{provider}:{bucket}"
+        if not notify.dedupe_ok(self.state, key) or key in self.state["jobs"]:
+            return
+        notify.remember(self.state, key, now)
+        why = "401/403 설정 오류" if fatal else type(error).__name__
+        body = (
+            f"⚠ *회로 차단* · {provider} — {why} 반복\n"
+            "잠시 이 제공자를 건너뛰고 다른 경로로 폴백합니다. (state/breaker.json)"
+        )
+        self.state["jobs"][key] = dict(notice="breaker", thread=None, body=body)
         self.save()
 
     def save(self):
@@ -192,7 +272,13 @@ class Daemon:
             for name in {spec.provider for spec in self.specs}:
                 slot = self.slots[name]
                 inner = FakeProvider(default=FakeBehavior(latency_ms=0)) if self.fake else OpenAICompatProvider(slot)
-                providers[name] = MeteredProvider(Guard(name, inner, self.budget, ts, rows), meter)
+                now_fn = self.call_now
+                if not self.fake:
+                    # 예산 예약(Guard)보다 바깥에서 회로를 먼저 검사한다(BreakerGate).
+                    inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=now_fn, on_trip=self.provider_failed)
+                guarded = Guard(name, inner, self.budget, ts, rows)
+                gate = breaker.BreakerGate(guarded, self.breaker, name, now_fn)
+                providers[name] = MeteredProvider(gate, meter)
             return ProviderPool(providers)
 
         result = await run_consensus(
@@ -278,11 +364,15 @@ class Daemon:
         self.save()
 
     async def filter_mail(self, key, mail):
-        if self.specs is self.cloud_team:
+        cloud = self.mode != "local" and self.specs is not self.local_team
+        if cloud:
             decision = gmail.rule_label(mail)
-            if decision or not self.specs:
+            now = self.call_now()
+            open_names = self.breaker.open_providers(now)
+            usable = [s for s in self.specs if s.provider not in open_names]
+            if decision or not usable:
                 return gmail.topic(decision or "DROP", mail)
-            spec = self.specs[0]
+            spec = usable[0]
             # Minimize mail data sent to the free provider.
             mail = {k: mail[k] for k in ("subject", "labels")}
             name, model = spec.provider, spec.model
@@ -296,13 +386,15 @@ class Daemon:
                 ProviderSlot("ollama", OLLAMA.base_url, None, "off"),
                 transport=httpx.AsyncHTTPTransport(trust_env=False),
             )
+            inner = breaker.BreakerGuard(inner, self.breaker, name, now_fn=self.call_now, on_trip=self.provider_failed)
         guard = Guard(name, inner, self.budget, key, self.state.setdefault("filter_logs", []))
+        gate = breaker.BreakerGate(guard, self.breaker, name, self.call_now)
         try:
-            return await gmail.classify(guard, model, mail)
+            return await gmail.classify(gate, model, mail)
         finally:
             self.save()
             if inner is not self.local_filter:
-                await guard.aclose()
+                await gate.aclose()
 
     def queue_budget_alerts(self, now):
         """임계치를 넘은 만큼 알림 작업을 큐에 넣는다 — 날짜+임계치당 하루 1회."""
@@ -383,13 +475,29 @@ class Daemon:
         return len(batch)
 
     async def tick(self, now=None):
+        self._now = None
+        if now is None:
+            now = self.call_now()
+        else:
+            now = now.astimezone(calendar.KST)
+            if self._clock is None:
+                self._now = now                # 시각을 지정한 테스트·리플레이: 호출 시각도 이 시각으로 본다
+        if self.state.get("hold"):
+            # .bak 복구 뒤에는 사용자가 Slack을 대조하고 hold 를 지울 때까지 아무것도 하지 않는다.
+            raise RuntimeError("hold: state recovered from .bak — Slack 스레드를 대조한 뒤 state/processed.json 의 hold 를 지우세요")
         if self.mode == "hybrid":
             self.health = "정상 (모의)" if self.fake else await status.ollama_health()
-            self.specs = self.local_team if self.health.startswith("정상") else self.cloud_team
-            self.fallback = "없음" if self.specs is self.local_team else "Ollama 미응답 → 클라우드"
-        if not self.specs:
-            self.fallback = "무료 키 없음 → 규칙 필터"
-        now = now.astimezone(calendar.KST) if now else datetime.now(calendar.KST)
+            if self.health.startswith("정상") and not self.breaker.is_open("ollama", now):
+                self.specs, self.fallback = self.local_team, "없음"
+            else:
+                self.specs, reason = self.choose_cloud(now)
+                self.fallback = "Ollama 미응답 → 클라우드" if reason == "없음" else f"Ollama 미응답 · {reason}"
+        elif self.mode == "cloud":
+            self.specs, self.fallback = self.choose_cloud(now)
+        elif self.breaker.is_open("ollama", now):
+            self.specs, self.fallback = [], "Ollama 회로 열림 → 호출 대기"
+        else:
+            self.specs, self.fallback = self.local_team, "없음"     # local: 회로가 닫히면 자동 복귀
         events = []
         mail = ["조회 실패" if self.gmail else "감지 꺼짐"]
         self.budget.roll()
@@ -404,8 +512,19 @@ class Daemon:
                 continue
             try:
                 if name == "slack":
-                    high, items = await slack.poll(self.web, self.channel, s["cursors"][name])
-                    s["cursors"][name] = high
+                    cursor = s["cursors"][name]
+                    if self.free_plan:
+                        # 무료 플랜 90일 이력 제한 — 오래된 커서를 경계로 자르고 잘린 구간을 남긴다.
+                        cursor, gap = archive.apply_free_plan_guard(cursor, now, True)
+                        if gap:
+                            s.setdefault("clamped_ranges", []).append(gap)
+                            s["clamped_ranges"] = s["clamped_ranges"][-20:]
+                    inclusive = bool(
+                        self.free_plan and cursor and cursor != "0"
+                        and float(cursor) == float(archive.free_plan_cutoff(now))
+                    )
+                    high, items = await slack.poll(self.web, self.channel, cursor, inclusive=inclusive)
+                    s["cursors"][name] = max(high, cursor, key=float)
                 elif name == "calendar":
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                     rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
@@ -632,7 +751,7 @@ async def run(args):
             await app.tick(now)
             if sorted(app.state["done"]) != [
                 "1733700000.000100", f"briefing:{now.date()}:나이트", "calendar:회의:1",
-                "gmail:ad", "gmail:api", "status:1733700000.000101",
+                "debate:calendar:회의:1", "gmail:ad", "gmail:api", "status:1733700000.000101",
             ]:
                 raise RuntimeError("dry-run failed")
             job = dict(topic="[실행] 확인", user="demo", thread="1.1", posted="2.1")
@@ -641,7 +760,7 @@ async def run(args):
             action(job, "1.1", Consensus(True, 1, "조회 요청"), app.channel, {"demo"})
             app.ledger.sync(app.channel, job)
             print(mode, [spec.provider for spec in app.specs])
-            print("PASS — 2 polls / 3 debates / 1 ad filtered / 1 status / 1 night briefing")
+            print("PASS — 2 polls / 3 debates / 1 urgent rule notice / 1 ad filtered / 1 status / 1 night briefing")
         return
     Path("state").mkdir(exist_ok=True)
     interval = int(os.getenv("INTERVAL", "300"))
@@ -667,6 +786,18 @@ async def run(args):
             await web.aclose()
 
 
+async def doctor_cli(args):
+    """한국어 체크리스트 진단. 유료 모델 호출 없음. --online 은 Slack auth.test·Ollama 확인만 추가."""
+    from . import doctor
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    checks = await doctor.diagnose(Path.cwd(), dict(os.environ), online=args.online)
+    print(doctor.render(checks))
+    if not doctor.main_checks_summary(checks):
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -674,9 +805,13 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--archive", action="store_true", help="Slack 채널 로컬 아카이브(읽기 전용, 유료 호출 없음)")
     parser.add_argument("--out", default=None, help="아카이브 출력 폴더 (기본 ARCHIVE_DIR 또는 archive/slack)")
+    parser.add_argument("--doctor", action="store_true", help="한국어 체크리스트 진단 (유료 모델 호출 0회)")
+    parser.add_argument("--online", action="store_true", help="--doctor 에서 Slack auth.test·Ollama 도 확인")
     args = parser.parse_args()
     if args.archive:
         asyncio.run(archive_cli(args))
+    elif args.doctor:
+        asyncio.run(doctor_cli(args))
     else:
         asyncio.run(run(args))
 

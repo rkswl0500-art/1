@@ -45,8 +45,10 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: state.gpg
-          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: jarvis-v4-
+          key: jarvis-v6-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jarvis-v6-
+            jarvis-v4-
       - name: Restore checkpoint
         env:
           PASS: ${{ secrets.STATE_PASSWORD }}
@@ -57,6 +59,16 @@ jobs:
             printf '%s\n' "$PASS" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 -o saved.tar -d state.gpg
             tar xf saved.tar
             test -s state/processed.json && test -s state/budget.json || exit 1
+            if [ ! -f logs/token_usage.jsonl ]; then
+              # 최초 실행(사용량 0·미정산 없음)이면 빈 로그를 만들고, 사용 기록이 있는데
+              # 로그만 없는 경우는 유실로 보고 자동 초기화하지 않는다.
+              if python3 -c "import json,sys; d=json.load(open('state/budget.json')); sys.exit(0 if int(d.get('tokens',0))==0 and not d.get('pending') else 1)"; then
+                mkdir -p logs && : > logs/token_usage.jsonl
+              else
+                echo 'logs/token_usage.jsonl is missing while budget recorded usage — reconcile before resuming.'
+                exit 1
+              fi
+            fi
           elif test "$INIT" != true; then
             echo 'Restore the latest artifact before resuming.'
             exit 1
@@ -85,13 +97,19 @@ jobs:
         env:
           PASS: ${{ secrets.STATE_PASSWORD }}
         run: |
-          tar cf checkpoint.tar state/processed.json state/budget.json
+          mkdir -p state logs
+          files=""
+          for f in state/processed.json state/budget.json state/breaker.json logs/token_usage.jsonl state/*.bak; do
+            [ -f "$f" ] && files="$files $f"
+          done
+          test -n "$files" || exit 0
+          tar cf checkpoint.tar $files
           printf '%s\n' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o state.gpg checkpoint.tar
       - uses: actions/cache/save@v4
         if: always() && steps.save.outcome == 'success'
         with:
           path: state.gpg
-          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          key: jarvis-v6-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         if: always() && steps.save.outcome == 'success'
         with:

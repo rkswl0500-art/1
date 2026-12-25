@@ -377,6 +377,12 @@ def _update_index(out_root: Path, manifest: dict) -> Path:
     return index_path
 
 
+def free_plan_cutoff(now: datetime) -> str:
+    """무료 플랜 90일 경계의 Slack ts."""
+    now = now.astimezone(KST)
+    return f"{(now - timedelta(days=FREE_PLAN_HISTORY_DAYS)).timestamp():.6f}"
+
+
 def apply_free_plan_guard(oldest: str | None, now: datetime, free_plan: bool) -> tuple[str | None, dict | None]:
     """무료 플랜이면 OLDEST 를 90일 경계로 자른다. (적용값, 누락 기록) 을 돌려준다.
 
@@ -385,7 +391,7 @@ def apply_free_plan_guard(oldest: str | None, now: datetime, free_plan: bool) ->
     """
     if not free_plan:
         return oldest, None
-    cutoff_ts = f"{(now - timedelta(days=FREE_PLAN_HISTORY_DAYS)).timestamp():.6f}"
+    cutoff_ts = free_plan_cutoff(now)
     if not oldest or oldest == "0" or float(oldest) < float(cutoff_ts):
         return cutoff_ts, {
             "kind": "history",
@@ -422,7 +428,7 @@ async def export(
     if gap:
         missing.append(gap)
     # 무료 플랜 경계에 정확히 걸친 OLDEST 도 inclusive 로 요청한다 (그 타임스탬프를 포함).
-    cutoff_ts = f"{(now - timedelta(days=FREE_PLAN_HISTORY_DAYS)).timestamp():.6f}"
+    cutoff_ts = free_plan_cutoff(now)
     inclusive = bool(
         free_plan and applied_oldest and applied_oldest != "0" and float(applied_oldest) == float(cutoff_ts)
     )
