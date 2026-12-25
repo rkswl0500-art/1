@@ -1,0 +1,40 @@
+# jarvis-daemon v9 — 무료 VM/홈서버에서 PC 없이 24시간 돌리는 compose 구성.
+#
+# 준비:
+#   1) .env 를 채운다 (EXECUTION_MODE=cloud, SLACK_BOT_TOKEN, SLACK_CHANNEL, 무료 API 키 하나)
+#   2) mkdir -p state logs archive && sudo chown -R 10001:10001 state logs archive   # 컨테이너 사용자(uid 10001)가 쓸 수 있게
+#   3) docker compose up -d --build
+#   4) docker compose logs -f jarvis
+#
+# 주의: 로컬 PC 데몬과 이 컨테이너를 같은 계정·같은 채널로 동시에 켜지 마세요(게시가 두 번 나갈 수 있음).
+#       state 를 공유하지 않으면 state/lease.json 임대도 서로 보지 못합니다 — CLOUD.md 참고.
+
+services:
+  jarvis:
+    build: .
+    image: jarvis-daemon:v9
+    container_name: jarvis-daemon
+    restart: unless-stopped
+    command: ["--cloud"]
+    env_file:
+      - .env
+    environment:
+      EXECUTION_MODE: cloud
+      JARVIS_OWNER: compose
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./state:/app/state
+      - ./logs:/app/logs
+      - ./archive:/app/archive
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "jarvis-daemon", "--doctor"]
+      interval: 5m
+      timeout: 30s
+      retries: 3
+      start_period: 30s

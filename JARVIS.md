@@ -170,3 +170,11 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 3. `.\.venv\Scripts\python.exe -m debate.jarvis --doctor --online` 으로 체크리스트의 초록 [✓]를 확인한다.
 4. `.\.venv\Scripts\python.exe -m debate.jarvis --replay` 로 하루 시뮬레이션과 증거 리포트를 확인한다.
 5. `.\.venv\Scripts\python.exe -m debate.jarvis --once` 로 한 번 실행해 본다 — **이 명령은 실제로 Slack에 게시하고 시트에 쓴다.** .env를 채운 뒤에만 실행하고, 문제가 없으면 `.\scripts\register.ps1 -Mode Task` 로 자동 시작을 등록한다.
+
+## v9 무중단 운영 패키징 — 폴백 알림·배포 점검·임대
+
+- **알림 폴백(`src/debate/fallback.py`)** — Slack 게시가 실패하면 예외로 멈추지 않고 `logs/fallback/`에 보관한다: 사람이 읽는 일별 요약 `fallback-YYYY-MM-DD.md`, 실제로 보내지 않는 이메일 초안 `email-*.eml` + 페이로드 `email-*.json`(0600), 대기 큐 `queue.jsonl`, 상태 `state/fallback.json`. 게시 연속 실패 `FALLBACK_AFTER`(기본 2)회면 폴백 모드로 들어가 `FALLBACK_COOLDOWN_S`(기본 300초) 동안 Slack 호출을 쉬고, 쿨다운 뒤 probe 한 번이 성공하면 폴백 모드를 끄고 대기 큐를 순서대로 다시 전달한 뒤 `🛠 Slack 연결 복구 — 폴백 보관 알림 N건을 전달했습니다` 를 남긴다. 큐 항목은 재시도 횟수를 세어 `FALLBACK_MAX_RETRIES`(기본 5)를 넘으면 `dead` 로 표시하고, 연속 실패가 이어지면 `FALLBACK_ALERT_EVERY`(기본 10)회마다 경보를 남긴다. Slack 조회 실패는 따로 세어 `FALLBACK_AFTER`회 연속이면 경보하고, 조회 성공만으로 게시 폴백 모드는 풀지 않는다. 같은 (채널·스레드·본문) 알림은 큐에 중복으로 쌓지 않는다. 폴백으로 보관된 글은 게시 ts 가 없어 원장 동기화는 건너뛰고 `processed` 완료로 표시한다. `[상태]` 끝줄에 `알림 경로 · …` 가, `--doctor` 에 `Slack 폴백 상태` 가 나온다.
+- **배포 전 점검(`src/debate/preflight.py`)** — `jarvis-daemon --check-deploy [--deploy-mode cloud]` 또는 `deploy/preflight.sh` / `deploy/preflight.ps1` / `deploy/check-env.py`. 외부 호출 0회로 `.env` 필수 키(SLACK_BOT_TOKEN·SLACK_CHANNEL, cloud/hybrid 는 무료 API 키 ≥1)·선택 키·값 형식·예시/자리표시자 값·`.gitignore` 안전 목록·배포 파일 존재와 **하드코딩 시크릿 스캔**(찾은 값은 출력하지 않고 파일:줄·종류만)을 점검한다. 실패가 있으면 종료 코드 1.
+- **중복 실행 방지(`src/debate/lease.py`)** — 실행 시작 시 `state/lease.json` 에 주인(`JARVIS_OWNER` 또는 호스트:pid)과 heartbeat(ttl = INTERVAL×3)를 남기고, 다른 주인이 살아 있는 임대를 쥐고 있으면 이번 실행을 건너뛴다. 반복 실행은 매 주기 임대를 갱신하고, 끝나면 자기 임대만 지운다. state 폴더를 공유할 때만 서로 보이므로 로컬 PC와 클라우드 중 하나만 켠다(`CLOUD.md`).
+- **배포 파일** — `docker-compose.yml`(state/logs/archive 호스트 마운트, `--cloud`, restart, read_only, mem_limit, doctor 헬스체크), `Dockerfile`(`deploy/` 포함·`HEALTHCHECK --doctor`), `deploy/jarvis-cloud.yml`(Poll 전 `--check-deploy --deploy-mode cloud` 단계, `JARVIS_OWNER=cloud-<run_id>`, 체크포인트에 `state/fallback.json`·`state/lease.json`·`logs/fallback/*` 포함).
+- `.env.example` 에 `FALLBACK_AFTER`·`FALLBACK_COOLDOWN_S`·`FALLBACK_MAX_RETRIES`·`FALLBACK_ALERT_EVERY`·`FALLBACK_EMAIL_TO`·`JARVIS_OWNER` 를 추가했다.
