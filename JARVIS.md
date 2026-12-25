@@ -182,3 +182,23 @@ dobi 워크스페이스의 Slack Pro 체험은 2027-01-01에 끝나고 2027-01-0
 - **v9 리뷰 보강 2** — ① 불명 게시는 확인될 때만 재전송한다: `_reconcile()` 이 `found`(이력에서 같은 ID 발견→delivered) / `absent`(이력 조회 성공·없음→재전송) / `unknown`(이력 없음·조회 실패·스레드 답글은 최상위 이력으로 확인 불가)을 돌려주고, `unknown` 이면 **재전송하지 않고 ambiguous 로 둔다**(다음 틱에 다시 대조). 메시지 ID는 업무별 키(`Daemon.post(key=…)` — 잡 ts·digest 키·daily-cap 등)의 해시를 쓰고, 키가 없으면 uuid. 같은 내용/키가 이미 대기 중이면 새 항목을 만들지 않고 그 항목을 재사용하며, 그 호출이 성공하면 대기 항목도 delivered 로 정리한다. ② 원장 재시도: `_sync_pending_ledger()` 가 일회성 목록이 아니라 폴백 큐의 `delivered + ts` 항목과 `state.pending_ledger` 를 매 틱 대조하므로, 원장 동기화가 실패하거나 재시작해도 다음 틱에 다시 시도한다. ③ 운영 주체 전환: `--set-owner-mode` 는 `lease.switch_mode()` 로 임대 잠금을 잡고 **살아 있는 임대(실행 중 데몬)가 있으면 거부**한다. `JARVIS_ROLE`·`--set-owner-mode` 로 명시하지 않으면 owner-mode 를 추측으로 초기화하지 않고 종료 코드 2 로 안내하며, 실행 루프는 매 주기 `owner-mode.json` 을 다시 확인해 바뀌면 멈춘다. ④ 단가 미확인 모델 보류: `RATES` 에 없고 단가표(`config/pricing.yaml`, `PricingTable.lookup`)에도 0 으로 적히지 않은 원격 모델은 무료로 가정하지 않고 호출을 보류한다(`held_models`, 폴백 사유 `단가 미확인 모델 보류 → 규칙 필터`). `ALLOW_PAID_API=1` 이면 미상 단가를 0 으로 보고 허용. ⑤ preflight 에 `민감 파일 Git 추적` 검사 — 패턴과 무관하게 `.env`·`.env.*`·`state/`·`logs/`·`archive/`·`*.eml` 이 git 추적 중이면 실패.
 - **v9 리뷰 보강 3** — ① 같은 업무 키(또는 같은 내용)로 다시 `post()` 할 때 기존 항목이 `ambiguous` 면 바로 `_send` 하지 않고 `_reconcile()` 을 먼저 거친다(찾으면 delivered·그 ts 반환, unknown 이면 전송 없이 fallback 응답). ② `_reconcile()` 의 `absent` 판정을 엄격히: 실패 시각 이후만 보도록 `oldest` 를 주고, 조회 결과가 `limit`(200)개로 잘렸거나 `oldest` 를 쓸 수 없거나 이력에 metadata 가 하나도 없거나 스레드 답글이면 `unknown` → 재전송하지 않는다.
 - **v9 리뷰 보강 4 (최종 원칙)** — 게시 여부 불명(`ambiguous`)은 이력에서 같은 ID(metadata)로 **확인(found)될 때만** delivered 로 넘기고, 확인하지 못하면(unknown) ambiguous 로 유지하며 **자동 재전송하지 않는다**. 확정 실패로 큐에 쌓인 항목(`queued`)만 자동 재시도한다. 불명 항목의 재전송은 사람이 채널을 대조한 뒤 `jarvis-daemon --fallback-approve <id>` 로 승인해야 하며(요약 파일 `logs/fallback/fallback-YYYY-MM-DD.md` 에 항목 id 표시), 승인되면 다음 틱에 같은 메시지 ID(client_msg_id·metadata)로 다시 보낸다.
+
+## v10 — 출근 60분 전 통합 브리핑 & 통합 E2E 리플레이
+
+- **`src/debate/daily_digest.py`** — 매일 챙기는 세 가지를 한 통의 출근 60분 전 브리핑으로 조립한다(네트워크 0).
+  1. **3교대 근무**: 캘린더 스냅샷(이벤트 목록 JSON)을 `briefing.schedule()` 로 정규화(나이트 08:00 로깅 → 실제 20:00~익일 08:00, 최대 12시간). 다음 근무·출근까지 남은 시간·지금 근무 중 여부·앞으로 72시간 근무·출근 60분 창(`due`) 판정. 로깅 표기를 보정했으면 "로깅 08:00 → 실제 20:00 보정" 문구를 남긴다.
+  2. **카드 캐시백·고정비**: 입력 JSON 스냅샷(시트에서 뽑은 같은 모양의 JSON) 요약. 스키마는 `daily_digest.SAMPLE_CARDS` 참고 —
+     `{"as_of": ISO, "cards": [{"name","spend","target","rate","cap","cashback_so_far"}], "fixed_costs": [{"name","amount","due":"YYYY-MM-DD","autopay"}]}`.
+     카드별 진행률·남은 실적·예상 캐시백(min(spend×rate, cap))·받을 캐시백, 7일 안 고정비(3일 내 수동 납부는 ⚠), 합계. **실제 카드번호·이름 등 개인정보는 넣지 않는다.**
+     스키마가 어긋나면 `DigestInputError`(필드 경로 포함)로 멈춘다.
+  3. **API 한도·비용·결제 경고 + 보류 알림**: 예산 스냅샷 `{"day","tokens","limit_tokens","usd","limit_usd","paused"}` 의 50/80% 임계 경고, 호출 중지, 유료 허용(ALLOW_PAID_API) 주의, USD 사용 기록 안내 + 조용한 시간 보류 알림(v5) 건수·내용 + 폴백 알림 상태 한 줄.
+- **출력**: Markdown(`render_markdown`), 구조화 JSON, Slack Block Kit 호환 dict(`render_slack_blocks` → `{"text","blocks"}`: header + 경고 + 섹션별 section, 2800자 제한). 입력에서 온 이름·제목은 HTML 엔티티로 이스케이프.
+- **CLI**: `python -m debate.jarvis --digest --dry-run` (샘플 입력으로 출력만, 파일 안 씀) ·
+  `--digest --digest-calendar FILE --digest-cards FILE --digest-budget FILE [--out DIR]` → `digest.md` · `digest.json` · `digest.slack.json` (기본 `reports/digest-<날짜>`). 외부 호출 0.
+- **통합 E2E 리플레이**: `python -m debate.jarvis --replay-v10 [--out DIR]` → `replay_v10.run_replay_v10()`.
+  기존 24시간 리플레이(24항목)에 v8~v10 검증 15항목을 더해 **39/39** 를 확인하고 `replay-v10-report.md/json` 을 쓴다:
+  ① 아카이브 무결성 검증·변조 탐지·무료 플랜 점검표(전환 전 D-6·경계 2026-10-04·앱 10개 한도 / 전환 후 경고)
+  ② Slack 503 → 폴백 모드·로컬 요약·이메일 초안(발송 안 함) 2건 → 복구 후 전달 2건·복구 안내 / 시간 초과(불명)는 이력 대조로 재게시 없이 delivered
+  ③ preflight 정상 구성 실패 0 · 결함 구성(SHEET_ID 누락·하드코딩 토큰) 검출
+  ④ 19:00 나이트 출근 60분 전 통합 브리핑(08:00→20:00 보정, 샘플카드 82.4%·예상 캐시백 20,600원, 고정비 98,000원, 토큰 80% 돌파, 보류 2건, Slack Block 5개)
+  + v10 구간 외부 요청 0·유료 호출 0. 리포트 폴더에 `base-replay/`(기존 리플레이 리포트·아카이브)·`digest/`(브리핑 산출물)·`fallback-scenario/`·`ambiguous-scenario/`·`preflight/` 가 남는다.

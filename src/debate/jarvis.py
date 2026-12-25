@@ -1049,6 +1049,60 @@ async def replay_cli(args):
         raise SystemExit(1)
 
 
+async def replay_v10_cli(args):
+    """v10 통합 E2E — 기존 리플레이 + v8~v10 기능 검증 리포트."""
+    from . import replay_v10
+
+    report = await replay_v10.run_replay_v10(Path(args.out) if args.out else None)
+    print(replay_v10.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
+def digest_cli(args):
+    """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
+    from . import daily_digest
+
+    now = datetime.now(calendar.KST)
+    sample: list[str] = []
+    try:
+        if args.digest_calendar:
+            rows = daily_digest.load_json(args.digest_calendar)
+        else:
+            rows = daily_digest.sample_calendar(now)
+            sample.append("calendar")
+        if args.digest_cards:
+            cards = daily_digest.load_json(args.digest_cards)
+        else:
+            cards = daily_digest.SAMPLE_CARDS
+            sample.append("cards")
+        if args.digest_budget:
+            budget = daily_digest.load_json(args.digest_budget)
+        else:
+            budget = daily_digest.SAMPLE_BUDGET
+            sample.append("budget")
+    except daily_digest.DigestInputError as exc:
+        raise SystemExit(f"통합 브리핑 입력 오류: {exc}") from exc
+    deferred = daily_digest.SAMPLE_DEFERRED if not args.digest_cards and not args.digest_budget else None
+    if deferred:
+        sample.append("deferred")
+    try:
+        digest = daily_digest.build_digest(
+            now, calendar_rows=rows, cards_snapshot=cards, budget=budget, deferred=deferred,
+            fallback_status="폴백 없음", sample_sources=sample,
+        )
+    except daily_digest.DigestInputError as exc:
+        raise SystemExit(f"통합 브리핑 입력 오류: {exc}") from exc
+    print(daily_digest.render_markdown(digest))
+    blocks = daily_digest.render_slack_blocks(digest)
+    if not args.dry_run:
+        out = Path(args.out or f"reports/digest-{now:%Y-%m-%d}")
+        paths = daily_digest.write_outputs(digest, out)
+        print(f"저장: {paths['markdown']} · {paths['json']} · {paths['slack_blocks']}")
+    print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 외부 호출 0회")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -1071,7 +1125,20 @@ def main():
                         help="운영 주체 모드를 명시적으로 바꿉니다 (state/owner-mode.json). 반대 주체 실행은 거부됩니다")
     parser.add_argument("--fallback-approve", default=None, metavar="ID",
                         help="게시 여부 불명(ambiguous) 폴백 항목을 사람이 대조한 뒤 다시 보내도록 승인합니다")
+    parser.add_argument("--replay-v10", action="store_true",
+                        help="v10 통합 E2E 리플레이 — 24시간 리플레이 + 무료 전환·폴백·preflight·통합 브리핑 검증(외부 요청 0)")
+    parser.add_argument("--digest", action="store_true",
+                        help="출근 60분 전 통합 브리핑(3교대·카드·API 경고)을 로컬에서 조립해 출력(외부 호출 0)")
+    parser.add_argument("--digest-calendar", default=None, metavar="FILE",
+                        help="--digest 캘린더 스냅샷 JSON (없으면 샘플)")
+    parser.add_argument("--digest-cards", default=None, metavar="FILE",
+                        help="--digest 카드·고정비 스냅샷 JSON (없으면 샘플)")
+    parser.add_argument("--digest-budget", default=None, metavar="FILE",
+                        help="--digest 예산 스냅샷 JSON (없으면 샘플)")
     args = parser.parse_args()
+    if args.digest:
+        digest_cli(args)
+        return
     if args.fallback_approve:
         checker = fallback.FallbackNotifier(Demo(), Path.cwd(), os.environ)
         result = checker.approve(args.fallback_approve)
@@ -1104,6 +1171,8 @@ def main():
         asyncio.run(doctor_cli(args))
     elif args.replay:
         asyncio.run(replay_cli(args))
+    elif args.replay_v10:
+        asyncio.run(replay_v10_cli(args))
     else:
         asyncio.run(run(args))
 
