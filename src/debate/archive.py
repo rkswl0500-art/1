@@ -54,8 +54,8 @@ DEFAULT_MAX_SECONDS = 600.0
 #: 예: 20261226T023000+0900
 STAMP_FORMAT = "%Y%m%dT%H%M%S%z"
 
-#: Slack 메시지는 앞에 멘션이 붙을 수 있다(`<@U…|이름> [DOPI-REQ] …`). 태그는 줄 앞이나 멘션 뒤에 온다.
-_MENTION = r"(?:<@[^>\s]+>\s*)?"
+#: Slack 메시지는 앞에 멘션이 붙을 수 있다(`<@U…|이름> [DOPI-REQ] …`), 여러 명일 수도 있다.
+_MENTION = r"(?:<@[^>\s]+>\s*)*"
 SIGNAL_PATTERNS: dict[str, re.Pattern[str]] = {
     "dopi_req": re.compile(rf"^\s*{_MENTION}\[DOPI-REQ\]", re.M),
     "dopi_done": re.compile(rf"^\s*{_MENTION}\[DOPI-DONE\]", re.M),
@@ -184,7 +184,7 @@ async def _replies(
         if pages >= max_pages:
             missing.append({"kind": "thread", "ts": ts, "reason": "max_pages_reached", "pages": pages})
             break
-    collected.sort(key=lambda m: float(m["ts"]))
+    collected.sort(key=_sort_key)
     return collected
 
 
@@ -249,7 +249,7 @@ async def collect(
         if pages >= max_pages:
             missing.append({"kind": "history", "reason": "max_pages_reached", "pages": pages})
             break
-    collected.sort(key=lambda m: float(m["ts"]))
+    collected.sort(key=_sort_key)
     if duplicate_count:
         missing.append({"kind": "history", "reason": "duplicate_ts", "count": duplicate_count})
 
@@ -277,18 +277,76 @@ async def collect(
     }
 
 
+def _ts_value(value: Any) -> float | None:
+    """Slack ts 를 숫자로. 깨진 값·NaN·무한대는 None (정렬·계산을 멈추지 않는다)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _sort_key(item: dict) -> tuple[int, float]:
+    """ts 오름차순 정렬 키. 숫자가 아닌 ts 는 뒤로 보내고 원래 순서를 유지한다."""
+    number = _ts_value((item or {}).get("ts"))
+    return (0, number) if number is not None else (1, 0.0)
+
+
+def _minmax_ts(messages: list[dict]) -> tuple[str | None, str | None]:
+    """메시지들의 (가장 오래된 ts, 가장 새로운 ts). 숫자 ts 없는 메시지는 범위에서 뺀다."""
+    valid = [(v, m.get("ts")) for m in messages if (v := _ts_value((m or {}).get("ts"))) is not None]
+    if not valid:
+        return None, None
+    return min(valid, key=lambda x: x[0])[1], max(valid, key=lambda x: x[0])[1]
+
+
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_QUOTE = re.compile(r"^\s*>")
+
+
+def _signal_text(text: str | None) -> str:
+    """신호를 찾을 때만 보는 본문: 코드 블록(```/~~~) 안과 인용(>) 줄은 예시로 보고 뺀다.
+
+    메시지 원문은 그대로 남고(추출·보존), 신호로 세지 않는 것만 가린다.
+    """
+    kept: list[str] = []
+    fence: str | None = None
+    for line in (text or "").splitlines():
+        m = _FENCE.match(line)
+        if m:
+            mark = m.group(1)[0]
+            if fence is None:
+                fence = mark
+            elif fence == mark:
+                fence = None
+            continue
+        if fence is not None or _QUOTE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def extract_signals(messages: list[dict], threads: dict[str, list[dict]]) -> dict[str, list[dict]]:
-    """[DOPI-REQ]·[DOPI-DONE]·[안건]·[상태]·[TOKEN-LOG] 신호를 뽑는다."""
+    """[DOPI-REQ]·[DOPI-DONE]·[안건]·[상태]·[TOKEN-LOG] 신호 후보를 뽑는다.
+
+    이 결과는 '신호가 보인 메시지' 목록이다. 실제 업무 완료 판정은 pending_tasks가 따로 한다.
+    코드 블록·인용 줄은 예시로 보고 뺀다. 여러 명을 멘션한 뒤의 태그도 잡는다.
+    """
     signals: dict[str, list[dict]] = {k: [] for k in SIGNAL_PATTERNS}
     entries: list[tuple[dict, str | None]] = [(m, m.get("thread_ts")) for m in messages]
     for root, replies in threads.items():
-        entries.extend((r, r.get("thread_ts") or root) for r in replies)
+        entries.extend((r, r.get("thread_ts") or root) for r in replies if isinstance(r, dict))
     for m, thread_ts in entries:
+        if not isinstance(m, dict):
+            continue
         text = m.get("text") or ""
+        scannable = _signal_text(text)
         for kind, pattern in SIGNAL_PATTERNS.items():
-            if not pattern.search(text):
+            if not pattern.search(scannable):
                 continue
-            match = TASK_ID_RE.search(text)
+            match = TASK_ID_RE.search(scannable)
             signals[kind].append(
                 {
                     "ts": m.get("ts"),
@@ -299,22 +357,39 @@ def extract_signals(messages: list[dict], threads: dict[str, list[dict]]) -> dic
                 }
             )
     for items in signals.values():
-        items.sort(key=lambda s: float(s["ts"]))
+        items.sort(key=_sort_key)
     return signals
 
 
 def pending_tasks(signals: dict[str, list[dict]]) -> list[dict]:
-    """DOPI-REQ 가 있는데 DOPI-DONE 이 없는 업무를 골라낸다."""
+    """DOPI-REQ 가 있는데 그 뒤(같은 시각 포함)의 DOPI-DONE 이 없는 업무를 골라낸다.
+
+    같은 업무 ID 라도 요청보다 먼저 온 완료 신호는 이번 요청을 끝낸 것이 아니고,
+    시각을 비교할 수 없을 때는 완료로 단정하지 않고 미완료로 남긴다.
+    """
     reqs: dict[str, dict] = {}
-    for s in signals["dopi_req"]:
-        task = s.get("task_id") or f"ts:{s['ts']}"
-        reqs[task] = s
-    done = {s["task_id"] for s in signals["dopi_done"] if s.get("task_id")}
-    return [
-        {"task_id": task, "ts": s["ts"], "thread_ts": s.get("thread_ts"), "text": (s["text"] or "")[:400]}
-        for task, s in reqs.items()
-        if task not in done
-    ]
+    for s in signals.get("dopi_req") or []:
+        task = s.get("task_id") or f"ts:{s.get('ts')}"
+        current = reqs.get(task)
+        if current is None or _sort_key(s) >= _sort_key(current):
+            reqs[task] = s
+    done_by_task: dict[str, list[dict]] = {}
+    for s in signals.get("dopi_done") or []:
+        if s.get("task_id"):
+            done_by_task.setdefault(s["task_id"], []).append(s)
+    out = []
+    for task, req in reqs.items():
+        req_ts = _ts_value(req.get("ts"))
+        done = any(
+            req_ts is not None and (d_ts := _ts_value(d.get("ts"))) is not None and d_ts >= req_ts
+            for d in done_by_task.get(task, [])
+        )
+        if not done:
+            out.append(
+                {"task_id": task, "ts": req.get("ts"), "thread_ts": req.get("thread_ts"),
+                 "text": (req.get("text") or "")[:400]}
+            )
+    return out
 
 
 def _one_line(text: str | None, limit: int = 160) -> str:
@@ -377,7 +452,18 @@ def _fmt_ts(ts: Any) -> str:
 
 
 def _who(message: dict) -> str:
-    return str(message.get("username") or message.get("user") or ("봇" if message.get("bot_id") else "알 수 없음"))
+    return " ".join(str(message.get("username") or message.get("user") or ("봇" if message.get("bot_id") else "알 수 없음")).split())
+
+
+def _md_safe(line: str) -> str:
+    """대화록(Markdown)에 원문을 넣을 때 HTML 태그와 외부 이미지 문법을 무력화한다.
+
+    `<script>` 같은 HTML 이 그대로 렌더되지 않게 `<`·`>`·`&` 를 엔티티로 바꾸고,
+    `![alt](url)` 처럼 열기만 해도 외부 요청이 나가는 이미지 문법은 `!` 를 이스케이프한다.
+    원문 자체는 messages.json 에 그대로 남는다.
+    """
+    line = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"!\[", lambda _m: "\\![\u200b", line)
 
 
 def _transcript_block(message: dict, *, reply: bool = False) -> list[str]:
@@ -391,10 +477,10 @@ def _transcript_block(message: dict, *, reply: bool = False) -> list[str]:
         meta.append(f"thread {thread_ts}")
     if message.get("subtype"):
         meta.append(f"subtype {message['subtype']}")
-    out = [f"{level} {arrow}{stamp[11:]} · {_who(message)} · {', '.join(meta)}", ""]
+    out = [f"{level} {arrow}{_md_safe(stamp[11:])} · {_md_safe(_who(message))} · {_md_safe(', '.join(str(x) for x in meta))}", ""]
     text = (message.get("text") or "").rstrip()
     if text:
-        out += ["> " + line if line else ">" for line in text.splitlines()]
+        out += ["> " + _md_safe(line) if line else ">" for line in text.splitlines()]
     else:
         out.append("> _(본문 없음)_")
     files = message.get("files") or []
@@ -405,15 +491,17 @@ def _transcript_block(message: dict, *, reply: bool = False) -> list[str]:
                 continue
             size = f.get("size")
             size_text = f"{size:,} bytes" if isinstance(size, int) else "크기 미상"
-            out.append(f"- 첨부: `{f.get('name') or f.get('id') or '?'}` ({size_text}{', ' + str(f['mimetype']) if f.get('mimetype') else ''})")
+            name = _md_safe(" ".join(str(f.get('name') or f.get('id') or '?').split())).replace("`", "'")
+            fmt = _md_safe(str(f["mimetype"])) if f.get("mimetype") else ""
+            out.append(f"- 첨부: `{name}` ({size_text}{', ' + fmt if fmt else ''})")
     out.append("")
     return out
 
 
 def render_transcript(doc: dict) -> str:
     """아카이브 문서를 사람이 읽는 대화록 Markdown 으로. 최상위 메시지를 날짜별로 묶고
-    스레드 답글은 부모 바로 아래에 붙인다."""
-    counts = doc.get("counts") or {}
+    스레드 답글은 부모 바로 아래에 붙인다. 깨진 ts·빈 본문·이상한 자료형에도 중단되지 않는다."""
+    counts = doc.get("counts") if isinstance(doc.get("counts"), dict) else {}
     lines = [
         f"# Slack 대화록 — {doc.get('channel', '?')} ({doc.get('team', '?')})",
         "",
@@ -422,8 +510,13 @@ def render_transcript(doc: dict) -> str:
         f"답글 {counts.get('replies', 0)}건 · 신호 {counts.get('signals', 0)}건",
         "",
     ]
-    messages = doc.get("messages") or []
-    threads = doc.get("threads") or {}
+    raw_messages = doc.get("messages") or []
+    messages = [m for m in raw_messages if isinstance(m, dict)] if isinstance(raw_messages, list) else []
+    raw_threads = doc.get("threads") if isinstance(doc.get("threads"), dict) else {}
+    threads: dict[str, list[dict]] = {}
+    for key, replies in raw_threads.items():
+        if isinstance(replies, list):
+            threads[str(key)] = [r for r in replies if isinstance(r, dict)]
     if not messages:
         lines.append("_메시지 없음_")
         lines.append("")
@@ -433,14 +526,14 @@ def render_transcript(doc: dict) -> str:
     parents = {m.get("ts") for m in messages}
     for ts, replies in threads.items():
         if ts not in parents:
-            orphans.extend(replies or [])
-    for m in sorted(messages + orphans, key=lambda x: float(x.get("ts") or 0)):
+            orphans.extend(replies)
+    for m in sorted(messages + orphans, key=_sort_key):
         this_day = _fmt_ts(m.get("ts"))[:10]
         if this_day != day:
             day = this_day
-            lines += [f"## {day}", ""]
+            lines += [f"## {this_day}", ""]
         lines += _transcript_block(m)
-        for r in sorted(threads.get(m.get("ts"), []) or [], key=lambda x: float(x.get("ts") or 0)):
+        for r in sorted(threads.get(m.get("ts"), []), key=_sort_key):
             lines += _transcript_block(r, reply=True)
     if not lines[-1]:
         lines.pop()
@@ -476,14 +569,18 @@ def _update_index(out_root: Path, manifest: dict) -> Path:
 def _verify_one(folder: Path) -> dict:
     """아카이브 폴더 하나(manifest.json 이 있는 폴더)를 검증한다.
 
-    파일별 SHA-256·바이트 크기, 필수 파일, manifest counts 와 messages.json 의 실제 건수,
-    archive_id 일치를 본다. problems 가 비어야 ok.
+    파일별 SHA-256·바이트 크기, 필수 파일, 매니페스트/문서의 JSON 구조와 스키마 버전,
+    archive_id, counts 와 messages.json 의 실제 건수 일치를 본다.
+    해시(무결성)와 수집 완전성(complete)은 따로 표시한다 — problems 가 비어야 ok.
     """
     problems: list[str] = []
     warnings: list[str] = []
-    result = {"dir": str(folder), "archive_id": None, "ok": False, "checked_files": 0,
-              "problems": problems, "warnings": warnings}
+    result = {"dir": str(folder), "archive_id": None, "ok": False, "complete": None,
+              "checked_files": 0, "problems": problems, "warnings": warnings}
     manifest_path = folder / "manifest.json"
+    if manifest_path.is_symlink():
+        problems.append("manifest.json 이 심볼릭 링크입니다")
+        return result
     if not manifest_path.is_file():
         problems.append("manifest.json 이 없습니다")
         return result
@@ -495,33 +592,65 @@ def _verify_one(folder: Path) -> dict:
     if not isinstance(manifest, dict):
         problems.append("manifest.json 이 JSON 객체가 아닙니다")
         return result
-    result["archive_id"] = manifest.get("archive_id")
+
+    schema = manifest.get("schema_version")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema < 1:
+        problems.append("manifest.json schema_version 이 1 이상의 정수가 아닙니다")
+        schema = None
+    archive_id = manifest.get("archive_id")
+    if not isinstance(archive_id, str) or not archive_id:
+        problems.append("manifest.json archive_id 가 없습니다")
+    result["archive_id"] = archive_id if isinstance(archive_id, str) else None
+    if not isinstance(manifest.get("channel"), str) or not manifest.get("channel"):
+        problems.append("manifest.json channel 이 없습니다")
+    if not isinstance(manifest.get("created_at"), str) or not manifest.get("created_at"):
+        problems.append("manifest.json created_at 이 없습니다")
+    complete = manifest.get("complete")
+    if not isinstance(complete, bool):
+        problems.append("manifest.json complete 가 true/false 가 아닙니다")
+        complete = None
+    result["complete"] = complete
+    counts = manifest.get("counts")
+    if not isinstance(counts, dict):
+        problems.append("manifest.json counts 가 객체가 아닙니다")
+        counts = None
+
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
         problems.append("manifest.json 에 files 객체가 없습니다")
         files = {}
-    schema = manifest.get("schema_version")
-    required = REQUIRED_FILES if isinstance(schema, int) and schema >= 2 else REQUIRED_FILES[:2]
+    required = REQUIRED_FILES if schema is not None and schema >= 2 else REQUIRED_FILES[:2]
     for name in required:
         if name not in files:
             problems.append(f"manifest.json 의 files 에 {name} 가 없습니다")
     for name, meta in files.items():
+        if not isinstance(name, str) or Path(name).name != name or name in {".", "..", ""}:
+            problems.append(f"manifest files[{name!r}] 경로가 폴더 밖을 가리킵니다")
+            continue
         if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
             problems.append(f"manifest files[{name}] 형식이 올바르지 않습니다")
             continue
-        if Path(name).name != name or name in {".", ".."}:
-            problems.append(f"manifest files[{name}] 경로가 폴더 밖을 가리킵니다")
+        expected_sha = meta["sha256"].lower()
+        if len(expected_sha) != 64 or any(ch not in "0123456789abcdef" for ch in expected_sha):
+            problems.append(f"manifest files[{name}] sha256 형식이 올바르지 않습니다")
+            continue
+        expected_bytes = meta.get("bytes")
+        if not isinstance(expected_bytes, int) or isinstance(expected_bytes, bool) or expected_bytes < 0:
+            problems.append(f"manifest files[{name}] 에 bytes 정수가 없습니다")
             continue
         fpath = folder / name
+        if fpath.is_symlink():
+            problems.append(f"심볼릭 링크는 검증하지 않습니다: {name}")
+            continue
         if not fpath.is_file():
             problems.append(f"누락된 파일: {name}")
             continue
         size = fpath.stat().st_size
-        if "bytes" in meta and size != meta["bytes"]:
-            problems.append(f"크기 불일치: {name} (기대 {meta['bytes']} · 실제 {size})")
+        if size != expected_bytes:
+            problems.append(f"크기 불일치: {name} (기대 {expected_bytes} · 실제 {size})")
         digest = sha256_file(fpath)
-        if digest != meta["sha256"]:
-            problems.append(f"SHA-256 불일치: {name} (기대 {meta['sha256'][:12]}… · 실제 {digest[:12]}…)")
+        if digest != expected_sha:
+            problems.append(f"SHA-256 불일치: {name} (기대 {expected_sha[:12]}… · 실제 {digest[:12]}…)")
         result["checked_files"] += 1
     extras = sorted(
         p.name for p in folder.iterdir()
@@ -532,64 +661,96 @@ def _verify_one(folder: Path) -> dict:
 
     doc = None
     msg_path = folder / "messages.json"
-    if msg_path.is_file():
+    if msg_path.is_file() and not msg_path.is_symlink():
         try:
             doc = json.loads(msg_path.read_text(encoding="utf8"))
         except (OSError, ValueError) as exc:
             problems.append(f"messages.json 을 읽지 못했습니다: {type(exc).__name__}")
-    if isinstance(doc, dict):
-        threads = doc.get("threads") if isinstance(doc.get("threads"), dict) else {}
-        signals = doc.get("signals") if isinstance(doc.get("signals"), dict) else {}
-        actual = {
-            "messages": len(doc.get("messages") or []),
-            "threads": len(threads),
-            "replies": sum(len(v) for v in threads.values() if isinstance(v, list)),
-            "signals": sum(len(v) for v in signals.values() if isinstance(v, list)),
-            "pending_tasks": len(doc.get("pending_tasks") or []),
-        }
-        expected = manifest.get("counts")
-        if expected != actual:
-            problems.append(f"건수 불일치: manifest {expected} · messages.json {actual}")
-        if doc.get("archive_id") != manifest.get("archive_id"):
-            problems.append("archive_id 불일치: manifest 와 messages.json")
-    if manifest.get("complete") is False:
+    if msg_path.is_file() and doc is None and not any("messages.json" in p for p in problems):
+        problems.append("messages.json 을 읽지 못했습니다")
+    if doc is not None or msg_path.is_file():
+        if not isinstance(doc, dict):
+            problems.append("messages.json 구조 오류: 최상위가 JSON 객체가 아닙니다")
+        else:
+            doc_schema = doc.get("schema_version")
+            if not isinstance(doc_schema, int) or isinstance(doc_schema, bool) or doc_schema < 1:
+                problems.append("messages.json schema_version 이 없거나 정수가 아닙니다")
+            elif schema is not None and doc_schema != schema:
+                problems.append(f"schema_version 불일치: manifest {schema} · messages.json {doc_schema}")
+            if doc.get("archive_id") != archive_id:
+                problems.append("archive_id 불일치: manifest 와 messages.json")
+            types_ok = True
+            for key, typ in (("messages", list), ("threads", dict), ("signals", dict),
+                             ("pending_tasks", list), ("counts", dict)):
+                if not isinstance(doc.get(key), typ):
+                    problems.append(f"messages.json {key} 누락 또는 형식 오류")
+                    types_ok = False
+            if types_ok:
+                threads = doc["threads"]
+                signals = doc["signals"]
+                if not all(isinstance(v, list) for v in threads.values()):
+                    problems.append("messages.json threads 값이 목록이 아닙니다")
+                    types_ok = False
+                if not all(isinstance(v, list) for v in signals.values()):
+                    problems.append("messages.json signals 값이 목록이 아닙니다")
+                    types_ok = False
+            if types_ok:
+                actual = {
+                    "messages": len(doc["messages"]),
+                    "threads": len(doc["threads"]),
+                    "replies": sum(len(v) for v in doc["threads"].values()),
+                    "signals": sum(len(v) for v in doc["signals"].values()),
+                    "pending_tasks": len(doc["pending_tasks"]),
+                }
+                if doc["counts"] != actual:
+                    problems.append(f"messages.json counts 가 실제 건수와 다릅니다: {doc['counts']} · {actual}")
+                if counts is not None and counts != actual:
+                    problems.append(f"건수 불일치: manifest {counts} · messages.json {actual}")
+    if complete is False:
         warnings.append("수집이 완료되지 않은 아카이브입니다 (complete=false) — missing_ranges 확인")
     result["ok"] = not problems
     return result
 
 
-def _resolve_run_dir(root: Path, run: dict) -> Path | None:
-    """index.json 의 run 항목 → 실제 폴더. 루트 안에서 archive_id 로 먼저 찾고, 없으면 기록된 dir 를 본다.
+def _inside_root(path: Path, root: Path) -> bool:
+    """path 가 root 안에 있는가 (심볼릭 링크는 해석한 뒤 비교)."""
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
-    다른 PC 로 복사한 아카이브나 다른 경로에 같은 이름으로 복원한 경우에도 루트 안의
-    사본을 검증하도록, 루트 밖의 오래된 절대경로를 그대로 믿지 않는다.
+
+def _resolve_run_dir(root: Path, archive_id: str) -> Path | None:
+    """index.json 의 archive_id → 실제 폴더. 루트 안의 같은 archive_id 폴더만 인정한다.
+
+    기록된 절대경로(dir)는 다른 PC 경로·조작된 경로일 수 있으므로 쓰지 않는다.
     """
-    archive_id = run.get("archive_id")
-    if isinstance(archive_id, str) and archive_id:
-        for mp in sorted(root.rglob("manifest.json")):
-            try:
-                manifest = json.loads(mp.read_text(encoding="utf8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(manifest, dict) and manifest.get("archive_id") == archive_id:
-                return mp.parent
-    raw = run.get("dir")
-    if isinstance(raw, str) and raw:
-        candidate = Path(raw)
-        if candidate.is_dir() and (candidate / "manifest.json").is_file():
-            return candidate
+    if not isinstance(archive_id, str) or not archive_id:
+        return None
+    for mp in sorted(root.rglob("manifest.json")):
+        folder = mp.parent
+        if mp.is_symlink() or not _inside_root(folder, root):
+            continue
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(manifest, dict) and manifest.get("archive_id") == archive_id:
+            return folder
     return None
 
 
 def verify_archive(path: Path | str) -> dict:
     """아카이브 폴더(manifest.json 포함) 또는 루트(index.json 포함)를 검증한다.
 
-    돌려주는 값: ok, path, archives, files_checked, problems, warnings, results.
-    index.json 이 있으면 모든 run 의 manifest_sha256 도 대조하고, index 에 없는
-    아카이브 폴더는 경고로 남긴다.
+    돌려주는 값: ok(무결성), complete(수집 완전성 — 별도), path, archives, files_checked,
+    problems, warnings, results.
+    루트는 index.json 이 반드시 있어야 하고, index 의 모든 run 을 루트 안에서 archive_id 로
+    찾아 manifest_sha256·구조·건수까지 대조한다. index 에 없는 폴더는 경고로 남긴다.
     """
     p = Path(path).expanduser()
-    report: dict = {"ok": False, "path": str(p), "archives": 0, "files_checked": 0,
+    report: dict = {"ok": False, "complete": None, "path": str(p), "archives": 0, "files_checked": 0,
                     "problems": [], "warnings": [], "results": []}
     if not p.exists():
         report["problems"].append(f"경로가 없습니다: {p}")
@@ -603,64 +764,92 @@ def verify_archive(path: Path | str) -> dict:
         problems.extend(f"{one['dir']}: {msg}" for msg in one["problems"])
         warnings.extend(f"{one['dir']}: {msg}" for msg in one["warnings"])
 
+    def finish() -> dict:
+        report["archives"] = len(results)
+        report["files_checked"] = sum(r.get("checked_files", 0) for r in results)
+        flags = [r.get("complete") for r in results]
+        report["complete"] = all(flag is True for flag in flags) if results else None
+        report["ok"] = not problems and bool(results)
+        return report
+
     if p.is_file():
         problems.append("폴더 경로가 아닙니다")
-        return report
-    if (p / "manifest.json").is_file():
+        return finish()
+    if (p / "manifest.json").exists() or (p / "manifest.json").is_symlink():
         add(_verify_one(p))
-    else:
-        index_path = p / "index.json"
-        index = None
-        if index_path.is_file():
-            try:
-                index = json.loads(index_path.read_text(encoding="utf8"))
-            except (OSError, ValueError) as exc:
-                problems.append(f"index.json 을 읽지 못했습니다: {type(exc).__name__}")
-            if index is not None and (not isinstance(index, dict) or not isinstance(index.get("runs"), list)):
-                problems.append("index.json 형식이 올바르지 않습니다")
-                index = None
-        if index is not None and index.get("runs"):
-            listed: set[Path] = set()
-            for run in index["runs"]:
-                if not isinstance(run, dict):
-                    problems.append("index.json runs 항목이 객체가 아닙니다")
-                    continue
-                folder = _resolve_run_dir(p, run)
-                if folder is None:
-                    problems.append(f"index 의 run 을 찾지 못했습니다: {run.get('archive_id')} ({run.get('dir')})")
-                    continue
-                one = _verify_one(folder)
-                expected_hash = run.get("manifest_sha256")
-                mpath = folder / "manifest.json"
-                if isinstance(expected_hash, str) and mpath.is_file() and sha256_file(mpath) != expected_hash:
-                    one["problems"].append("manifest_sha256 이 index 기록과 다릅니다 (manifest.json 변조 의심)")
-                    one["ok"] = False
-                add(one)
-                listed.add(folder.resolve())
-            for mp in sorted(p.rglob("manifest.json")):
-                if mp.parent.resolve() not in listed:
-                    warnings.append(f"index 에 없는 아카이브 폴더: {mp.parent}")
-        elif index is not None:
-            problems.append("index.json 에 아카이브 run 이 없습니다")
-        else:
-            found = sorted(mp.parent for mp in p.rglob("manifest.json"))
-            if not found:
-                problems.append("manifest.json 또는 index.json 이 없습니다")
-            for folder in found:
-                add(_verify_one(folder))
-    report["archives"] = len(results)
-    report["files_checked"] = sum(r.get("checked_files", 0) for r in results)
-    report["ok"] = not problems and bool(results)
-    return report
+        return finish()
+
+    index_path = p / "index.json"
+    if not index_path.exists() and not index_path.is_symlink():
+        problems.append("manifest.json 또는 index.json 이 없습니다 (루트 검증에는 index.json 이 필요합니다)")
+        return finish()
+    if index_path.is_symlink() and not _inside_root(index_path, p):
+        problems.append("index.json 이 루트 밖을 가리키는 심볼릭 링크입니다")
+        return finish()
+    try:
+        index = json.loads(index_path.read_text(encoding="utf8"))
+    except (OSError, ValueError) as exc:
+        problems.append(f"index.json 을 읽지 못했습니다: {type(exc).__name__}")
+        return finish()
+    if not isinstance(index, dict):
+        problems.append("index.json 이 JSON 객체가 아닙니다")
+        return finish()
+    schema = index.get("schema_version")
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema < 1:
+        problems.append("index.json schema_version 이 1 이상의 정수가 아닙니다")
+    runs = index.get("runs")
+    if not isinstance(runs, list) or not runs:
+        problems.append("index.json 에 아카이브 run 이 없습니다")
+        return finish()
+
+    seen_ids: set[str] = set()
+    listed: set[Path] = set()
+    for run in runs:
+        if not isinstance(run, dict):
+            problems.append("index.json runs 항목이 객체가 아닙니다")
+            continue
+        archive_id = run.get("archive_id")
+        if not isinstance(archive_id, str) or not archive_id:
+            problems.append("index.json run 에 archive_id 가 없습니다")
+            continue
+        if archive_id in seen_ids:
+            problems.append(f"index.json 에 중복 archive_id: {archive_id}")
+            continue
+        seen_ids.add(archive_id)
+        folder = _resolve_run_dir(p, archive_id)
+        if folder is None:
+            problems.append(f"index 의 아카이브 폴더를 루트 안에서 찾지 못했습니다: {archive_id}")
+            continue
+        one = _verify_one(folder)
+        if one.get("archive_id") != archive_id:
+            one["problems"].append(
+                f"index archive_id({archive_id}) 와 manifest archive_id({one.get('archive_id')}) 가 다릅니다"
+            )
+            one["ok"] = False
+        expected_hash = run.get("manifest_sha256")
+        mpath = folder / "manifest.json"
+        if not isinstance(expected_hash, str) or not expected_hash:
+            one["problems"].append("index.json 에 manifest_sha256 이 없습니다")
+            one["ok"] = False
+        elif mpath.is_file() and sha256_file(mpath) != expected_hash:
+            one["problems"].append("manifest_sha256 이 index 기록과 다릅니다 (manifest.json 변조 의심)")
+            one["ok"] = False
+        add(one)
+        listed.add(folder.resolve())
+    for mp in sorted(p.rglob("manifest.json")):
+        if mp.parent.resolve() not in listed:
+            warnings.append(f"index 에 없는 아카이브 폴더: {mp.parent}")
+    return finish()
 
 
 def render_verify(report: dict) -> str:
-    """--verify-archive 결과를 사람이 읽는 문장으로."""
+    """--verify-archive 결과를 사람이 읽는 문장으로. 무결성과 수집 완전성을 나눠 보여준다."""
     lines = [f"아카이브 무결성 검증: {report['path']}"]
     lines.append(f"  아카이브 {report['archives']}개 · 파일 {report['files_checked']}개 SHA-256 대조")
     for one in report["results"]:
         mark = "✓" if one["ok"] else "✗"
-        lines.append(f"  [{mark}] {one.get('archive_id') or Path(one['dir']).name} — {one['dir']}")
+        complete = {True: "complete", False: "미완료", None: "?"}[one.get("complete")]
+        lines.append(f"  [{mark}] {one.get('archive_id') or Path(one['dir']).name} ({complete}) — {one['dir']}")
     if report["problems"]:
         lines.append(f"문제 {len(report['problems'])}건:")
         for msg in report["problems"]:
@@ -669,7 +858,11 @@ def render_verify(report: dict) -> str:
         lines.append(f"주의 {len(report['warnings'])}건:")
         for msg in report["warnings"]:
             lines.append(f"  - {msg}")
-    lines.append("결과: " + ("통과 — 파일 해시·건수가 매니페스트와 일치합니다" if report["ok"] else "실패 — 문제를 해결하기 전에는 이 아카이브를 믿지 마세요"))
+    lines.append("결과: " + ("통과 — 파일 해시·구조·건수가 매니페스트와 일치합니다" if report["ok"]
+                             else "실패 — 문제를 해결하기 전에는 이 아카이브를 믿지 마세요"))
+    if report["ok"]:
+        lines.append("수집 완전성: " + ("모두 complete=true" if report.get("complete") else
+                                        "일부 complete=false — 누락 구간이 있는 아카이브가 있습니다(무결성과 별개)"))
     return "\n".join(lines)
 
 
@@ -712,6 +905,19 @@ def _parse_day(value: str | None, name: str) -> datetime | None:
     return day.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _parse_dt(value: Any) -> datetime | None:
+    """ISO 시각 문자열 → KST aware datetime. tz 없는 값은 KST 로 본다. 깨진 값은 None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
 def free_plan_report(
     now: datetime,
     *,
@@ -723,7 +929,8 @@ def free_plan_report(
 ) -> dict:
     """Slack 무료 플랜 전환(90일 이력·앱 10개) 점검 결과. 경고 목록과 체크리스트를 만든다.
 
-    transition: 무료 플랜으로 바뀌는 날(YYYY-MM-DD 또는 datetime, 기본 00:00 KST).
+    transition: 무료 플랜으로 바뀌는 시각(YYYY-MM-DD 또는 datetime). 날짜만 주면 그날 00:00 KST 부터
+    무료 플랜이므로 now 가 그 시각 이상이면 이미 전환된 것으로 본다.
     90일 경계 = transition - 90일. 그 시각 이전 메시지·파일은 전환 후 Slack 앱에서 열람 제한.
     """
     now = now.astimezone(KST)
@@ -734,21 +941,23 @@ def free_plan_report(
         tr = tr.astimezone(KST)
     boundary = (tr - timedelta(days=FREE_PLAN_HISTORY_DAYS)) if tr else None
     days_left = None
+    transitioned = None
     if tr is not None:
+        transitioned = now >= tr
         days_left = (tr.date() - now.date()).days
-        if days_left < 0:
+        if transitioned:
+            days_left = min(days_left, 0)
             warnings.append(
-                f"이미 무료 플랜으로 전환된 날({tr.date().isoformat()})이 지났습니다 — "
+                f"이미 무료 플랜으로 전환된 시점입니다(전환일 {tr.date().isoformat()} 00:00 KST) — "
                 f"90일 경계({boundary.date().isoformat()}) 이전 대화는 Slack 앱에서 더 이상 볼 수 없고 로컬 아카이브에만 남습니다."
             )
-        elif days_left == 0:
-            warnings.append("오늘이 무료 플랜 전환일입니다 — 남은 시간 안에 마지막 --archive 를 실행하세요.")
         elif days_left <= 3:
             warnings.append(f"전환까지 {days_left}일 남았습니다 — 전환 전 마지막 --archive 를 실행하세요.")
+        status = "전환됨" if transitioned else f"D-{days_left}"
         checks.append({
             "name": "90일 경계",
-            "ok": days_left > 0,
-            "detail": f"전환 {tr.date().isoformat()} (D-{days_left}) · 이 시각 이전 메시지가 잠김: {boundary.date().isoformat()} 00:00 KST 부터",
+            "ok": not transitioned,
+            "detail": f"전환 {tr.date().isoformat()} ({status}) · 이 시각 이전 메시지가 잠김: {boundary.date().isoformat()} 00:00 KST 부터",
         })
     else:
         warnings.append("무료 플랜 전환일이 지정되지 않았습니다 — .env 의 SLACK_FREE_PLAN_DATE(YYYY-MM-DD)로 적어 주세요.")
@@ -766,15 +975,21 @@ def free_plan_report(
         checks.append({"name": "아카이브 수집", "ok": bool(manifest.get("complete")), "detail": detail})
         if not manifest.get("complete"):
             warnings.append("아카이브 수집이 완료되지 않았습니다(complete=false) — 누락 구간을 확인하고 다시 실행하세요.")
-        if boundary is not None and oldest and float(oldest) < boundary.timestamp():
+        if boundary is not None and oldest and (_ov := _ts_value(oldest)) is not None and _ov < boundary.timestamp():
             warnings.append(
                 f"가장 오래된 메시지({oldest_day})는 이미 90일 경계({boundary.date().isoformat()}) 이전입니다 — "
                 "전환 후 Slack 에서는 안 보이고 이 로컬 아카이브에만 남습니다."
             )
-        if boundary is not None and newest and float(newest) < boundary.timestamp():
+        if boundary is not None and newest and (_nv := _ts_value(newest)) is not None and _nv < boundary.timestamp():
             warnings.append(f"가장 최근 메시지({newest_day})도 90일 경계 이전입니다 — 최신 메시지가 빠졌을 수 있으니 다시 실행하세요.")
-        if newest and (now - datetime.fromtimestamp(float(newest), KST)).total_seconds() > 86400:
-            warnings.append(f"최신 수집 시각({newest_day})이 하루 넘게 지났습니다 — 전환 전에 다시 --archive 하세요.")
+        # 백업 최신성은 메시지 시각이 아니라 백업을 만든 시각(created_at)으로 판단한다.
+        created = _parse_dt(manifest.get("created_at"))
+        if created is None:
+            warnings.append("manifest 에 created_at 이 없어 백업 최신성을 확인하지 못했습니다.")
+        elif now - created > timedelta(days=1):
+            warnings.append(
+                f"마지막 백업이 하루 넘게 지났습니다(created_at {created:%Y-%m-%d %H:%M}) — 전환 전에 다시 --archive 하세요."
+            )
         if manifest.get("channel") and manifest["channel"] not in channels:
             channels.append(manifest["channel"])
 
@@ -784,8 +999,12 @@ def free_plan_report(
         archived_n = len(set(channels))
         ok = archived_n >= channel_count or channel_count == 0
         if not ok:
-            warnings.append(f"아카이브하지 않은 채널이 {channel_count - archived_n}개 있습니다 — 90일 이전 대화가 잠기기 전에 --archive 로 각 채널을 남기세요.")
-        checks.append({"name": "채널 수", "ok": ok, "detail": f"채널 {channel_count}개 중 아카이브한 채널 {archived_n}개"})
+            warnings.append(
+                f"검증되고 complete=true 인 아카이브가 덮은 채널이 {archived_n}개뿐입니다(대상 {channel_count}개) — "
+                "빠진 채널은 90일 이전 대화가 잠기기 전에 --archive 로 남기세요."
+            )
+        checks.append({"name": "채널 수", "ok": ok,
+                       "detail": f"채널 {channel_count}개 중 검증된 아카이브 채널 {archived_n}개"})
     else:
         checks.append({"name": "채널 수", "ok": None, "detail": "미지정 — SLACK_CHANNEL_COUNT(아카이브할 채널 수)로 적으면 누락 채널을 경고합니다"})
         warnings.append("채널 수가 지정되지 않았습니다 — SLACK_CHANNEL_COUNT 로 아카이브할 채널 수를 적어 주세요 (체크리스트 템플릿).")
@@ -793,12 +1012,20 @@ def free_plan_report(
     if app_count is not None:
         if app_count < 0:
             raise ValueError("SLACK_APP_COUNT")
-        ok = app_count < FREE_PLAN_APP_LIMIT
-        if app_count >= FREE_PLAN_APP_LIMIT:
-            warnings.append(f"연동 앱이 {app_count}개로 무료 플랜 한도({FREE_PLAN_APP_LIMIT}개)에 닿았습니다 — 넘으면 새 앱을 설치할 수 없습니다.")
-        elif app_count >= FREE_PLAN_APP_LIMIT - 2:
-            warnings.append(f"연동 앱이 {app_count}개로 한도({FREE_PLAN_APP_LIMIT}개)에 가깝습니다 — 쓰지 않는 앱을 정리하세요.")
-        checks.append({"name": "연동 앱 수", "ok": ok, "detail": f"연동 앱 {app_count} / {FREE_PLAN_APP_LIMIT}"})
+        if app_count > FREE_PLAN_APP_LIMIT:
+            ok = False
+            detail = f"연동 앱 {app_count} / {FREE_PLAN_APP_LIMIT} — 한도 초과"
+            warnings.append(f"연동 앱이 {app_count}개로 무료 플랜 한도({FREE_PLAN_APP_LIMIT}개)를 넘었습니다 — 무료 플랜에서 초과분을 정리해야 합니다.")
+        elif app_count == FREE_PLAN_APP_LIMIT:
+            ok = True
+            detail = f"연동 앱 {app_count} / {FREE_PLAN_APP_LIMIT} — 한도 내, 새 앱은 추가 설치 불가"
+            warnings.append(f"연동 앱이 한도({FREE_PLAN_APP_LIMIT}개)에 닿았습니다 — 한도 안이지만 새 앱은 더 설치할 수 없습니다.")
+        else:
+            ok = True
+            detail = f"연동 앱 {app_count} / {FREE_PLAN_APP_LIMIT} — 한도 준수"
+            if app_count >= FREE_PLAN_APP_LIMIT - 2:
+                warnings.append(f"연동 앱이 {app_count}개로 한도({FREE_PLAN_APP_LIMIT}개)에 가깝습니다 — 쓰지 않는 앱을 정리하세요.")
+        checks.append({"name": "연동 앱 수", "ok": ok, "detail": detail})
     else:
         checks.append({"name": "연동 앱 수", "ok": None, "detail": f"미지정 — Slack 관리 → 앱에서 세어 SLACK_APP_COUNT 로 적으세요 (한도 {FREE_PLAN_APP_LIMIT}개)"})
         warnings.append(f"연동 앱 수가 지정되지 않았습니다 — SLACK_APP_COUNT 로 세어 적어 주세요 (무료 플랜 한도 {FREE_PLAN_APP_LIMIT}개).")
@@ -806,6 +1033,7 @@ def free_plan_report(
     return {
         "generated_at": now.isoformat(),
         "transition": tr.isoformat() if tr else None,
+        "transitioned": transitioned,
         "days_left": days_left,
         "boundary": boundary.isoformat() if boundary else None,
         "history_days": FREE_PLAN_HISTORY_DAYS,
@@ -859,16 +1087,39 @@ def write_checklist(root: Path | str, report: dict) -> Path:
     return path
 
 
-def channel_count_from_index(out_root: Path | str) -> list[str]:
-    """index.json 에 기록된 아카이브 채널 목록(중복 제거)."""
+def verified_channels(out_root: Path | str) -> list[str]:
+    """검증(무결성 ok)과 complete=true 를 모두 만족하는 아카이브가 덮은 채널 목록.
+
+    부분 수집·손상된 아카이브는 채널 수에 세지 않는다.
+    """
+    root = Path(out_root)
     try:
-        index = json.loads((Path(out_root) / "index.json").read_text(encoding="utf8"))
+        index = json.loads((root / "index.json").read_text(encoding="utf8"))
     except (OSError, ValueError):
         return []
     runs = index.get("runs") if isinstance(index, dict) else None
     if not isinstance(runs, list):
         return []
-    return sorted({r.get("channel") for r in runs if isinstance(r, dict) and r.get("channel")})
+    out: set[str] = set()
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        archive_id = run.get("archive_id")
+        channel = run.get("channel")
+        if not isinstance(archive_id, str) or not isinstance(channel, str) or not channel:
+            continue
+        folder = _resolve_run_dir(root, archive_id)
+        if folder is None:
+            continue
+        one = _verify_one(folder)
+        if not one["ok"] or one.get("complete") is not True:
+            continue
+        expected = run.get("manifest_sha256")
+        mpath = folder / "manifest.json"
+        if not isinstance(expected, str) or not mpath.is_file() or sha256_file(mpath) != expected:
+            continue
+        out.add(channel)
+    return sorted(out)
 
 
 async def export(
@@ -951,7 +1202,7 @@ async def export(
         p.name: {"sha256": sha256_file(p), "bytes": p.stat().st_size}
         for p in (messages_path, summary_path, transcript_path)
     }
-    ts_values = [m["ts"] for m in messages]
+    oldest_ts, newest_ts = _minmax_ts(messages)
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "archive_id": archive_id,
@@ -961,8 +1212,8 @@ async def export(
         "dir": str(archive_dir),
         "requested_range": {"oldest": oldest, "oldest_applied": applied_oldest},
         "collected_range": {
-            "oldest_ts": min(ts_values) if ts_values else None,
-            "newest_ts": max(ts_values) if ts_values else None,
+            "oldest_ts": oldest_ts,
+            "newest_ts": newest_ts,
         },
         "counts": doc["counts"],
         "missing_ranges": missing,

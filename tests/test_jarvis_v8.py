@@ -100,6 +100,33 @@ async def test_verify_archive_roundtrip_and_tamper_cases(tmp_path):
     extra = archive.verify_archive(copy4)
     assert extra["ok"] is True and any("notes.txt" in w for w in extra["warnings"])
 
+    # 5) messages.json 을 [] 로 바꾸고 해시·크기를 다시 맞춰도 구조 검증에 걸려야 한다
+    copy5 = tmp_path / "tamper5"
+    shutil.copytree(folder, copy5)
+    forged = copy5 / "messages.json"
+    forged.write_text("[]", encoding="utf8")
+    m5 = json.loads((copy5 / "manifest.json").read_text(encoding="utf8"))
+    m5["files"]["messages.json"] = {"sha256": archive.sha256_file(forged), "bytes": forged.stat().st_size}
+    (copy5 / "manifest.json").write_text(json.dumps(m5, ensure_ascii=False), encoding="utf8")
+    bad5 = archive.verify_archive(copy5)
+    assert bad5["ok"] is False and any("구조 오류" in p for p in bad5["problems"])
+    # 스키마 버전을 지우거나 다른 값으로 바꿔도 걸린다
+    copy6 = tmp_path / "tamper6"
+    shutil.copytree(folder, copy6)
+    doc6 = json.loads((copy6 / "messages.json").read_text(encoding="utf8"))
+    doc6["schema_version"] = 99
+    (copy6 / "messages.json").write_text(json.dumps(doc6, ensure_ascii=False), encoding="utf8")
+    bad6 = archive.verify_archive(copy6)
+    assert bad6["ok"] is False and any("schema_version 불일치" in p for p in bad6["problems"])
+    # complete=false 는 무결성(ok)과 별개로 표시된다
+    copy7 = tmp_path / "incomplete"
+    shutil.copytree(folder, copy7)
+    m7 = json.loads((copy7 / "manifest.json").read_text(encoding="utf8"))
+    m7["complete"] = False
+    (copy7 / "manifest.json").write_text(json.dumps(m7, ensure_ascii=False), encoding="utf8")
+    inc = archive.verify_archive(copy7)
+    assert inc["ok"] is True and inc["complete"] is False and inc["results"][0]["complete"] is False
+
 
 async def test_verify_archive_root_index_relocation_and_index_hash(tmp_path):
     root1 = tmp_path / "root1"
@@ -110,7 +137,7 @@ async def test_verify_archive_root_index_relocation_and_index_hash(tmp_path):
     assert at_root["ok"] is True and at_root["archives"] == 2 and at_root["files_checked"] == 6
     index = json.loads((root1 / "index.json").read_text(encoding="utf8"))
     assert [r["channel"] for r in index["runs"]] == ["CDEMO", "C2"]
-    assert archive.channel_count_from_index(root1) == ["C2", "CDEMO"]
+    assert archive.verified_channels(root1) == ["C2", "CDEMO"]
 
     # 다른 PC 로 복사(원래 절대경로 dir 는 지워짐) → index.json 이 있어도 archive_id 로 찾아 검증해야 한다
     moved = tmp_path / "moved"
@@ -139,6 +166,47 @@ def test_verify_archive_missing_or_empty_path(tmp_path):
     assert archive.verify_archive(a_file)["ok"] is False
 
 
+async def test_verify_root_rejects_null_index_outside_paths_and_missing_hash(tmp_path):
+    root = tmp_path / "root"
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=root, team="T", now=NOW)
+    index_path = root / "index.json"
+    good_index = index_path.read_text(encoding="utf8")
+
+    # 1) index.json 이 null 이면 "폴더들만 검사해서 통과" 하지 않고 실패해야 한다
+    index_path.write_text("null", encoding="utf8")
+    null_index = archive.verify_archive(root)
+    assert null_index["ok"] is False and any("JSON 객체가 아닙니다" in p for p in null_index["problems"])
+    index_path.write_text("[]", encoding="utf8")
+    assert archive.verify_archive(root)["ok"] is False
+
+    # 2) 루트 밖의 아카이브를 참조하고 archive_id·해시가 없는 run 은 실패
+    outside = tmp_path / "outside"
+    out_manifest = await archive.export(archive.DemoWeb(), "COUT", out_root=outside, team="T", now=NOW)
+    index = json.loads(good_index)
+    index["runs"].append({"archive_id": "OUTSIDE-id", "dir": out_manifest["dir"], "channel": "COUT"})
+    index_path.write_text(json.dumps(index, ensure_ascii=False), encoding="utf8")
+    bad = archive.verify_archive(root)
+    assert bad["ok"] is False
+    assert any("루트 안에서 찾지 못했습니다" in p for p in bad["problems"])
+
+    # 3) index run 에 manifest_sha256 이 없으면 실패
+    index = json.loads(good_index)
+    del index["runs"][0]["manifest_sha256"]
+    index_path.write_text(json.dumps(index, ensure_ascii=False), encoding="utf8")
+    no_hash = archive.verify_archive(root)
+    assert no_hash["ok"] is False and any("manifest_sha256 이 없습니다" in p for p in no_hash["problems"])
+
+    # 4) 중복 archive_id 는 실패
+    index = json.loads(good_index)
+    index["runs"].append(dict(index["runs"][0]))
+    index_path.write_text(json.dumps(index, ensure_ascii=False), encoding="utf8")
+    dup = archive.verify_archive(root)
+    assert dup["ok"] is False and any("중복 archive_id" in p for p in dup["problems"])
+
+    index_path.write_text(good_index, encoding="utf8")
+    assert archive.verify_archive(root)["ok"] is True
+
+
 def test_signal_tags_after_a_leading_mention_are_detected():
     # 실제 Slack 메시지는 `<@U…|이름> [DOPI-REQ] …` 처럼 멘션이 먼저 올 수 있다
     messages = [
@@ -156,9 +224,99 @@ def test_signal_tags_after_a_leading_mention_are_detected():
     assert len(plain["agenda"]) == 1
 
 
+def test_transcript_survives_bad_ts_and_neutralizes_html_images():
+    doc = {
+        "team": "T", "channel": "C", "captured_at": NOW.isoformat(),
+        "counts": {"messages": 3, "threads": 1, "replies": 1, "signals": 0},
+        "messages": [
+            {"ts": "not-a-number", "user": "U1", "text": "<script>alert(1)</script>"},
+            {"ts": "1733700000.000100", "user": "U2", "text": "look ![x](http://evil.example/a.png) and <img src=http://evil.example/b>"},
+            {"user": "U3", "text": "no ts at all"},
+        ],
+        "threads": {"1733700000.000100": [{"ts": "???", "thread_ts": "1733700000.000100", "text": "reply with bad ts"}]},
+    }
+    text = archive.render_transcript(doc)
+    assert "<script>" not in text and "&lt;script&gt;alert(1)&lt;/script&gt;" in text
+    assert "<img" not in text and "&lt;img src=http://evil.example/b&gt;" in text
+    assert "![x](http" not in text and "\\![\u200b" in text
+    assert "no ts at all" in text and "reply with bad ts" in text
+    # 원문은 바뀌지 않는다 (대화록만 안전 처리)
+    assert doc["messages"][0]["text"] == "<script>alert(1)</script>"
+
+
+class _BadTsWeb:
+    """숫자가 아닌 ts 가 섞인 응답 — 수집·정렬이 멈추지 않아야 한다."""
+
+    async def _call(self, method, params):
+        if method == "conversations.history":
+            return {"ok": True, "has_more": False, "response_metadata": {"next_cursor": ""},
+                    "messages": [{"ts": "oops", "user": "U1", "text": "bad ts"},
+                                 {"ts": "1733700000.000100", "user": "U1", "text": "good"}]}
+        return {"ok": True, "messages": []}
+
+
+async def test_export_with_non_numeric_ts_does_not_crash(tmp_path):
+    manifest = await archive.export(_BadTsWeb(), "CBAD", out_root=tmp_path, team="T", now=NOW)
+    assert manifest["counts"]["messages"] == 2
+    assert manifest["collected_range"]["oldest_ts"] == manifest["collected_range"]["newest_ts"] == "1733700000.000100"
+    assert archive.verify_archive(Path(manifest["dir"]))["ok"] is True
+    assert "bad ts" in (Path(manifest["dir"]) / "transcript.md").read_text(encoding="utf8")
+
+
+def test_signals_ignore_code_blocks_quotes_and_allow_multiple_mentions():
+    text = (
+        "공유합니다\n"
+        "```\n<@U1> [DOPI-DONE] 이건 예시 문장입니다\n예시 [DOPI-REQ]\n```\n"
+        "> <@U1> [DOPI-REQ] 인용된 예시\n"
+        "<@U1> <@U2> [DOPI-REQ] 실행 검토\n• 업무 ID: T-1\n"
+    )
+    signals = archive.extract_signals([{"ts": "10.0", "text": text}], {})
+    assert [s["task_id"] for s in signals["dopi_req"]] == ["T-1"]
+    assert signals["dopi_done"] == []
+    # 실제 완료 답글은 잡는다
+    done = archive.extract_signals([], {"10.0": [{"ts": "11.0", "thread_ts": "10.0",
+                                                "text": "<@U1> <@U2> [DOPI-DONE] 종료\n• 업무 ID: T-1"}]})
+    assert [s["task_id"] for s in done["dopi_done"]] == ["T-1"]
+
+
+def test_pending_tasks_require_a_done_after_the_request():
+    req = {"ts": "20.0", "thread_ts": None, "user": "U1", "task_id": "T-2", "text": "[DOPI-REQ] x"}
+    earlier_done = {"ts": "10.0", "thread_ts": None, "user": "U1", "task_id": "T-2", "text": "[DOPI-DONE] y"}
+    later_done = {"ts": "30.0", "thread_ts": None, "user": "U1", "task_id": "T-2", "text": "[DOPI-DONE] y"}
+    empty = {k: [] for k in archive.SIGNAL_PATTERNS}
+    # 요청보다 먼저 온 완료는 이번 요청을 끝낸 것이 아니다 → 미완료
+    pending = archive.pending_tasks(dict(empty, dopi_req=[req], dopi_done=[earlier_done]))
+    assert [t["task_id"] for t in pending] == ["T-2"]
+    assert archive.pending_tasks(dict(empty, dopi_req=[req], dopi_done=[earlier_done, later_done])) == []
+    # 시각을 비교할 수 없으면 완료로 단정하지 않는다
+    bad_done = dict(later_done, ts="???")
+    assert [t["task_id"] for t in archive.pending_tasks(dict(empty, dopi_req=[req], dopi_done=[bad_done]))] == ["T-2"]
+
+
+class _PartialWeb(archive.DemoWeb):
+    """스레드 답글 조회가 실패해 누락 구간·complete=false 가 남는 아카이브용."""
+
+    async def _call(self, method, payload):
+        if method == "conversations.replies":
+            raise RuntimeError("boom")
+        return await super()._call(method, payload)
+
+
+async def test_verified_channels_counts_only_complete_verified_archives(tmp_path):
+    root = tmp_path / "root"
+    await archive.export(archive.DemoWeb(), "CGOOD", out_root=root, team="T", now=NOW)
+    bad = await archive.export(_PartialWeb(), "CPARTIAL", out_root=root, team="T", now=NOW + timedelta(minutes=1))
+    assert bad["complete"] is False
+    assert archive.verified_channels(root) == ["CGOOD"]
+    report = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=2,
+                                      archived_channels=archive.verified_channels(root), app_count=1)
+    assert "검증되고 complete=true 인 아카이브가 덮은 채널이 1개뿐" in "\n".join(report["warnings"])
+
+
 def test_free_plan_report_boundary_days_and_warnings():
     manifest = {
         "channel": "C1", "complete": True, "missing_ranges": [],
+        "created_at": NOW.isoformat(),
         "counts": {"messages": 10},
         "collected_range": {
             "oldest_ts": _ts(datetime(2026, 9, 1, 12, 0, tzinfo=KST)),
@@ -173,22 +331,44 @@ def test_free_plan_report_boundary_days_and_warnings():
     assert report["boundary"].startswith("2026-10-04T00:00:00")
     warnings = "\n".join(report["warnings"])
     assert "가장 오래된 메시지(2026-09-01)는 이미 90일 경계" in warnings
-    assert "아카이브하지 않은 채널이 1개" in warnings
-    assert "연동 앱이 10개로 무료 플랜 한도(10개)에 닿았습니다" in warnings
+    assert "아카이브하지 않은 채널이" in warnings or "검증되고 complete=true 인 아카이브가 덮은 채널이 1개뿐" in warnings
+    assert "연동 앱이 한도(10개)에 닿았습니다" in warnings
     # 최신 메시지가 하루 안이면 '다시 --archive' 경고는 없다
     assert "하루 넘게 지났습니다" not in warnings
     checks = {c["name"]: c for c in report["checks"]}
     assert checks["90일 경계"]["ok"] is True
-    assert checks["채널 수"]["ok"] is False and checks["연동 앱 수"]["ok"] is False
+    assert checks["채널 수"]["ok"] is False
+    # 앱 10개는 한도 '준수'(추가 설치는 불가)로 구분한다
+    assert checks["연동 앱 수"]["ok"] is True and "한도 내, 새 앱은 추가 설치 불가" in checks["연동 앱 수"]["detail"]
 
-    # 최근 백업이 없으면 경고, 앱 9개는 '가깝습니다'
-    stale_manifest = dict(manifest, collected_range={"oldest_ts": _ts(datetime(2026, 12, 1, tzinfo=KST)),
-                                                     "newest_ts": _ts(datetime(2026, 12, 20, tzinfo=KST))})
+    # 백업 최신성은 메시지 시각이 아니라 created_at 으로 판단한다
+    stale_manifest = dict(manifest, created_at=(NOW - timedelta(days=2)).isoformat(),
+                          collected_range={"oldest_ts": _ts(datetime(2026, 12, 1, tzinfo=KST)),
+                                           "newest_ts": _ts(datetime(2026, 12, 25, 12, tzinfo=KST))})
     stale = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=1, archived_channels=["C1"],
                                      app_count=9, manifest=stale_manifest)
     text = "\n".join(stale["warnings"])
-    assert "하루 넘게 지났습니다" in text and "한도(10개)에 가깝습니다" in text
+    assert "마지막 백업이 하루 넘게 지났습니다" in text and "한도(10개)에 가깝습니다" in text
     assert "가장 최근 메시지(2026-12-20)도 90일 경계 이전" not in text
+    fresh = dict(manifest, created_at=NOW.isoformat())
+    assert "하루 넘게 지났습니다" not in "\n".join(archive.free_plan_report(
+        NOW, transition=TRANSITION, channel_count=1, archived_channels=["C1"], app_count=1, manifest=fresh)["warnings"])
+    # 앱 한도 초과는 실패, 8개 이상은 주의
+    over = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=1, archived_channels=["C1"],
+                                    app_count=11, manifest=fresh)
+    assert {c["name"]: c for c in over["checks"]}["연동 앱 수"]["ok"] is False
+    assert "한도(10개)를 넘었습니다" in "\n".join(over["warnings"])
+
+    # 전환일 00:00 부터는 이미 전환된 것으로 안내한다 (같은 날 자정 전에는 D-1)
+    before = archive.free_plan_report(datetime(2027, 1, 1, 23, 59, tzinfo=KST), transition=TRANSITION,
+                                      channel_count=1, archived_channels=["C1"], app_count=1)
+    assert before["transitioned"] is False and before["days_left"] == 1
+    assert "전환까지 1일 남았습니다" in "\n".join(before["warnings"])
+    at = archive.free_plan_report(datetime(2027, 1, 2, 0, 0, tzinfo=KST), transition=TRANSITION,
+                                  channel_count=1, archived_channels=["C1"], app_count=1)
+    assert at["transitioned"] is True
+    assert {c["name"]: c for c in at["checks"]}["90일 경계"]["ok"] is False
+    assert "이미 무료 플랜으로 전환된 시점입니다" in "\n".join(at["warnings"])
 
     # 전환일 미지정 / 이미 지난 전환일
     unknown = archive.free_plan_report(NOW, channel_count=0, app_count=1)
@@ -196,7 +376,7 @@ def test_free_plan_report_boundary_days_and_warnings():
     assert {c["name"]: c["ok"] for c in unknown["checks"]}["90일 경계"] is None
     past = archive.free_plan_report(datetime(2027, 1, 5, tzinfo=KST), transition=TRANSITION,
                                     channel_count=1, archived_channels=["C1"], app_count=1)
-    assert past["days_left"] < 0 and "이미 무료 플랜으로 전환된 날" in "\n".join(past["warnings"])
+    assert past["days_left"] < 0 and "이미 무료 플랜으로 전환된 시점" in "\n".join(past["warnings"])
     soon = archive.free_plan_report(datetime(2026, 12, 31, tzinfo=KST), transition=TRANSITION,
                                     channel_count=1, archived_channels=["C1"], app_count=1)
     assert "전환까지 2일 남았습니다" in "\n".join(soon["warnings"])

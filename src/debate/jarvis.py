@@ -669,7 +669,7 @@ def _checklist_from_env(env, out, manifest=None, now=None):
         now or datetime.now(calendar.KST),
         transition=(env.get("SLACK_FREE_PLAN_DATE") or "") or None,
         channel_count=_env_int(env, "SLACK_CHANNEL_COUNT"),
-        archived_channels=archive.channel_count_from_index(out),
+        archived_channels=archive.verified_channels(out),
         app_count=_env_int(env, "SLACK_APP_COUNT"),
         manifest=manifest,
     )
@@ -755,18 +755,18 @@ async def archive_cli(args):
     )
     print("누락:", json.dumps(manifest["missing_ranges"], ensure_ascii=False) if manifest["missing_ranges"] else "없음")
     print("complete:", manifest["complete"])
+    verified = archive.verify_archive(out)      # 새 폴더만 아니라 index 까지 포함해 루트 전체를 검증한다
+    print(f"무결성 검증: {'통과' if verified['ok'] else '실패'} (아카이브 {verified['archives']}개 · 파일 {verified['files_checked']}개)")
+    if not verified["ok"]:
+        for msg in verified["problems"]:
+            print("  -", msg)
+        raise SystemExit(3)
     try:
         report = _checklist_from_env(os.environ, out, manifest=manifest)
     except ValueError as exc:
         raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
     checklist = archive.write_checklist(out, report)
     print(f"무료 플랜 점검표: {checklist} (경고 {len(report['warnings'])}건)")
-    verified = archive.verify_archive(Path(manifest["dir"]))
-    print(f"무결성 검증: {'통과' if verified['ok'] else '실패'} (파일 {verified['files_checked']}개)")
-    if not verified["ok"]:
-        for msg in verified["problems"]:
-            print("  -", msg)
-        raise SystemExit(3)
     if not manifest["complete"]:
         # 부분 수집은 비정상 종료로 알린다 — 이미 받은 데이터는 저장되어 있다.
         raise SystemExit(2)
