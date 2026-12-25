@@ -352,6 +352,62 @@ class Demo:
         print("MOCK ledger", job["task"])
 
 
+async def archive_cli(args):
+    """Slack 채널 스냅샷. --dry-run 은 모의 Slack 으로 검증만 하고 네트워크를 쓰지 않는다."""
+    from . import archive
+
+    if args.dry_run:
+        with tempfile.TemporaryDirectory() as d:
+            now = datetime(2026, 12, 26, 2, 30, tzinfo=calendar.KST)
+            manifest = await archive.export(archive.DemoWeb(), "CDEMO", out_root=Path(d), team="TDEMO", now=now)
+            folder = Path(manifest["dir"])
+            doc = json.loads((folder / "messages.json").read_text(encoding="utf8"))
+            if (
+                not manifest["complete"]
+                or manifest["missing_ranges"]
+                or manifest["counts"]
+                != {"messages": 4, "threads": 2, "replies": 3, "signals": 7, "pending_tasks": 1}
+                or doc["pending_tasks"][0]["task_id"] != "JARVIS-demo2"
+                or len(doc["signals"]["token_log"]) != 1
+            ):
+                raise RuntimeError("archive dry-run failed")
+            import hashlib
+
+            for name, meta in manifest["files"].items():
+                digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+                if digest != meta["sha256"]:
+                    raise RuntimeError("archive sha256 mismatch")
+            index = json.loads((Path(d) / "index.json").read_text(encoding="utf8"))
+            if len(index["runs"]) != 1:
+                raise RuntimeError("archive index failed")
+            print("PASS — Slack 아카이브 dry-run: 메시지 4 · 스레드 2 · 답글 3 · 신호 7 · 미완료 1 · 누락 0 · 유료 호출 0")
+        return
+
+    load_dotenv(".env", encoding="utf-8-sig")
+    token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    channel = os.getenv("SLACK_CHANNEL", "").strip()
+    if not token or not channel:
+        raise SystemExit("SLACK_BOT_TOKEN 과 SLACK_CHANNEL 이 필요합니다 (.env 확인)")
+    out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
+    free_plan = os.getenv("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"}
+    web = SlackWeb(token)
+    try:
+        team = os.getenv("SLACK_TEAM_ID", "").strip() or await archive.team_id(web) or "default"
+        manifest = await archive.export(
+            web, channel, out_root=out, team=team, oldest=os.getenv("OLDEST") or None, free_plan=free_plan
+        )
+    finally:
+        await web.aclose()
+    c = manifest["counts"]
+    print(f"아카이브 저장: {manifest['dir']}")
+    print(
+        f"메시지 {c['messages']} · 스레드 {c['threads']} · 답글 {c['replies']} · 신호 {c['signals']} · "
+        f"미완료 업무 {c['pending_tasks']}"
+    )
+    print("누락:", json.dumps(manifest["missing_ranges"], ensure_ascii=False) if manifest["missing_ranges"] else "없음")
+    print("complete:", manifest["complete"])
+
+
 async def run(args):
     if not args.dry_run:
         load_dotenv(".env", encoding="utf-8-sig")
@@ -436,7 +492,13 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--once", action="store_true")
-    asyncio.run(run(parser.parse_args()))
+    parser.add_argument("--archive", action="store_true", help="Slack 채널 로컬 아카이브(읽기 전용, 유료 호출 없음)")
+    parser.add_argument("--out", default=None, help="아카이브 출력 폴더 (기본 ARCHIVE_DIR 또는 archive/slack)")
+    args = parser.parse_args()
+    if args.archive:
+        asyncio.run(archive_cli(args))
+    else:
+        asyncio.run(run(args))
 
 
 if __name__ == "__main__":
