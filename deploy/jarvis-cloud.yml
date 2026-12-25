@@ -45,8 +45,10 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: state.gpg
-          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: jarvis-v4-
+          key: jarvis-v6-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jarvis-v6-
+            jarvis-v4-
       - name: Restore checkpoint
         env:
           PASS: ${{ secrets.STATE_PASSWORD }}
@@ -85,13 +87,16 @@ jobs:
         env:
           PASS: ${{ secrets.STATE_PASSWORD }}
         run: |
-          tar cf checkpoint.tar state/processed.json state/budget.json
+          mkdir -p state logs
+          files="state/processed.json state/budget.json logs/token_usage.jsonl"
+          test -f state/breaker.json && files="$files state/breaker.json"
+          tar cf checkpoint.tar $files
           printf '%s\n' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o state.gpg checkpoint.tar
       - uses: actions/cache/save@v4
         if: always() && steps.save.outcome == 'success'
         with:
           path: state.gpg
-          key: jarvis-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          key: jarvis-v6-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         if: always() && steps.save.outcome == 'success'
         with:
