@@ -541,27 +541,63 @@ def render_transcript(doc: dict) -> str:
     return "\n".join(lines)
 
 
+def _index_entry(manifest: dict, manifest_path: Path) -> dict:
+    return {
+        "archive_id": manifest["archive_id"],
+        "channel": manifest.get("channel"),
+        "team": manifest.get("team"),
+        "dir": manifest["dir"],
+        "created_at": manifest.get("created_at"),
+        "complete": manifest.get("complete"),
+        "counts": manifest.get("counts"),
+        "manifest_sha256": sha256_file(manifest_path),
+    }
+
+
 def _update_index(out_root: Path, manifest: dict) -> Path:
+    """index.json 에 새 run 을 더한다.
+
+    기존 index.json 이 손상됐으면 덮어쓰지 않고 index.json.corrupt-<시각> 으로 옆에 보존한 뒤,
+    루트 안의 manifest.json 들을 훑어 기록을 다시 모은다(복구). 그래야 새 아카이브 하나 때문에
+    지난 기록이 조용히 사라지지 않는다.
+    """
     index_path = out_root / "index.json"
-    try:
-        index = json.loads(index_path.read_text(encoding="utf8"))
-    except (FileNotFoundError, ValueError):
-        index = {"schema_version": SCHEMA_VERSION, "runs": []}
-    if not isinstance(index, dict) or not isinstance(index.get("runs"), list):
-        index = {"schema_version": SCHEMA_VERSION, "runs": []}
+    existing = None
+    corrupt = False
+    if index_path.exists():
+        try:
+            existing = json.loads(index_path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            corrupt = True
+        if not corrupt and (not isinstance(existing, dict) or not isinstance(existing.get("runs"), list)):
+            corrupt = True
+    if corrupt:
+        stamp = datetime.now(KST).strftime(STAMP_FORMAT)
+        backup = out_root / f"index.json.corrupt-{stamp}"
+        n = 1
+        while backup.exists():
+            n += 1
+            backup = out_root / f"index.json.corrupt-{stamp}-{n}"
+        os.replace(index_path, backup)
+        existing = None
+    runs = list(existing["runs"]) if isinstance(existing, dict) and isinstance(existing.get("runs"), list) else []
+    known = {r.get("archive_id") for r in runs if isinstance(r, dict)}
+    # 루트 안의 다른 아카이브가 index 에 없으면(손상 복구·옛 기록) manifest 에서 다시 채운다.
+    for mp in sorted(out_root.rglob("manifest.json")):
+        if not _inside_root(mp.parent, out_root):
+            continue
+        try:
+            m = json.loads(mp.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(m, dict) or not isinstance(m.get("archive_id"), str) or m["archive_id"] in known:
+            continue
+        runs.append(_index_entry(m, mp))
+        known.add(m["archive_id"])
     manifest_path = Path(manifest["dir"]) / "manifest.json"
-    index["runs"].append(
-        {
-            "archive_id": manifest["archive_id"],
-            "channel": manifest.get("channel"),
-            "team": manifest.get("team"),
-            "dir": manifest["dir"],
-            "created_at": manifest["created_at"],
-            "complete": manifest["complete"],
-            "counts": manifest["counts"],
-            "manifest_sha256": sha256_file(manifest_path),
-        }
-    )
+    if manifest["archive_id"] not in known:
+        runs.append(_index_entry(manifest, manifest_path))
+    index = {"schema_version": SCHEMA_VERSION, "runs": runs}
     _atomic_text(index_path, json.dumps(index, ensure_ascii=False, indent=2))
     return index_path
 
@@ -575,8 +611,8 @@ def _verify_one(folder: Path) -> dict:
     """
     problems: list[str] = []
     warnings: list[str] = []
-    result = {"dir": str(folder), "archive_id": None, "ok": False, "complete": None,
-              "checked_files": 0, "problems": problems, "warnings": warnings}
+    result = {"dir": str(folder), "archive_id": None, "channel": None, "counts": None, "ok": False,
+              "complete": None, "checked_files": 0, "problems": problems, "warnings": warnings}
     manifest_path = folder / "manifest.json"
     if manifest_path.is_symlink():
         problems.append("manifest.json 이 심볼릭 링크입니다")
@@ -603,6 +639,8 @@ def _verify_one(folder: Path) -> dict:
     result["archive_id"] = archive_id if isinstance(archive_id, str) else None
     if not isinstance(manifest.get("channel"), str) or not manifest.get("channel"):
         problems.append("manifest.json channel 이 없습니다")
+    else:
+        result["channel"] = manifest["channel"]
     if not isinstance(manifest.get("created_at"), str) or not manifest.get("created_at"):
         problems.append("manifest.json created_at 이 없습니다")
     complete = manifest.get("complete")
@@ -614,6 +652,7 @@ def _verify_one(folder: Path) -> dict:
     if not isinstance(counts, dict):
         problems.append("manifest.json counts 가 객체가 아닙니다")
         counts = None
+    result["counts"] = counts
 
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
@@ -826,6 +865,19 @@ def verify_archive(path: Path | str) -> dict:
                 f"index archive_id({archive_id}) 와 manifest archive_id({one.get('archive_id')}) 가 다릅니다"
             )
             one["ok"] = False
+        run_channel = run.get("channel")
+        if not isinstance(run_channel, str) or not run_channel:
+            one["problems"].append("index.json run 에 channel 이 없습니다")
+            one["ok"] = False
+        elif run_channel != one.get("channel"):
+            one["problems"].append(
+                f"index channel({run_channel}) 과 manifest channel({one.get('channel')}) 가 다릅니다"
+            )
+            one["ok"] = False
+        run_counts = run.get("counts")
+        if isinstance(run_counts, dict) and isinstance(one.get("counts"), dict) and run_counts != one["counts"]:
+            one["problems"].append("index counts 와 manifest counts 가 다릅니다")
+            one["ok"] = False
         expected_hash = run.get("manifest_sha256")
         mpath = folder / "manifest.json"
         if not isinstance(expected_hash, str) or not expected_hash:
@@ -838,7 +890,7 @@ def verify_archive(path: Path | str) -> dict:
         listed.add(folder.resolve())
     for mp in sorted(p.rglob("manifest.json")):
         if mp.parent.resolve() not in listed:
-            warnings.append(f"index 에 없는 아카이브 폴더: {mp.parent}")
+            problems.append(f"index 에 없는 아카이브 폴더: {mp.parent}")
     return finish()
 
 
@@ -990,7 +1042,7 @@ def free_plan_report(
             warnings.append(
                 f"마지막 백업이 하루 넘게 지났습니다(created_at {created:%Y-%m-%d %H:%M}) — 전환 전에 다시 --archive 하세요."
             )
-        if manifest.get("channel") and manifest["channel"] not in channels:
+        if manifest.get("channel") and manifest.get("complete") is True and manifest["channel"] not in channels:
             channels.append(manifest["channel"])
 
     if channel_count is not None:
@@ -1114,11 +1166,14 @@ def verified_channels(out_root: Path | str) -> list[str]:
         one = _verify_one(folder)
         if not one["ok"] or one.get("complete") is not True:
             continue
+        # 채널은 index 의 값이 아니라 검증된 manifest 의 값만 쓴다 — index.channel 변조를 막는다.
+        if run.get("channel") != one.get("channel") or not isinstance(one.get("channel"), str):
+            continue
         expected = run.get("manifest_sha256")
         mpath = folder / "manifest.json"
         if not isinstance(expected, str) or not mpath.is_file() or sha256_file(mpath) != expected:
             continue
-        out.add(channel)
+        out.add(one["channel"])
     return sorted(out)
 
 

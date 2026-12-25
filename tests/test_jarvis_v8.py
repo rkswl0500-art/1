@@ -302,6 +302,42 @@ class _PartialWeb(archive.DemoWeb):
         return await super()._call(method, payload)
 
 
+async def test_corrupt_index_is_preserved_and_recovered(tmp_path):
+    root = tmp_path / "root"
+    await archive.export(archive.DemoWeb(), "C1", out_root=root, team="T", now=NOW)
+    (root / "index.json").write_text("{broken", encoding="utf8")
+    await archive.export(archive.DemoWeb(), "C2", out_root=root, team="T", now=NOW + timedelta(minutes=1))
+    corrupt = list(root.glob("index.json.corrupt-*"))
+    assert len(corrupt) == 1 and corrupt[0].read_text(encoding="utf8") == "{broken"
+    index = json.loads((root / "index.json").read_text(encoding="utf8"))
+    assert sorted(r["channel"] for r in index["runs"]) == ["C1", "C2"]
+    verified = archive.verify_archive(root)
+    assert verified["ok"] is True and verified["archives"] == 2
+
+
+async def test_verify_root_fails_on_unlisted_folder_and_index_channel_tamper(tmp_path):
+    root = tmp_path / "root"
+    await archive.export(archive.DemoWeb(), "C1", out_root=root, team="T", now=NOW)
+    await archive.export(archive.DemoWeb(), "C2", out_root=root, team="T", now=NOW + timedelta(minutes=1))
+    good_index = json.loads((root / "index.json").read_text(encoding="utf8"))
+
+    # index 에 없는 아카이브 폴더가 있으면 실패
+    unlisted = {"schema_version": 2, "runs": [r for r in good_index["runs"] if r["channel"] == "C1"]}
+    (root / "index.json").write_text(json.dumps(unlisted, ensure_ascii=False), encoding="utf8")
+    miss = archive.verify_archive(root)
+    assert miss["ok"] is False and any("index 에 없는 아카이브 폴더" in p for p in miss["problems"])
+
+    # index 의 channel 만 바꿔치면 실패하고, 채널 집계에도 들어가지 않는다
+    tampered = json.loads(json.dumps(good_index))
+    for run in tampered["runs"]:
+        if run["channel"] == "C1":
+            run["channel"] = "CEVIL"
+    (root / "index.json").write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf8")
+    bad = archive.verify_archive(root)
+    assert bad["ok"] is False and any("index channel(CEVIL)" in p for p in bad["problems"])
+    assert archive.verified_channels(root) == ["C2"]
+
+
 async def test_verified_channels_counts_only_complete_verified_archives(tmp_path):
     root = tmp_path / "root"
     await archive.export(archive.DemoWeb(), "CGOOD", out_root=root, team="T", now=NOW)
@@ -311,6 +347,17 @@ async def test_verified_channels_counts_only_complete_verified_archives(tmp_path
     report = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=2,
                                       archived_channels=archive.verified_channels(root), app_count=1)
     assert "검증되고 complete=true 인 아카이브가 덮은 채널이 1개뿐" in "\n".join(report["warnings"])
+
+
+def test_free_plan_report_does_not_count_incomplete_manifest_channel():
+    manifest = {"channel": "C9", "complete": False, "missing_ranges": [{"kind": "history", "reason": "x"}],
+                "created_at": NOW.isoformat(), "counts": {"messages": 1},
+                "collected_range": {"oldest_ts": None, "newest_ts": None}}
+    report = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=2,
+                                      archived_channels=["C1"], app_count=1, manifest=manifest)
+    # complete=false 인 manifest 의 채널(C9)은 채널 수에 더해지지 않는다
+    assert "검증되고 complete=true 인 아카이브가 덮은 채널이 1개뿐" in "\n".join(report["warnings"])
+    assert {c["name"]: c for c in report["checks"]}["아카이브 수집"]["ok"] is False
 
 
 def test_free_plan_report_boundary_days_and_warnings():
