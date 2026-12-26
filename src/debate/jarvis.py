@@ -168,6 +168,10 @@ class Daemon:
         snapshot_path = Path(snapshot_dir)
         self.digest_dir = snapshot_path if snapshot_path.is_absolute() else Path(root) / snapshot_path
         self.digest_last_error = None
+        # v23 — 브리핑 직전 시그널 자동 재수집 (기본 OFF: AUTO_REFRESH_SIGNALS=0)
+        self.auto_refresh_signals = _flag(env, "AUTO_REFRESH_SIGNALS", "0")
+        self.signals_registry = (env.get("SIGNALS_REGISTRY") or "config/signals.yaml").strip() or "config/signals.yaml"
+        self.signals_refresh = None
         self.watch_slack = enabled(env, "slack", "1")
         self.calendar = (calendar_source or calendar.GogCalendar()) if enabled(env, "calendar") else None
         self.gmail = (gmail_source or gmail.GogGmail()) if enabled(env, "gmail") else None
@@ -447,6 +451,27 @@ class Daemon:
     def _digest_signals(self, now):
         """v22 — 검증된 signals.json (없거나 못 믿으면 None)."""
         return self._digest_signals_state(now)[0]
+
+    def refresh_signals_before_brief(self, now, kind="digest"):
+        """v23 — 브리핑 직전 시그널 재수집 훅(AUTO_REFRESH_SIGNALS=1 일 때만). 실패해도 틱을 죽이지 않는다.
+
+        실패 시 기존 signals.json 을 그대로 둔다 — 오래됐으면 브리핑에 '오래됨' 안내가, 없으면 '미수집'이 뜬다.
+        """
+        if not self.auto_refresh_signals:
+            return None
+        from . import signals_live
+
+        registry = Path(self.signals_registry)
+        if not registry.is_absolute():
+            registry = self.root / registry
+        try:
+            result = signals_live.refresh_before_brief(registry, self.digest_dir, now=now, env=self._env)
+        except Exception as exc:  # noqa: BLE001 - 훅 실패가 브리핑을 막지 않게
+            result = {"status": "failed", "written": False, "usable": 0, "notices": [f"시그널 갱신 예외 ({type(exc).__name__})"]}
+        self.signals_refresh = {"at": now.isoformat(), "kind": kind, "status": result.get("status"),
+                                "written": bool(result.get("written")), "usable": result.get("usable", 0),
+                                "notices": list(result.get("notices") or [])[:4]}
+        return result
 
     def _free_plan_status(self, now):
         """v22 — 주간 브리핑의 무료 플랜 상태 줄(실패하면 None)."""
@@ -1355,6 +1380,12 @@ class Daemon:
                 except (daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
                     # 캘린더 응답 모양이 이상해도 틱을 중단하지 않는다 — 이번 틱은 브리핑을 건넌다.
                     self.digest_last_error = f"calendar: {type(exc).__name__}"[:160]
+            # v23 — 브리핑이 실제로 나갈 틈에만 한 번 더 시그널을 모은다(기본 OFF). 실패해도 브리핑은 계속.
+            if any(key not in seen for key, _next in due_list):
+                try:
+                    self.refresh_signals_before_brief(now, "digest")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(("signals_refresh", type(exc).__name__))
             for key, next_shift in due_list:
                 if key not in seen:
                     seen.add(key)
@@ -1388,6 +1419,12 @@ class Daemon:
         except Exception as exc:  # noqa: BLE001 - 재검증 실패가 틱 전체를 막지 않게
             errors.append(("calendar_recheck", type(exc).__name__))
         if self.weekly_enabled:
+            try:
+                weekly_key = weekly_brief.due_key(now)
+                if weekly_key and weekly_key not in s["jobs"] and weekly_key not in s["done"]:
+                    self.refresh_signals_before_brief(now, "weekly")
+            except Exception as exc:  # noqa: BLE001 - 재수집 실패가 주간 브리핑을 막지 않게
+                errors.append(("signals_refresh", type(exc).__name__))
             try:
                 self.queue_weekly(now, calendar_rows)
             except Exception as exc:  # noqa: BLE001
@@ -2026,6 +2063,24 @@ def signals_cli(args):
     print(f"저장: {path}")
 
 
+def refresh_before_brief_cli(args):
+    """v23 — --refresh-before-brief: 브리핑 직전 시그널 재수집 훅을 한 번 실행하고 결과를 출력한다.
+
+    실패해도 브리핑을 죽이지 않는다는 약속대로 종료 코드 0 과 솔직한 안내를 남긴다(기존 스냅샷 유지).
+    """
+    from . import signals_live
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    now = _digest_now(args.signals_now)
+    out_dir = Path(args.signals_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
+    registry = Path(args.signals_registry or env.get("SIGNALS_REGISTRY") or signals_live.DEFAULT_REGISTRY_PATH)
+    fixture_dir = Path(args.signals_fixture_dir) if args.signals_fixture_dir else None
+    result = signals_live.refresh_before_brief(registry, out_dir, now=now, env=env, fixture_dir=fixture_dir)
+    print(signals_live.render_refresh(result))
+
+
 def bot_cli(args):
     """v21 — 대화형 봇 명령 한 번 실행(--ask) 또는 Slack 이벤트 페이로드 드라이런(--bot-dry-run)."""
     from . import bot_commands
@@ -2508,6 +2563,12 @@ def main():
                         help="--collect-signals 결과를 출력만 하고 저장하지 않음")
     parser.add_argument("--validate-signals", default=None, metavar="PATH",
                         help="signals.json(또는 그 폴더) 검증 — 구조·화이트리스트·신선도 (외부 호출 0)")
+    parser.add_argument("--refresh-before-brief", action="store_true",
+                        help="v23 — 브리핑 직전 시그널 재수집 훅(허용 도메인 레지스트리 · 실패해도 기존 스냅샷 유지 · 유료 0)")
+    parser.add_argument("--signals-registry", default=None, metavar="PATH",
+                        help="v23 — 시그널 어댑터 레지스트리 YAML (기본 SIGNALS_REGISTRY 또는 config/signals.yaml)")
+    parser.add_argument("--signals-fixture-dir", default=None, metavar="DIR",
+                        help="v23 — 레지스트리를 네트워크 없이 로컬 픽스처(<adapter_id>.json|xml)로 수집(오프라인)")
     parser.add_argument("--ask", default=None, metavar="TEXT",
                         help="v21 — 대화형 봇 명령 한 번 로컬 실행: 상태·근무·카드·시그널·브리핑·주간·무료전환·도움말 (읽기 전용 · 외부 호출 0)")
     parser.add_argument("--ask-user", default=None, metavar="ID", help="--ask 발신자 ID (BOT_ALLOWED_USERS 대조 · 기본 local-cli)")
@@ -2614,6 +2675,9 @@ def main():
         return
     if args.validate_signals is not None or args.collect_signals:
         signals_cli(args)
+        return
+    if args.refresh_before_brief:
+        refresh_before_brief_cli(args)
         return
     if args.ask is not None or args.bot_dry_run:
         bot_cli(args)

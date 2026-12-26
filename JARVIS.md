@@ -469,3 +469,14 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
   ① **같은 분 취소·재등록 회차 키 충돌 방지**: `queue_triggers` 가 새 작업 키가 이미 jobs·done·alert_keys 에 있으면 `#r<n>` 회차 접미사로 고유 키를 확정하고 `msg_key` 를 그 키로 고정한다(Slack 메시지 ID 와 폴백 큐 ID 불일치·`-2` 접미사 방지).
   ② **기존 임계치 트리거 만료 고정**: `threshold_triggers` 의 `expires` 를 `now+24h` → `as_of+24h` 로 — 같은 신호면 매 틱 지문이 같아 불필요한 취소·재등록이 없다.
   `tests/test_jarvis_v22.py` 30건 · `replay_v22` 78 단언.
+
+## v23 — 실전 라이브 시그널 어댑터 레지스트리 & 브리핑 직전 자동 재수집
+
+- **`signals_live.py` + `config/signals.yaml`** — 공개 https 피드만 읽는 **어댑터 레지스트리**. `allowed_domains`(전역 + 어댑터별)와 그 하위 도메인만 허용하고, 리다이렉트도 매 홉 같은 허용 목록으로 다시 검사(`PublicFetcher.url_guard` → `domain_not_allowed`). https·공인 IP·민감 쿼리 금지(`signals.validate_public_url`), 최대 10개 어댑터, 키 화이트리스트(모르는 키·중복 id·잘못된 limits 거부), 응답 크기 상한·타임아웃·429/5xx 백오프·회로 차단기(`state/breaker.json`) 재사용.
+- **템플릿 4종** — `fx_json`(단일 환율 JSON · `rate_field`/`time_field`/`time_format=iso|unix`/중첩 경로) · `rss`(RSS 2.0/Atom 뉴스) · `bill_status`(공개 정책·법안 상태 JSON → "제목 — 상태" 뉴스, 상태 날짜가 발행 시각) · `json_feed`(기존 원본 피드 + `defaults`).
+- **조건부 요청(ETag / Last-Modified)** — `PublicFetcher.fetch(etag=…, last_modified=…)` 가 `If-None-Match`/`If-Modified-Since` 를 보내고 304 면 캐시(`signals-cache.json`, 0600·512KB 상한·구조 검증)의 항목으로 스냅샷을 만든다. 캐시 없이 304 → `not_modified_no_cache` 실패. 캐시된 관측이 오래됐으면 스냅샷을 덮어쓰지 않는다.
+- **오프라인 픽스처 모드** — `--refresh-before-brief --signals-fixture-dir DIR` 은 네트워크 없이 `<adapter id>.json|xml` 로 같은 경로를 검증한다.
+- **다중 출처 스프레드** — 같은 지표를 여러 출처가 줄 때 레코드에 `spread`(`min`·`max`·`spread_pct`=최저 대비 %·`sources`·`min_source`·`max_source`·`threshold_pct`·`conflict`)를 기록. 기준 `SIGNALS_FX_SPREAD_WARN_PCT`(기본 0.3%) 초과면 `conflict=true` + 경고(수집 경고 · `validate_signals` · `daily_digest` 시그널 절 · 한 줄 요약). 같은 시각(5분 창) 0.5% 초과 모순은 기존대로 격리. `spread` 는 **선택** 필드라 v22 스냅샷도 그대로 유효.
+- **브리핑 직전 재수집 훅** — `--refresh-before-brief` · 데몬 `AUTO_REFRESH_SIGNALS=1`(기본 OFF). `refresh_before_brief()` 는 **어떤 실패에도 예외를 던지지 않는다**: 갱신 성공 → 원자적 교체 / 타임아웃·429·회로 열림·레지스트리 오류 → 기존 `signals.json` 유지, 신선하면 그걸 쓰고 오래됐거나 없으면 "오래됨/미수집" 안내만 남긴다. 실네트워크는 `SIGNALS_ENABLED=1` 필요(픽스처 모드는 불필요).
+- **CLI** — `--refresh-before-brief [--signals-registry PATH] [--signals-fixture-dir DIR] [--signals-out DIR] [--signals-now ISO]` (실패해도 종료 코드 0 · 솔직한 요약).
+- **`tests/test_jarvis_v23.py` (42건)** — 스프레드 기록·기준 초과 경고·임계치 env·변조 거부·같은 시각 모순 유지 · 레지스트리 검증 20종 · 템플릿 4종 · 픽스처 모드 · ETag/304 캐시·오래된 304 · 리다이렉트 가드 · 429 백오프·타임아웃·회로 차단기 · refresh 훅(성공/실패/오래됨/미수집/CLI) · 데몬 기본 OFF·고장 레지스트리에도 틱 생존.

@@ -454,6 +454,12 @@ def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None, signa
         lines.append(signal_mod.safe_signal_line(rec, env=env))
     if len(usable) > limit:
         lines.append(f"· 외 {len(usable) - limit}건")
+    # v23 — 출처 간 값 차이 경고를 숨기지 않는다(기본 기준 0.5% 초과 시).
+    for rec in usable[:limit]:
+        spread_line = signal_mod.spread_warning(rec)
+        if spread_line:
+            lines.append(spread_line)
+            warnings.append(f"시그널 출처 간 차이 — {rec.get('label')}")
     if summary["stale"]:
         lines.append(f"오래된 시그널 {summary['stale']}건 제외 — 다시 수집이 필요해요")
         warnings.append(f"시그널 오래됨 {summary['stale']}건 제외")
