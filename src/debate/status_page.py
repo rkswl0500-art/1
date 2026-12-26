@@ -515,7 +515,7 @@ def render_html(model: dict) -> str:
             + mem_html
             + ("<p class='note warn-t'>캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않았어요</p>"
                if sit.get("coverage_unknown") else "")
-            + "<p class='note'>미리보기 — 알림 예약·발송을 제어하지 않아요(외부 호출 0)</p>"
+            + "<p class='note'>미리보기 — 알림 발송을 제어하지 않아요(외부 호출 0)</p>"
             + f"<p class='note'>{_esc(sit.get('prompt_hint'))}</p></section>"
         )
 

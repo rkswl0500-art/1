@@ -338,4 +338,4 @@ def test_p0_only_modes_hide_deferred_and_memory_bodies_from_all_outputs(tmp_path
     (snap / "calendar.json").write_text(_json.dumps([_row("데이", six.replace(hour=8), 12)]), encoding="utf8")
     model = status_page.collect_status(six, root, {"ALLOW_PAID_API": "0"}, doctor_checks=None)
     html_text = status_page.render_html(model)
-    assert "캘린더 조회 범위 미확인" in html_text and "미리보기 — 알림 예약·발송을 제어하지 않아요" in html_text
+    assert "캘린더 조회 범위 미확인" in html_text and "미리보기 — 알림 발송을 제어하지 않아요" in html_text

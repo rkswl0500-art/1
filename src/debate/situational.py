@@ -395,7 +395,7 @@ def render_text(result: dict, *, plan: dict | None = None, now: datetime | None 
         lines.append("· " + summary_line)
     for note in result.get("notes") or []:
         lines.append(f"· 참고: {note}")
-    lines.append("· 이 브리핑은 미리보기예요 — 알림 예약·발송을 제어하지 않아요")
+    lines.append("· 이 브리핑은 미리보기예요 — 알림 발송을 제어하지 않아요")
     lines.append(f"· {result['prompt_hint']}")
     lines.append("· 외부 호출 0회 · 유료 0")
     return "\n".join(lines)
