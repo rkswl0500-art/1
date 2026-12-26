@@ -1035,7 +1035,9 @@ def test_changed_adapter_url_and_domains_disable_previous_source_recovery(tmp_pa
     reg2 = _write_yaml(tmp_path / "v2.yaml", _registry([a_v2], domains=["other-example.org"]))
     later = NOW + timedelta(minutes=10)
     second = signals_live.refresh_before_brief(reg2, out, now=later, env=ENV0, fixture_dir=tmp_path / "empty")
-    assert second["written"] is False and second["partial"] is False and second["usable"] == 1
+    assert second["written"] is False and second["partial"] is False and second["usable"] == 0
+    assert second["existing_used"] is False and second["ok"] is False
+    assert any("어댑터 설정이 바뀌어" in n and "쓰지 않습니다" in n for n in second["notices"])
     # 새 레지스트리의 수집이 실패해도 이전 스냅샷(다른 허용 도메인 출처)을 새 스냅샷으로 다시 저장하지 않는다
     r = signals_live.collect_registry(signals_live.load_registry(reg2), out_dir=out, now=later, env=ENV0,
                                       fixture_dir=tmp_path / "empty")
@@ -1057,3 +1059,106 @@ def test_changed_adapter_url_and_domains_disable_previous_source_recovery(tmp_pa
     assert saved3["signals"][0]["value"] == 1339.90
     assert saved3["partial"] == {"sources": ["환율 A"], "fallback_items": 0, "dropped_sources": ["환율 A"]}
     assert "example.com" not in json.dumps(saved3)
+
+
+# ── v23 리뷰 4 보강 (아스트라 2건) ────────────────────────────────────────────────
+def test_config_change_blocks_old_snapshot_for_briefing_even_when_all_fail(tmp_path):
+    a_v1 = {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+            "rate_field": "rate", "time_field": "updated_at"}
+    reg1 = _write_yaml(tmp_path / "v1.yaml", _registry([a_v1], domains=["example.com"]))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}))
+    assert signals_live.refresh_before_brief(reg1, out, now=NOW, env=ENV0, fixture_dir=fx1)["written"] is True
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    assert saved["adapters"] == {"fx-a": signals_live.adapter_fingerprint(signals_live.load_registry(reg1)["adapters"][0])}
+    before = (out / "signals.json").read_bytes()
+    # 같은 레지스트리·전부 실패 → 기존 신선 스냅샷 사용(호환)
+    same = signals_live.refresh_before_brief(reg1, out, now=NOW + timedelta(minutes=1), env=ENV0,
+                                              fixture_dir=tmp_path / "empty")
+    assert same["existing_used"] is True and same["usable"] == 1
+    # 허용 도메인·URL 이 바뀐 레지스트리·전부 실패 → 기존 파일은 보존하되 쓰지 않는다(usable 0 · existing_used False)
+    a_v2 = {**a_v1, "url": "https://fx.other-example.org/a.json"}
+    reg2 = _write_yaml(tmp_path / "v2.yaml", _registry([a_v2], domains=["other-example.org"]))
+    changed = signals_live.refresh_before_brief(reg2, out, now=NOW + timedelta(minutes=2), env=ENV0,
+                                                fixture_dir=tmp_path / "empty")
+    assert changed["written"] is False and changed["usable"] == 0 and changed["existing_used"] is False
+    assert changed["ok"] is False
+    assert any("어댑터 설정이 바뀌어" in n for n in changed["notices"])
+    assert (out / "signals.json").read_bytes() == before                 # 파일은 보존
+    brief = signals_live.briefing_signals(changed, out_dir=out, now=NOW + timedelta(minutes=2), env=ENV0,
+                                           registry=signals_live.load_registry(reg2))
+    assert brief["signals"] is None and "어댑터 설정이 바뀌어" in (brief["signals_error"] or "")
+    assert brief["usable"] == 0
+    # snapshot adapters 변조는 검증기가 거부
+    bad = json.loads(json.dumps(saved))
+    bad["adapters"] = {"fx-a": "NOT-HEX"}
+    with pytest.raises(signals.SignalError, match="adapters"):
+        signals.validate_signals(bad, now=NOW, env=ENV0)
+
+
+def test_daemon_ignores_snapshot_after_registry_config_change_for_briefing_and_proactive(tmp_path):
+    from debate.jarvis import Daemon, Demo
+
+    root = tmp_path / "d"
+    (root / "config").mkdir(parents=True)
+    adapters = [{"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+                 "rate_field": "rate", "time_field": "updated_at"}]
+    reg1 = _write_yaml(root / "config" / "signals.yaml", _registry(adapters, domains=["example.com"]))
+    out = root / "state" / "snapshots"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW - timedelta(minutes=5))}))
+    assert signals_live.refresh_before_brief(reg1, out, now=NOW - timedelta(minutes=4), env=ENV0,
+                                              fixture_dir=fx1)["written"] is True
+
+    class _Clock:
+        def __call__(self):
+            return NOW
+
+    env = {"ALLOW_PAID_API": "0", "SIGNALS_ENABLED": "0", "DIGEST_SNAPSHOT_DIR": str(out),
+           "SIGNALS_REGISTRY": str(root / "config" / "signals.yaml")}
+    app = Daemon(root, _RecWeb(), Demo(), env, True, clock=_Clock())
+    data, err = app._digest_signals_state(NOW)
+    assert err is None and data is not None and app._digest_signals(NOW) is not None
+    # 레지스트리 어댑터 설정 변경 → 옛 스냅샷은 파일이 있어도 브리핑·능동 알림용으로 돌려주지 않는다
+    adapters2 = [{**adapters[0], "url": "https://fx.other-example.org/a.json"}]
+    _write_yaml(root / "config" / "signals.yaml", _registry(adapters2, domains=["other-example.org"]))
+    data2, err2 = app._digest_signals_state(NOW)
+    assert data2 is None and "어댑터 설정이 바뀌어" in (err2 or "")
+    assert app._digest_signals(NOW) is None
+    assert (out / "signals.json").is_file()                               # 파일 자체는 보존
+
+
+def test_recovery_count_follows_final_integrated_snapshot(tmp_path):
+    adapters = [
+        {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-b", "template": "fx_json", "url": FX_B_URL, "source": "환율 B", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    # 1차(NOW-3분): 두 출처 같은 시각·1.1% 차이 → 모순으로 격리(스냅샷 저장 안 됨)이지만 캐시에는 둘 다 저장
+    fx0 = tmp_path / "fx0"
+    fx0.mkdir()
+    (fx0 / "fx-a.json").write_text(json.dumps({"rate": 1330.00, "updated_at": _iso(NOW - timedelta(minutes=3))}))
+    (fx0 / "fx-b.json").write_text(json.dumps({"rate": 1345.00, "updated_at": _iso(NOW - timedelta(minutes=3))}))
+    r0 = signals_live.refresh_before_brief(registry_path, out, now=NOW - timedelta(minutes=2), env=ENV0,
+                                            fixture_dir=fx0)
+    assert r0["written"] is False and r0["usable"] == 0
+    # 2차(NOW): A 새 값 1331.0 · B 실패 → B 캐시(3분 전 1345.0) 복구 후보 → 그러나 최종 통합에서 같은 시각 모순 격리
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1331.00, "updated_at": _iso(NOW)}))
+    r1 = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV0, fixture_dir=fx1)
+    assert r1["written"] is False and r1["usable"] == 0
+    assert r1["partial"] is False or r1["usable"] == 0
+    collected = signals_live.collect_registry(signals_live.load_registry(registry_path), out_dir=out, now=NOW,
+                                              env=ENV0, fixture_dir=fx1)
+    assert collected["snapshot"]["signals"] == []                          # 최종 통합 결과 복구 데이터 0건
+    assert collected["carried"] == 0                                      # fallback_items 0
+    assert collected["dropped_sources"] == ["환율 B"] and collected["failed_sources"] == ["환율 B"]
+    assert collected["partial_info"] == {"sources": ["환율 B"], "fallback_items": 0, "dropped_sources": ["환율 B"]}
+    assert any("빠졌습니다" in w for w in collected["warnings"])

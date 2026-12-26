@@ -432,16 +432,39 @@ class Daemon:
             return None
         return daily_digest.load_json(path)
 
+    def _signals_registry_mismatch(self, data):
+        """v23 — 스냅샷의 어댑터 설정 지문이 현재 SIGNALS_REGISTRY 와 다르면 사유. 파일은 보존하되 브리핑·능동 알림 금지."""
+        from . import signals_live
+
+        if not isinstance(data, dict) or "adapters" not in data:
+            return None
+        base = Path((self._env.get("SIGNALS_REGISTRY") or signals_live.DEFAULT_REGISTRY_PATH).strip()
+                    or signals_live.DEFAULT_REGISTRY_PATH)
+        if not base.is_absolute():
+            base = self.root / base
+        if not base.is_file():
+            return None
+        try:
+            registry = signals_live.load_registry(base)
+        except Exception:  # noqa: BLE001 - 레지스트리가 깨졌으면 다른 검증에 맡긴다
+            return None
+        return signals_live.config_mismatch(data, registry)
+
     def _digest_signals_state(self, now):
         """v22 — (검증된 스냅샷 | None, 오류 사유 | None). 파일이 없으면 (None, None) = 미수집.
 
         손상된 스냅샷은 None 으로 뭉개지 않고 사유를 돌려줘 브리핑에 오류 안내 절이 남게 한다.
+        v23 — 어댑터 설정이 바뀐 뒤의 옛 스냅샷은 파일을 보존하되 브리핑·능동 알림에 쓰지 않는다.
         """
         try:
             data = self._digest_snapshot("signals")
             if data is None:
                 return None, None
             signals.validate_signals(data, now=now, env=self._env)
+            mismatch = self._signals_registry_mismatch(data)
+            if mismatch:
+                self.digest_last_error = "signals: config_mismatch"[:160]
+                return None, mismatch[:160]
             return data, None
         except (daily_digest.DigestInputError, signals.SignalError, ValueError, TypeError) as exc:
             reason = f"{type(exc).__name__}: {str(exc)[:100]}"[:160]
