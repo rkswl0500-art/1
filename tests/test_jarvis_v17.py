@@ -95,10 +95,15 @@ def test_window_hours_default_configurable_and_validated():
     for bad in ("0", "-1", "337", "abc", "48.5", "1e3"):
         with pytest.raises(ValueError, match="CALENDAR_WINDOW_HOURS"):
             calendar.parse_window_hours(bad)
-    start, end = calendar.query_range(NOW)
+    start, end = calendar.coverage_range(NOW)
     assert start == NOW - timedelta(days=7) and end == NOW + timedelta(hours=168)
+    # 요청 범위는 양옆 24시간 여유 포함 — 정규화(08:00 로깅→20:00)가 원본과 어긋나는 구간을 놓치지 않게
+    q_start, q_end = calendar.query_range(NOW)
+    assert q_start == NOW - timedelta(days=7, hours=24) and q_end == NOW + timedelta(hours=192)
     with pytest.raises(ValueError):
         calendar.query_range(NOW, 0)
+    with pytest.raises(ValueError):
+        calendar.coverage_range(NOW, 999)
 
 
 async def test_poll_and_detect_use_window_and_boundaries():
@@ -148,7 +153,7 @@ async def test_daemon_requests_7day_window_and_stores_coverage(tmp_path):
     app = Daemon(tmp_path, web, Demo_ledger(), _env(WEEKLY_BRIEF="1", WATCH_SLACK="0"), True,
                  calendar_source=source, clock=clock)
     await app.tick()
-    assert source.calls == [(SUNDAY - timedelta(days=7), SUNDAY + timedelta(hours=168))]
+    assert source.calls == [(SUNDAY - timedelta(days=7, hours=24), SUNDAY + timedelta(hours=192))]
     assert app.state["last_calendar_coverage"] == [
         (SUNDAY - timedelta(days=7)).isoformat(), (SUNDAY + timedelta(hours=168)).isoformat()]
     posts = [p for p in web.posts if "주간 브리핑" in (p["text"] or "")]
@@ -167,7 +172,7 @@ async def test_calendar_window_env_48_restores_partial_and_invalid_env_raises(tm
                  _env(WEEKLY_BRIEF="1", WATCH_SLACK="0", CALENDAR_WINDOW_HOURS="48"), True,
                  calendar_source=source, clock=clock)
     await app.tick()
-    assert source.calls == [(SUNDAY - timedelta(days=7), SUNDAY + timedelta(hours=48))]
+    assert source.calls == [(SUNDAY - timedelta(days=7, hours=24), SUNDAY + timedelta(hours=72))]
     posts = [p for p in web.posts if "주간 브리핑" in (p["text"] or "")]
     text = "\n".join(b["text"]["text"] for b in posts[0]["blocks"][1:])
     assert "앞으로 48시간까지만 덮어요" in text and "합계 1교대" not in text
@@ -312,6 +317,13 @@ async def test_daemon_proactive_weekly_high_fires_once_per_iso_week(tmp_path):
     source.rows = rows2
     await app.tick()
     assert len([p for p in web.posts if "최근 7일 근무가 48.0시간" in (p["text"] or "")]) == 1
+    # 같은 ISO 주의 일요일(월요일 발송 6일 뒤)에도 다시 나가지 않는다 — 쿨다운 168시간
+    clock.now = NOW + timedelta(days=6)
+    assert clock.now.isocalendar()[:2] == NOW.isocalendar()[:2]
+    rows_sun = [_row("데이", clock.now - timedelta(days=d) + timedelta(hours=1), 12) for d in (1, 2, 3, 4)]
+    source.rows = rows_sun
+    await app.tick()
+    assert len([p for p in web.posts if "최근 7일 근무가 48.0시간" in (p["text"] or "")]) == 1
     # 다음 주가 되면 새 주 id 라 다시 울린다
     clock.now = NOW + timedelta(days=7)
     rows3 = [_row("데이", clock.now - timedelta(days=d) + timedelta(hours=1), 12) for d in (1, 2, 3, 4)]
@@ -320,26 +332,32 @@ async def test_daemon_proactive_weekly_high_fires_once_per_iso_week(tmp_path):
     assert len([p for p in web.posts if "최근 7일 근무가 48.0시간" in (p["text"] or "")]) == 2
 
 
-def test_status_page_uses_last_calendar_coverage_for_weekly_hours(tmp_path):
+def test_status_page_never_mixes_state_coverage_with_snapshot_rows(tmp_path):
     now = SUNDAY
     rows = [_row("데이", now - timedelta(days=1) + timedelta(hours=11), 12)]     # 12/26 08:00~20:00 (지난 7일)
     snap_dir = tmp_path / "state" / "snapshots"
     snap_dir.mkdir(parents=True)
     (snap_dir / "calendar.json").write_text(json.dumps(rows), encoding="utf8")
+    # 데몬 state 의 실시간 조회 범위(last_calendar_coverage)가 있어도 별도 스냅샷에 적용하지 않는다
     (tmp_path / "state" / "processed.json").write_text(json.dumps({
         "last_calendar_coverage": [(now - timedelta(days=7)).isoformat(),
                                    (now + timedelta(hours=168)).isoformat()],
     }), encoding="utf8")
     model = status_page.collect_status(now, tmp_path, {}, doctor_checks=None)
-    assert model["plan"]["fatigue"]["weekly_ready"] is True
-    assert model["plan"]["fatigue"]["weekly_hours"] == 12.0
-    html_text = status_page.render_html(model)
-    assert "최근 7일 12.0시간" in html_text
-    # coverage 가 없으면(예전 state) 숫자를 지어내지 않는다
-    (tmp_path / "state" / "processed.json").write_text(json.dumps({"done": []}), encoding="utf8")
-    model2 = status_page.collect_status(now, tmp_path, {}, doctor_checks=None)
-    assert model2["plan"]["fatigue"]["weekly_ready"] is False
-    assert "계산 불가" in status_page.render_html(model2)
+    assert model["plan"]["fatigue"]["weekly_ready"] is False
+    assert "계산 불가" in status_page.render_html(model)
+    # 같은 조회 결과로 스냅샷과 범위를 함께 넘겼을 때만(명시적) 숫자를 낸다
+    model2 = status_page.collect_status(
+        now, tmp_path, {}, doctor_checks=None,
+        calendar_coverage=(now - timedelta(days=7), now + timedelta(hours=168)))
+    assert model2["plan"]["fatigue"]["weekly_ready"] is True
+    assert model2["plan"]["fatigue"]["weekly_hours"] == 12.0
+    assert "최근 7일 12.0시간" in status_page.render_html(model2)
+    # 범위가 지난 7일을 덮지 않으면 숫자를 내지 않는다
+    model3 = status_page.collect_status(
+        now, tmp_path, {}, doctor_checks=None,
+        calendar_coverage=(now - timedelta(days=2), now + timedelta(hours=168)))
+    assert model3["plan"]["fatigue"]["weekly_ready"] is False
 
 
 def test_digest_window_hours_default_168_and_configurable():
@@ -369,3 +387,132 @@ def test_proactive_fatigue_weekly_high_id_uses_iso_week():
     assert trig[0]["cooldown_hours"] == proactive.WEEKLY_FATIGUE_COOLDOWN_HOURS
     end_of_day = (NOW.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat()
     assert trig[0]["expires"] == end_of_day
+
+
+# ── v17 리뷰 보강 회귀 테스트 ────────────────────────────────────────────────────
+class ContainedCalendar:
+    """원본 일정의 [start, end] 가 조회 범위 안에 **완전히** 들어오는 행만 돌려주는 소스.
+
+    경계에 걸친 일정을 돌려주지 않는 조달자를 흉내 낸다 — v17 보강의 여유 구간(±24h)이 없으면
+    원본 08:00 로깅 나이트(정규화 20:00~08:00)가 조회 경계에서 통째로 빠질 수 있다.
+    """
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    async def events(self, start, end):
+        self.calls.append((start, end))
+        out = []
+        for r in self.rows:
+            s, e = calendar.instant(r["start"]), calendar.instant(r["end"])
+            if s >= start and e <= end:
+                out.append(r)
+        return out
+
+
+async def test_query_margin_keeps_night_shift_clipped_to_coverage(tmp_path):
+    # 일요일 21:00 기준: 지난 7일 = [12/20 21:00, 12/27 21:00]. 12/20 08:00 로깅 나이트 → 정규화 12/20 20:00~12/21 08:00.
+    # 검증 범위와 겹치는 부분은 11시간(21:00~08:00) — 원본 시각은 범위 시작보다 13시간 앞선다.
+    night = _row("나이트", datetime(2026, 12, 20, 8, 0, tzinfo=KST), 25)      # 원본 12/20 08:00 ~ 12/21 09:00
+    source = ContainedCalendar([night])
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WEEKLY_BRIEF="1", WATCH_SLACK="0"), True,
+                 calendar_source=source, clock=Clock(SUNDAY))
+    await app.tick()
+    # 요청은 검증 범위보다 양쪽 24시간 넓다
+    assert source.calls == [(SUNDAY - timedelta(days=7, hours=24), SUNDAY + timedelta(hours=192))]
+    posts = [p for p in web.posts if "주간 브리핑" in (p["text"] or "")]
+    text = "\n".join(b["text"]["text"] for b in posts[0]["blocks"][1:])
+    assert "지난 7일 근무 11.0시간" in text                       # 정규화 뒤 범위로 잘라 11시간(12시간 아님)
+    # 여유 없는 범위로 같은 소스를 부르면 원본 시각이 범위보다 앞서서 통째로 빠진다(보강 이유)
+    rows_no_margin = await source.events(SUNDAY - timedelta(days=7), SUNDAY + timedelta(hours=168))
+    assert rows_no_margin == []
+
+
+def test_all_day_shift_rows_are_capped_at_12h_not_24h():
+    day = shifts.normalize([_allday("데이", "2026-12-29")])
+    assert len(day) == 1 and day[0]["hours"] == 12.0
+    assert day[0]["start"] == datetime(2026, 12, 29, 8, 0, tzinfo=KST)
+    assert day[0]["end"] == datetime(2026, 12, 29, 20, 0, tzinfo=KST)
+    night = shifts.normalize([_allday("나이트", "2026-12-29")])
+    assert night[0]["hours"] == 12.0 and night[0]["start"].hour == 20 and night[0]["end"].hour == 8
+    weekly = weekly_brief.build_weekly(SUNDAY, calendar_rows=[_allday("데이", "2026-12-29")],
+                                       cards_snapshot=None, budget=None, usage_rows=[],
+                                       coverage=(SUNDAY - timedelta(days=7), SUNDAY + timedelta(hours=168)))
+    text = "\n".join(line for sec in weekly["sections"] for line in sec["lines"])
+    assert "데이 12/29 08:00~12/29 20:00 KST (12.0시간)" in text and "24.0시간" not in text
+
+
+def test_weekly_conflict_titles_anonymized_by_default_shown_only_when_enabled():
+    now = SUNDAY
+    rows = [
+        _row("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 12),
+        _row("수민이 생일 연세리더스치과 예약", datetime(2026, 12, 29, 10, 0, tzinfo=KST), 1, rid="ev1"),
+    ]
+    cover = (now - timedelta(days=7), now + timedelta(hours=168))
+    weekly = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=None, budget=None,
+                                       usage_rows=[], coverage=cover)
+    text = "\n".join(line for sec in weekly["sections"] for line in sec["lines"])
+    md = weekly_brief.render_markdown(weekly)
+    slack = json.dumps(weekly_brief.render_slack_blocks(weekly), ensure_ascii=False)
+    assert "⚠ 근무 충돌: 12/29 10:00~12/29 11:00 일정 (데이 근무와 겹침)" in text
+    for out in (text, md, slack):
+        assert "수민이" not in out and "연세리더스" not in out
+    shown = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=None, budget=None,
+                                      usage_rows=[], coverage=cover, show_titles=True)
+    shown_text = "\n".join(line for sec in shown["sections"] for line in sec["lines"])
+    assert "수민이 생일 연세리더스치과 예약" in shown_text          # 명시적 설정에서만 원문
+
+
+async def test_stale_calendar_jobs_are_dropped_before_send(tmp_path):
+    source = RecordingCalendar([])                      # 이제 충돌 일정이 없다(취소·변경·지나감)
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WATCH_SLACK="0"), True,
+                 calendar_source=source, clock=Clock(NOW))
+    key = "calendar:ev9:v1"
+    app.state["jobs"][key] = {"topic": "일정 데이 충돌 · 12/29 10:00~11:00 KST 대응안 검토. 회의",
+                              "user": "", "thread": None, "urgent": False,
+                              "expires": (NOW + timedelta(days=2)).isoformat()}
+    app.save()
+    await app.tick()
+    assert key not in app.state["jobs"] and key in app.state["done"]
+    assert app.state["calendar_cancelled"][-1]["key"] == key
+    assert web.posts == []
+
+
+async def test_calendar_jobs_held_when_fetch_fails_and_ambiguous_untouched(tmp_path):
+    class DownCalendar:
+        async def events(self, start, end):
+            raise RuntimeError("calendar down")
+
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WATCH_SLACK="0"), True,
+                 calendar_source=DownCalendar(), clock=Clock(NOW))
+    key = "calendar:ev9:v1"
+    app.state["jobs"][key] = {"topic": "일정 데이 충돌 · 대응안 검토", "user": "", "thread": None,
+                              "urgent": False, "expires": (NOW + timedelta(days=2)).isoformat()}
+    app.save()
+    with pytest.raises(RuntimeError):
+        await app.tick()
+    assert key in app.state["jobs"] and web.posts == []     # 조회 실패 → 보류(발송·취소 안 함)
+    assert "calendar_cancelled" not in app.state
+
+
+async def test_calendar_fallback_queue_queued_cancelled_ambiguous_kept(tmp_path):
+    qdir = tmp_path / "logs" / "fallback"
+    qdir.mkdir(parents=True)
+    base = {"channel": "C1", "thread_ts": None, "created_at": NOW.isoformat(), "attempts": 0,
+            "last_error": None, "delivered_at": None, "ts": None, "email_file": None, "payload_file": None}
+    stale = dict(base, id="a1", key="calendar:ev1:v1", content_id="c1", text="일정 알림(취소됨)", status="queued")
+    amb = dict(base, id="a2", key="calendar:ev2:v1", content_id="c2", text="일정 알림(불명)", status="ambiguous")
+    (qdir / "queue.jsonl").write_text(
+        json.dumps(stale, ensure_ascii=False) + "\n" + json.dumps(amb, ensure_ascii=False) + "\n", encoding="utf8")
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WATCH_SLACK="0"), True,
+                 calendar_source=RecordingCalendar([]), clock=Clock(NOW))
+    await app.tick()
+    by_id = {e["id"]: e for e in app.notifier.entries}
+    assert by_id["a1"]["status"] == "cancelled" and by_id["a1"]["cancel_reason"] == "calendar_stale"
+    assert by_id["a2"]["status"] == "ambiguous"             # 불명 항목은 이력 대조 규칙에 맡긴다
+    assert [p for p in web.posts if "일정 알림" in (p["text"] or "")] == []

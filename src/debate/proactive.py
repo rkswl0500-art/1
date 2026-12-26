@@ -33,8 +33,10 @@ from .watchers.calendar import KST
 
 DEFAULT_COOLDOWN_HOURS = 24
 D1_COOLDOWN_HOURS = 12
-#: v17 — 주간 과로(주 48시간 이상)는 주 1회 트리거다: 같은 ISO 주에는 한 번만 말을 건다.
-WEEKLY_FATIGUE_COOLDOWN_HOURS = 144
+#: v17 — 주간 과로(주 48시간 이상)는 같은 ISO 주에 한 번만 말을 건다.
+#: id 가 ISO 주 단위(`fatigue:weekly_high:2026-W53`)이고 쿨다운을 168시간(7일)으로 두므로
+#: 월요일에 보냈으면 같은 주 일요일에도 쿨다운 안이라 다시 나가지 않는다(6일이면 144h 뒤 재발송 됨).
+WEEKLY_FATIGUE_COOLDOWN_HOURS = 168
 SIGNAL_MAX_AGE_HOURS = 24
 FUTURE_SKEW_MINUTES = 5
 RECORD_KEEP_DAYS = 30

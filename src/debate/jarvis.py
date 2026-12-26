@@ -149,9 +149,13 @@ class Daemon:
         # v14: 능동 트리거 엔진 · 일요일 21:00 주간 브리핑 (기본 0 = 꺼짐)
         self.proactive_enabled = _flag(env, "PROACTIVE", "0")
         self.weekly_enabled = _flag(env, "WEEKLY_BRIEF", "0")
+        # v17 보강: 주간 브리핑의 일반 일정 제목은 기본 익명화('일정') — WEEKLY_SHOW_TITLES=1 일 때만 원문
+        self.weekly_show_titles = _flag(env, "WEEKLY_SHOW_TITLES", "0")
         # v17: 캘린더 조회 창(시간) — 기본 168(7일). CALENDAR_WINDOW_HOURS=48 이면 v16 이전과 같이 48시간.
         self.calendar_window_hours = calendar.window_from_env(env)
         self._calendar_coverage = None
+        self._calendar_checked = False
+        self._calendar_valid_keys = None
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
         self._proactive_valid = None
@@ -667,6 +671,53 @@ class Daemon:
             self.save()
         return cancelled
 
+    # ── v17 — 일정(calendar:) 알림 보내기 직전 재검증 ────────────────────────────
+    def _calendar_entry_allowed(self, entry) -> bool:
+        """폴백 큐의 일정 알림이 지금 전달돼도 되는지 — 이번 틱 조회 결과로 재검증(fail-closed)."""
+        key = entry.get("key")
+        if not isinstance(key, str) or not key.startswith("calendar:"):
+            return True
+        if self.calendar is None:
+            return True                       # 캘린더 감시를 꺼 둔 설치 — 검증 대상 아님(기존 동작)
+        if not self._calendar_checked:
+            return False                      # 이번 틱 조회 실패 → 보류(hold)
+        return key in (self._calendar_valid_keys or set())
+
+    def revalidate_calendar_jobs(self, now):
+        """v17 — 조회 창이 7일로 넓어져 오래된 충돌 알림이 남을 수 있다. 보내기 직전 재검증한다.
+
+        - 이번 틱 캘린더 조회가 성공했으면: 지금도 `calendar.detect` 가 내는 키인지 대조해
+          취소·변경(updated)·지나간 일정의 대기 작업(state.jobs)과 폴백 큐의 queued 항목을 버린다.
+        - 조회 실패(hold): 아무것도 취소하지 않고 발송도 보류한다.
+        - 폴백 큐 ambiguous(게시 여부 불명)는 이력 대조 규칙에 맡기고 건드리지 않는다(cancel_queued 는 queued 만).
+        - 버린 키는 v5 규약대로 `done` 에도 남긴다(같은 calendar:<id>:<updated> 를 다시 알리지 않는다).
+          `calendar_cancelled` 에는 언제·무엇을 버렸는지 기록만 남긴다.
+        """
+        if self.calendar is None or not self._calendar_checked:
+            return []
+        valid = self._calendar_valid_keys or set()
+        s = self.state
+        cancelled = []
+        for key, job in list(s["jobs"].items()):
+            if not key.startswith("calendar:") or job.get("sending"):
+                continue
+            if key not in valid:
+                del s["jobs"][key]
+                s["done"].append(key)
+                log = s.setdefault("calendar_cancelled", [])
+                log.append({"key": key[:160], "at": now.isoformat()})
+                s["calendar_cancelled"] = log[-50:]
+                cancelled.append(key)
+        if cancelled:
+            self.save()
+
+        def _queued_stale(entry) -> bool:
+            key = entry.get("key")
+            return isinstance(key, str) and key.startswith("calendar:") and key not in valid
+
+        cancelled += self.notifier.cancel_queued(_queued_stale, reason="calendar_stale")
+        return cancelled
+
     def queue_weekly(self, now, calendar_rows):
         """v14: 일요일 21:00 주간 브리핑 1회 — 키 weekly:YYYY-MM-DD (P1 · blocks + Markdown 폴백)."""
         key = weekly_brief.due_key(now)
@@ -695,6 +746,7 @@ class Daemon:
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             thresholds=self.thresholds, paid_allowed=self.paid_allowed, coverage=coverage,
+            show_titles=self.weekly_show_titles,
         )
         markdown = weekly_brief.render_markdown(weekly)
         payload = weekly_brief.render_slack_blocks(weekly)
@@ -927,7 +979,7 @@ class Daemon:
             priority = entry.get("priority")
             if self.quiet.enabled and quiet["quiet"] and priority and priority not in quiet["allowed"]:
                 return False
-            return self._proactive_entry_allowed(entry)
+            return self._proactive_entry_allowed(entry) and self._calendar_entry_allowed(entry)
         self.notifier.set_policy(allow)
 
     async def flush_digest(self, quiet):
@@ -965,6 +1017,9 @@ class Daemon:
         self._proactive_valid = None
         self._proactive_shift_checked = False
         self._calendar_coverage = None
+        # v17 — 일정 알림 재검증 상태: 이번 틱에 캘린더를 읽었는지와 지금 유효한 일정 키
+        self._calendar_checked = False
+        self._calendar_valid_keys = None
         if now is None:
             now = self.call_now()
         else:
@@ -1020,15 +1075,19 @@ class Daemon:
                     s["cursors"][name] = max(high, cursor, key=float)
                     self.notifier.note_poll_success(now)
                 elif name == "calendar":
+                    # 요청 범위는 여유(±24시간) 포함 — 검증 범위(coverage)는 [지금-7일, 지금+창] 그대로다.
                     cal_start, cal_end = calendar.query_range(now, self.calendar_window_hours)
+                    cov_start, cov_end = calendar.coverage_range(now, self.calendar_window_hours)
                     rows = await source.events(cal_start, cal_end)
                     events = briefing.schedule(rows)       # 정규화가 성공한 뒤에만 브리핑 입력으로 넘긴다
                     calendar_rows = rows
-                    self._calendar_coverage = (cal_start, cal_end)
-                    s["last_calendar_coverage"] = [cal_start.isoformat(), cal_end.isoformat()]
+                    self._calendar_coverage = (cov_start, cov_end)
+                    s["last_calendar_coverage"] = [cov_start.isoformat(), cov_end.isoformat()]
                     shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
                     s["last_shifts"] = notify.shifts_to_state(shifts)
                     items = calendar.detect(events, now, window_hours=self.calendar_window_hours)
+                    self._calendar_valid_keys = set(items)
+                    self._calendar_checked = True
                 else:
                     items = await gmail.poll(source)
                     accepted = set(s.get("important", [])) & items.keys()
@@ -1117,6 +1176,11 @@ class Daemon:
             except Exception as exc:  # noqa: BLE001 - 트리거 평가 실패가 틱 전체를 막지 않게
                 self.proactive_last_error = f"proactive: {type(exc).__name__}"[:160]
                 errors.append(("proactive", type(exc).__name__))
+        # v17 — 일정 알림(calendar:)도 발송 직전에 이번 틱 조회 결과로 재검증한다(취소·변경 폐기, 조회 실패는 보류).
+        try:
+            self.revalidate_calendar_jobs(now)
+        except Exception as exc:  # noqa: BLE001 - 재검증 실패가 틱 전체를 막지 않게
+            errors.append(("calendar_recheck", type(exc).__name__))
         if self.weekly_enabled:
             try:
                 self.queue_weekly(now, calendar_rows)
@@ -1164,6 +1228,11 @@ class Daemon:
                 # 보내기 직전 재검증: 취소 대상은 cancel_invalid_proactive 가 이미 지웠고,
                 # hold(검증 못 함 · 캘린더 없음)는 이번 틱에 보내지 않고 다음 틱으로 미룬다.
                 if self._proactive_job_state(job.get("proactive_id")) != "send":
+                    continue
+            if ts.startswith("calendar:") and self.calendar is not None and not job.get("sending"):
+                # v17 보내기 직전 재검증: 이번 틱 캘린더를 못 읽었으면 보류(hold),
+                # 지금 유효한 일정 키가 아니면(취소·변경·지나감) 보내지 않는다.
+                if not self._calendar_checked or ts not in (self._calendar_valid_keys or set()):
                     continue
             try:
                 await self.process(ts, job, now)
@@ -1714,6 +1783,7 @@ def weekly_cli(args):
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             coverage=weekly_coverage, paid_allowed=paid_allowed, sample_sources=sample,
+            show_titles=bool(args.weekly_show_titles),
         )
     except (daily_digest.DigestInputError, snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
         _fail2(f"주간 브리핑 입력 오류: {exc}")
@@ -1779,9 +1849,23 @@ def status_cli(args):
             _fail2(f"--status-budget: {exc}")
         if budget is None:
             _fail2("--status-budget: 파일이 없습니다")
+    coverage = None
+    if args.status_coverage_start or args.status_coverage_end:
+        if not (args.status_coverage_start and args.status_coverage_end):
+            _fail2("--status-coverage-start 와 --status-coverage-end 는 함께 주어야 합니다")
+        try:
+            scs = datetime.fromisoformat(args.status_coverage_start.strip().replace("Z", "+00:00"))
+            sce = datetime.fromisoformat(args.status_coverage_end.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail2("--status-coverage-start/--status-coverage-end: ISO 시각이 아닙니다")
+        if scs.tzinfo is None:
+            scs = scs.replace(tzinfo=calendar.KST)
+        if sce.tzinfo is None:
+            sce = sce.replace(tzinfo=calendar.KST)
+        coverage = (scs, sce)
     model = status_page.collect_status(
         now, root, env, calendar_rows=cal, cards_snapshot=cards, budget_snapshot=budget,
-        do_doctor=not args.status_no_doctor,
+        do_doctor=not args.status_no_doctor, calendar_coverage=coverage,
     )
     html_text = status_page.render_html(model)
     pii = status_page.pii_check_html(html_text, env)
@@ -1942,6 +2026,8 @@ def main():
                         help="--weekly 캘린더를 조회한 범위의 시작(주간 근무시간·다음 주 합계 판정용 — 끝과 함께)")
     parser.add_argument("--weekly-coverage-end", default=None, metavar="ISO",
                         help="--weekly 캘린더를 조회한 범위의 끝(시작과 함께)")
+    parser.add_argument("--weekly-show-titles", action="store_true",
+                        help="--weekly 근무 충돌 줄에 일반 일정 제목 원문을 표시(기본은 '일정'으로 익명화)")
     parser.add_argument("--pii-scan", nargs="*", metavar="PATH", default=None,
                         help="개인정보(PII) 스캔: 전화·이메일·카드(Luhn)·주민번호 모양·금지 문자열 (기본: 현재 폴더, 외부 호출 0)")
     parser.add_argument("--pii-history", action="store_true", help="--pii-scan 에서 과거 git 커밋의 추가 줄도 검사(보고만)")
@@ -1954,6 +2040,10 @@ def main():
     parser.add_argument("--status-cards", default=None, metavar="FILE", help="--render-status 카드 스냅샷 JSON")
     parser.add_argument("--status-budget", default=None, metavar="FILE", help="--render-status 예산 스냅샷 JSON")
     parser.add_argument("--status-no-doctor", action="store_true", help="--render-status 에서 doctor 진단 생략")
+    parser.add_argument("--status-coverage-start", default=None, metavar="ISO",
+                        help="--render-status 캘린더 행을 조회한 범위의 시작(같은 조회의 스냅샷일 때만 — 끝과 함께)")
+    parser.add_argument("--status-coverage-end", default=None, metavar="ISO",
+                        help="--render-status 캘린더 행을 조회한 범위의 끝(시작과 함께)")
     args = parser.parse_args()
     if args.pii_scan is not None:
         pii_cli(args)

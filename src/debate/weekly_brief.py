@@ -34,6 +34,9 @@ WEEKLY_WEEKDAY = 6            # 일요일 (월=0)
 WEEKLY_HOUR = 21
 SLACK_SECTION_LIMIT = 2800
 CLASH_LIMIT = 10
+#: v17 보강 — 일반 일정(근무가 아닌 일정)의 제목 기본값. 데몬은 실제 캘린더 원본을 넘기므로
+#: 제목은 기본적으로 익명화하고 `show_titles=True`(명시적 설정)일 때만 원문을 보인다.
+ANON_EVENT_TITLE = "일정"
 FUTURE_SKEW_MINUTES = 5
 MOCK_MODEL_PREFIXES = ("fake", "mock")
 
@@ -110,7 +113,7 @@ def _shift_line(s: dict) -> str:
 
 def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
                  coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
-                 sample_sources: list[str] | None = None) -> dict:
+                 sample_sources: list[str] | None = None, show_titles: bool = False) -> dict:
     """주간 요약을 한 통으로 조립한다(네트워크 0).
 
     usage_rows=None 은 '토큰 사용 로그 파일 없음'을 뜻한다(0회로 지어내지 않는다).
@@ -245,7 +248,8 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         except (KeyError, TypeError, ValueError):
             clashes = []
         for c in clashes[:CLASH_LIMIT]:
-            todo.append(f"⚠ 근무 충돌: {c['start']:%m/%d %H:%M}~{c['end']:%m/%d %H:%M} {c['title']} "
+            title = c["title"] if show_titles else ANON_EVENT_TITLE
+            todo.append(f"⚠ 근무 충돌: {c['start']:%m/%d %H:%M}~{c['end']:%m/%d %H:%M} {title} "
                         f"({', '.join(c['kinds'])} 근무와 겹침)")
         if len(clashes) > CLASH_LIMIT:
             todo.append(f"⚠ 근무 충돌 외 {len(clashes) - CLASH_LIMIT}건")
