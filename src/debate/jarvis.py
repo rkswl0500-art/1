@@ -2064,6 +2064,17 @@ def replay_v22_cli(args):
         raise SystemExit(1)
 
 
+def memory_cli(args):
+    """v27 개인 기억 저장소 — --remember / --recall / --forget / --context-summary (로컬 · 외부 호출 0)."""
+    from . import memory_store
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    code = memory_store.cli(args, root=Path.cwd(), env=dict(os.environ))
+    if code:
+        raise SystemExit(code)
+
+
 def replay_v26_cli(args):
     """v26 귀가 즉시 퀵스타트 통합 스트레스 리플레이 — 스프레드·재수집 폴백·archive-all·카드 갱신·env 점검(외부 요청 0 · 유료 0)."""
     from . import replay_v26
@@ -2732,6 +2743,21 @@ def main():
                         help="v22 지능형 코어 통합 E2E 리플레이 — 시그널·봇·조용한 시간·파이프라인 (외부 요청 0 · 유료 0)")
     parser.add_argument("--replay-v26", action="store_true",
                         help="v26 통합 스트레스 리플레이 — FX 스프레드·재수집 폴백·archive-all·update-card·init-env-check (외부 요청 0 · 유료 0)")
+    parser.add_argument("--remember", default=None, metavar="NOTE",
+                        help="v27 개인 기억 저장(state/memory.jsonl · 0600 · 개인정보 거부 · 외부 호출 0)")
+    parser.add_argument("--tag", default=None, metavar="TAG",
+                        help="--remember 태그: pref|fact|decision|shift")
+    parser.add_argument("--ttl-hours", type=float, default=None, metavar="H",
+                        help="--remember 임시 기억 만료(시간)")
+    parser.add_argument("--recall", default=None, metavar="QUERY",
+                        help="v27 기억 검색(로컬 · 외부 호출 0)")
+    parser.add_argument("--forget", default=None, metavar="ID",
+                        help="v27 기억 삭제(mem-xxxxxxxx)")
+    parser.add_argument("--context-summary", action="store_true",
+                        help="v27 기억 요약 출력(브리핑·라우터용)")
+    parser.add_argument("--memory-now", default=None, metavar="ISO", help="--remember/--recall/--forget/--context-summary 기준 시각")
+    parser.add_argument("--memory-path", default=None, metavar="PATH", help="기억 저장소 경로(기본 state/memory.jsonl)")
+    parser.add_argument("--memory-json", action="store_true", help="기억 명령 결과를 JSON 으로 출력")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -2900,6 +2926,10 @@ def main():
         return
     if args.init_env_check:
         init_env_check_cli(args)
+        return
+    if (args.remember is not None or args.recall is not None or args.forget is not None
+            or args.context_summary):
+        memory_cli(args)
         return
     if args.update_card:
         update_card_cli(args)
