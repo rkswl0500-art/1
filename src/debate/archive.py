@@ -1118,8 +1118,13 @@ def free_plan_report(
                 warnings.append(f"연동 앱이 {app_count}개로 한도({FREE_PLAN_APP_LIMIT}개)에 가깝습니다 — 쓰지 않는 앱을 정리하세요.")
         checks.append({"name": "연동 앱 수", "ok": ok, "detail": detail})
     else:
-        checks.append({"name": "연동 앱 수", "ok": None, "detail": f"미지정 — Slack 관리 → 앱에서 세어 SLACK_APP_COUNT 로 적으세요 (한도 {FREE_PLAN_APP_LIMIT}개)"})
-        warnings.append(f"연동 앱 수가 지정되지 않았습니다 — SLACK_APP_COUNT 로 세어 적어 주세요 (무료 플랜 한도 {FREE_PLAN_APP_LIMIT}개).")
+        # v19 — 읽기 전용 Slack API 로는 설치된 앱 목록을 조회할 수 없다. 세는 곳을 정확히 안내한다.
+        checks.append({"name": "연동 앱 수", "ok": None,
+                       "detail": f"미지정 — 읽기 전용 Slack API 로는 설치된 앱 목록을 조회할 수 없습니다. "
+                                 f"Slack 데스크톱 → 도구 및 설정 → 앱 관리(slack.com/apps/manage)에서 세어 "
+                                 f"SLACK_APP_COUNT 로 적으세요 (한도 {FREE_PLAN_APP_LIMIT}개)"})
+        warnings.append(f"연동 앱 수가 지정되지 않았습니다 — 읽기 전용 API 로는 셀 수 없으니 Slack → 도구 및 설정 → 앱 관리에서 "
+                        f"세어 SLACK_APP_COUNT 로 적어 주세요 (무료 플랜 한도 {FREE_PLAN_APP_LIMIT}개).")
 
     return {
         "generated_at": now.isoformat(),
@@ -1162,7 +1167,7 @@ def render_free_plan_checklist(report: dict) -> str:
         "- [ ] `jarvis-daemon --verify-archive <아카이브 폴더>` 로 파일 해시·건수 확인",
         "- [ ] 전환 후 `.env` 에 `SLACK_FREE_PLAN=1` 설정 (90일 경계 가드 켜기)",
         "- [ ] 아카이브할 공개·비공개 채널을 모두 목록에 올리고 빠진 채널이 없는지 확인",
-        f"- [ ] Slack 관리 → 앱 에서 연동 앱 수를 세어 {FREE_PLAN_APP_LIMIT}개 이하인지 확인 (쓰지 않는 앱은 정리)",
+        f"- [ ] Slack → 도구 및 설정 → 앱 관리(slack.com/apps/manage)에서 연동 앱 수를 세어 {FREE_PLAN_APP_LIMIT}개 이하인지 확인 (쓰지 않는 앱은 정리 · 읽기 전용 API 로는 셀 수 없음)",
         "- [ ] 90일 경계 이전 메시지의 로컬 아카이브를 외장 드라이브·개인 클라우드 등 두 곳 이상에 보관",
         "- [ ] ⚠ 아카이브 원문을 공개 Git 저장소에 절대 커밋하지 않는다 (.gitignore·별도 폴더 확인)",
         "- [ ] 무료 플랜 전환 후에는 Slack 에서 90일 이전 파일을 내려받을 수 없으니 필요한 파일은 전에 내려받기",

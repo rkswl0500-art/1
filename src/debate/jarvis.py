@@ -1511,6 +1511,38 @@ def free_plan_checklist_cli(args):
     print(archive.render_free_plan_checklist(report))
 
 
+def free_plan_prep_cli(args):
+    """--free-plan-prep: 무료 플랜 전환 전 마무리 점검 — 아카이브 전체 재검증 → 점검표 갱신 → 요약·종료 코드.
+
+    Slack 을 부르지 않는다(외부 호출 0). 증분 백업은 `--archive` 가 새 run 을 index 에 더한다(전환 전날 한 번 더).
+    종료 코드: 0 정상 · 2 아카이브 검증 실패 · 3 점검표 실패 항목(✗) 있음.
+    """
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
+    if not out.exists():
+        raise SystemExit(f"아카이브 폴더가 없습니다: {out} — 먼저 --archive 를 실행하세요")
+    verified = archive.verify_archive(out)
+    print(f"아카이브 재검증: {'통과' if verified['ok'] else '실패'} "
+          f"(아카이브 {verified.get('archives', 0)}개 · 파일 {verified.get('files_checked', 0)}개)")
+    for msg in verified.get("problems") or []:
+        print("  -", msg)
+    try:
+        report = _checklist_from_env(os.environ, out)
+    except ValueError as exc:
+        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
+    if not args.dry_run:
+        path = archive.write_checklist(out, report)
+        print(f"점검표 저장: {path}")
+    print(archive.render_free_plan_checklist(report))
+    bad = [c["name"] for c in report["checks"] if c["ok"] is False]
+    if not verified["ok"]:
+        raise SystemExit(2)
+    if bad:
+        print("실패 항목:", ", ".join(bad))
+        raise SystemExit(3)
+
+
 async def run(args):
     if not args.dry_run:
         load_dotenv(".env", encoding="utf-8-sig")
@@ -2096,6 +2128,8 @@ def main():
                         help="아카이브 폴더(또는 루트)의 파일 해시·크기·건수·index 를 검증 (외부 요청 0)")
     parser.add_argument("--free-plan-checklist", action="store_true",
                         help="Slack 무료 플랜 전환 점검표(90일 경계·채널 수·연동 앱 수)를 출력")
+    parser.add_argument("--free-plan-prep", action="store_true",
+                        help="v19 — 무료 플랜 전환 전 마무리: 아카이브 전체 재검증 + 점검표 갱신(ARCHIVE_DIR/free-plan-checklist.md) · 외부 호출 0")
     parser.add_argument("--check-deploy", action="store_true",
                         help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
     parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,
@@ -2262,6 +2296,8 @@ def main():
         verify_archive_cli(args)
     elif args.free_plan_checklist:
         free_plan_checklist_cli(args)
+    elif args.free_plan_prep:
+        free_plan_prep_cli(args)
     elif args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:
