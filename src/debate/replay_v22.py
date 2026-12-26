@@ -209,7 +209,8 @@ def _file_digest(root: Path) -> str:
 def _replay_bot(rp, work: Path, snap: dict) -> dict:
     root = _bot_root(work, snap)
     before = _file_digest(root)
-    env = {**BASE_ENV, "BOT_COMMANDS_ENABLED": "1", "BOT_ALLOWED_USERS": "U1", "BOT_ALLOWED_CHANNELS": "C1"}
+    env = {**BASE_ENV, "BOT_COMMANDS_ENABLED": "1", "BOT_ALLOWED_TEAMS": "T1",
+           "BOT_ALLOWED_USERS": "U1", "BOT_ALLOWED_CHANNELS": "C1"}
     router = bot_commands.BotRouter(root, env, now_fn=lambda: NOW)
     replies = {}
     t = NOW
@@ -233,30 +234,43 @@ def _replay_bot(rp, work: Path, snap: dict) -> dict:
     _report_check(rp, "무료전환 응답 — D-day", "D-" in replies["무료전환"]["reply"])
     _report_check(rp, "도움말 응답", "자비스 봇 명령" in replies["도움말"]["reply"])
 
-    # 중복 Slack 이벤트 — 같은 event_id 두 번 → 한 번만 응답
+    # 중복 Slack 이벤트 — 같은 event_id 두 번 · app_mention+message 두 갈래도 team:channel:ts 로 한 번만
     event = {"type": "app_mention", "user": "U1", "channel": "C1", "text": "<@UBOT> 상태", "ts": "100.001"}
     t = NOW + timedelta(minutes=5)
-    first = router.handle_event(event, event_id="Ev-dup", now=t)
-    second = router.handle_event(event, event_id="Ev-dup", now=t + timedelta(seconds=1))
-    _report_check(rp, "중복 Slack 이벤트 → 1회 응답 · 2회째 duplicate_event",
-                  first["status"] == "replied" and second["reason"] == "duplicate_event" and second["reply"] is None,
-                  f"{first['status']} / {second.get('reason')}")
+    first = router.handle_event(event, event_id="Ev-dup", team_id="T1", now=t)
+    second = router.handle_event(event, event_id="Ev-dup", team_id="T1", now=t + timedelta(seconds=1))
+    same_msg = router.handle_event({**event, "type": "message"}, event_id="Ev-other", team_id="T1",
+                                   now=t + timedelta(seconds=2))
+    _report_check(rp, "중복 Slack 이벤트 → 1회 응답 · event_id·team:channel:ts 중복 차단",
+                  first["status"] == "replied" and second["reason"] == "duplicate_event"
+                  and same_msg["reason"] == "duplicate_event" and second["reply"] is None,
+                  f"{first['status']} / {second.get('reason')} / {same_msg.get('reason')}")
+    chatter = router.handle_event({"type": "message", "user": "U1", "channel": "C1", "text": "점심 뭐 먹지",
+                                   "ts": "100.002"}, event_id="Ev-chat", team_id="T1", now=t + timedelta(seconds=3))
+    _report_check(rp, "명시적 명령이 아닌 일반 대화 → 무응답(not_a_command)",
+                  chatter["status"] == "ignored" and chatter["reason"] == "not_a_command"
+                  and chatter["reply"] is None)
 
-    # 허용 목록 밖 — fail-closed
+    # 허용 목록 밖 — fail-closed (워크스페이스·사용자·채널 전부 필요)
     t = NOW + timedelta(minutes=10)
     u9 = router.ask("상태", user="U9", channel="C1", now=t)
     c9 = router.ask("상태", user="U1", channel="C9", now=t)
-    ev_u9 = router.handle_event({"type": "app_mention", "user": "U9", "channel": "C1", "text": "상태"},
-                                event_id="Ev-u9", now=t)
-    _report_check(rp, "허용 목록 밖 사용자·채널 → 차단(응답 없음)",
+    ev_u9 = router.handle_event({"type": "app_mention", "user": "U9", "channel": "C1", "text": "상태",
+                                 "ts": "101.001"}, event_id="Ev-u9", team_id="T1", now=t)
+    ev_t9 = router.handle_event({"type": "app_mention", "user": "U1", "channel": "C1", "text": "상태",
+                                 "ts": "101.002"}, event_id="Ev-t9", team_id="T9", now=t)
+    no_lists = bot_commands.BotRouter(root, {**BASE_ENV, "BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW)
+    ev_open = no_lists.handle_event({**event, "ts": "101.003"}, event_id="Ev-open", team_id="T1", now=t)
+    _report_check(rp, "허용 목록 밖 사용자·채널·워크스페이스 → 차단 · 허용 목록 미설정(기본) → 차단",
                   u9["reason"] == "unauthorized_user" and c9["reason"] == "unauthorized_channel"
-                  and ev_u9["reason"] == "unauthorized_user" and ev_u9["reply"] is None)
+                  and ev_u9["reason"] == "unauthorized_user" and ev_u9["reply"] is None
+                  and ev_t9["reason"] == "unauthorized_team" and ev_open["reason"] == "allowlist_unset")
     locked = bot_commands.BotRouter(root, {**env, "BOT_ALLOWED_USERS": ""}, now_fn=lambda: NOW)
     _report_check(rp, "허용 목록이 빈 값으로 설정되면 전부 차단(fail-closed)",
                   locked.ask("상태", user="U1", channel="C1", now=t)["reason"] == "unauthorized_user")
     off = bot_commands.BotRouter(root, {**env, "BOT_COMMANDS_ENABLED": "0"}, now_fn=lambda: NOW)
     _report_check(rp, "기본값(BOT_COMMANDS_ENABLED=0) → Slack 이벤트에 응답 안 함",
-                  off.handle_event(event, event_id="Ev-off", now=t)["reason"] == "disabled")
+                  off.handle_event(event, event_id="Ev-off", team_id="T1", now=t)["reason"] == "disabled")
 
     # XSS·멘션·PII outbound 검사
     dirty = "제목 <script>alert(1)</script> <!channel> <@U1> 확인"
@@ -281,7 +295,7 @@ def _replay_bot(rp, work: Path, snap: dict) -> dict:
     _report_check(rp, "봇 처리 중 파일 쓰기 0(스냅샷 해시 그대로)", _file_digest(root) == before)
     _report_check(rp, "유료 API 호출 0 · 외부 게시 0",
                   all(r.get("reply") for r in replies.values()) and router.stats["handled"] >= 8
-                  and router.stats["duplicate"] == 1 and router.stats["blocked"] >= 3, router.stats)
+                  and router.stats["duplicate"] == 2 and router.stats["blocked"] >= 4, router.stats)
     return {"root": root, "env": env}
 
 
