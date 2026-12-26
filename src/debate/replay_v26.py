@@ -281,7 +281,7 @@ async def _archive_scenario(rp: list[dict], work: Path) -> dict:
 
     # 게이트: 2/3 검증 상태 — free_plan_summary 는 확인 필요, 앱 수 미지정 안내 포함
     env = {**OFF_ENV, "SLACK_TEAM_ID": "TDEMO", "SLACK_TARGET_CHANNELS": ",".join(channels),
-           "ARCHIVE_DIR": str(base)}
+           "SLACK_CHANNEL_COUNT": str(len(channels)), "ARCHIVE_DIR": str(base)}
     gate_before = archive.free_plan_summary(NOW, env=env, out_root=base)
     gate_text = "\n".join(gate_before["lines"])
     _report_check(rp, "무료 플랜 게이트(부분 상태): 아카이브 검증 2/3 · 확인 필요(C0BBB22222) · 앱 수 미지정 안내",
