@@ -846,6 +846,27 @@ def test_weekly_coverage_future_start_boundary():
     assert "합계 1교대" not in text
 
 
+async def test_sending_proactive_job_is_not_cancelled_and_off_blocks_fallback_queue(tmp_path):
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1"), True, calendar_source=Calendar([]), clock=Clock(NOW))
+    sending_key = _job_key("card:예시카드A:2026-12-31:3", NOW)
+    stale_key = _job_key("card:예시카드B:2026-12-31:3", NOW)
+    app.state["jobs"][sending_key] = {"notice": "proactive", "body": "x", "proactive_id": "card:예시카드A:2026-12-31:3",
+                                      "sending": True}
+    app.state["jobs"][stale_key] = {"notice": "proactive", "body": "y", "proactive_id": "card:예시카드B:2026-12-31:3"}
+    app._proactive_valid = set()                       # 지금 유효한 트리거 없음
+    app._proactive_shift_checked = True
+    app.cancel_invalid_proactive(NOW)
+    assert sending_key in app.state["jobs"]            # 게시 중(불명) 작업은 삭제하지 않는다
+    assert stale_key not in app.state["jobs"] and stale_key in app.state["done"]
+    # PROACTIVE=0 이면 남아 있던 능동 폴백 큐 항목도 내보내지 않는다
+    off = Daemon(tmp_path / "off", web, Demo(), _env(), True, calendar_source=Calendar([]), clock=Clock(NOW))
+    entry = {"id": "e1", "key": sending_key, "status": "queued", "text": "proactive", "priority": "P1"}
+    assert off._proactive_entry_allowed(entry) is False
+    assert off._proactive_entry_allowed({"key": "budget:2026-12-28:80", "text": "x"}) is True
+    assert app._proactive_entry_allowed(entry) is False          # ON 이라도 재검증 전(hold)이면 차단
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 def test_cli_proactive_and_weekly(tmp_path):
     # --proactive (Mock 커넥터 — 가짜라고 표시)

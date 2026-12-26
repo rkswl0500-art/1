@@ -607,12 +607,15 @@ class Daemon:
         return "cancel"
 
     def _proactive_entry_allowed(self, entry) -> bool:
-        """폴백 큐 항목이 지금 전달돼도 되는지 — 능동 알림이면 전달 전에 재검증한다(fail-closed)."""
-        if not self.proactive_enabled:
-            return True
+        """폴백 큐 항목이 지금 전달돼도 되는지 — 능동 알림이면 전달 전에 재검증한다(fail-closed).
+
+        PROACTIVE=0(OFF) 이면 능동 알림 항목은 전달하지 않는다(남아 있던 큐 항목 포함).
+        """
         key = entry.get("key")
         if not isinstance(key, str) or not key.startswith("proactive:"):
             return True
+        if not self.proactive_enabled:
+            return False
         pid = key[len("proactive:"):].split("#", 1)[0]
         return self._proactive_job_state(pid) == "send"
 
@@ -630,6 +633,8 @@ class Daemon:
         for key, job in list(s["jobs"].items()):
             if job.get("notice") != "proactive":
                 continue
+            if job.get("sending"):
+                continue                               # 게시 중(불명)인 작업은 기존 복구 규칙에 맡긴다 — 삭제 금지
             pid = job.get("proactive_id")
             if self._proactive_job_state(pid) != "cancel":
                 continue
