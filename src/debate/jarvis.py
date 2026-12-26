@@ -641,21 +641,16 @@ class Daemon:
         except (snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"cards: {str(exc)[:120]}"
             return None
-        # v25 — 항목별 관측 시각이 오래된 카드·고정비는 최신 데이터로 쓰지 않는다(한 장 갱신이 다른 항목을 살리지 않음)
-        summary = daily_digest.card_summary(cards, now)
-        stale_cards = {c["name"] for c in summary["cards"] if c.get("observed_stale")}
-        stale_fixed = {f["name"] for f in list(summary["fixed_costs"]) + list(summary.get("overdue_fixed_costs") or [])
-                       if f.get("observed_stale")}
-        if stale_cards or stale_fixed:
-            fresh = dict(cards)
-            fresh["cards"] = [c for c in cards.get("cards") or [] if c.get("name") not in stale_cards]
-            fresh["fixed_costs"] = [f for f in cards.get("fixed_costs") or [] if f.get("name") not in stale_fixed]
-            if not fresh["cards"] and not fresh["fixed_costs"]:
-                self.proactive_last_error = "모든 카드·고정비의 관측 시각이 오래됨 — 능동 알림에 쓰지 않음"
-                return None
-            cards = fresh
-            self.proactive_last_error = f"관측 오래된 항목 제외: 카드 {len(stale_cards)} · 고정비 {len(stale_fixed)}"
-        return cards
+        # v25 — 항목별 최신성 검증(공통 검증기): 관측 오래된·시각 없는 카드·고정비는 능동 알림에 쓰지 않는다
+        fresh = daily_digest.fresh_cards_snapshot(cards, now)
+        if fresh is None:
+            self.proactive_last_error = "모든 카드·고정비의 관측 시각이 오래됨/없음 — 능동 알림에 쓰지 않음"
+            return None
+        dropped_cards = len(cards.get("cards") or []) - len(fresh["cards"])
+        dropped_fixed = len(cards.get("fixed_costs") or []) - len(fresh["fixed_costs"])
+        if dropped_cards or dropped_fixed:
+            self.proactive_last_error = f"관측 오래된 항목 제외: 카드 {dropped_cards} · 고정비 {dropped_fixed}"
+        return fresh
 
     def _proactive_signals(self):
         """로컬 신호 JSON(PROACTIVE_SIGNALS 경로). 없으면 None, 깨졌으면 오류를 남기고 None."""

@@ -282,6 +282,8 @@ def sanitize_cards(raw) -> tuple[dict, list[str]]:
                 entry[key] = _number_like(kept[key], f"cards[{idx}].{key}")
         if kept.get("deadline") is not None:
             entry["deadline"] = _deadline(kept["deadline"], f"cards[{idx}].deadline")
+        if kept.get("observed_at") is not None:
+            entry["observed_at"] = _observed_at(kept["observed_at"], f"cards[{idx}].observed_at")
         cards_out.append(entry)
     fixed_out = []
     for idx, item in enumerate(fixed_in):
@@ -292,6 +294,8 @@ def sanitize_cards(raw) -> tuple[dict, list[str]]:
         entry["amount"] = _number_like(kept.get("amount"), f"fixed_costs[{idx}].amount")
         entry["due"] = kept.get("due")
         entry["autopay"] = kept.get("autopay", False)
+        if kept.get("observed_at") is not None:
+            entry["observed_at"] = _observed_at(kept["observed_at"], f"fixed_costs[{idx}].observed_at")
         fixed_out.append(entry)
     out["cards"] = cards_out
     out["fixed_costs"] = fixed_out

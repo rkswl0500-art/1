@@ -33,6 +33,8 @@ FIXED_COST_HORIZON_DAYS = 7
 FIXED_COST_SOON_DAYS = 3
 #: v25 — 항목별 관측 시각(observed_at)이 이보다 오래되면 '오래됨' 경고(능동 카드 트리거 기준과 동일)
 CARD_OBSERVED_WARN_HOURS = 48
+#: 관측 시각이 지금보다 이만큼 넘게 미래면 시계 오류로 보고 신선하지 않다고 본다
+FUTURE_SKEW_MINUTES = 5
 SLACK_SECTION_LIMIT = 2800
 
 
@@ -196,6 +198,51 @@ def _shift_lines(plan: dict, *, horizon_hours: int = SHIFT_HORIZON_HOURS) -> lis
 
 
 # ── ② 카드 캐시백·고정비 ─────────────────────────────────────────────────────
+def item_freshness(observed_raw, as_of, now: datetime) -> tuple[bool, datetime | None, str | None]:
+    """v25 — 공통 최신성 검증기: 항목 관측 시각(없으면 스냅샷 as_of)이 지금 기준으로 신선한가.
+
+    관측 시각이 없거나·형식이 틀리거나·미래이거나·48시간을 넘으면 신선하지 않다(사유 문자열을 함께 돌려준다).
+    """
+    now = now.astimezone(KST)
+    if observed_raw is not None:
+        try:
+            eff = _parse_iso(observed_raw, "observed_at")
+        except DigestInputError:
+            return False, None, "관측 시각 형식 오류"
+    else:
+        eff = as_of
+    if eff is None:
+        return False, None, "관측 시각 없음"
+    eff = eff.astimezone(KST)
+    if eff > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+        return False, eff, "미래 관측 시각"
+    if (now - eff) > timedelta(hours=CARD_OBSERVED_WARN_HOURS):
+        return False, eff, f"{CARD_OBSERVED_WARN_HOURS}시간 넘게 지남"
+    return True, eff, None
+
+
+def fresh_cards_snapshot(snapshot, now: datetime):
+    """v25 — 최신성 검증을 통과한 카드·고정비만 남긴 스냅샷(능동 알림·합계용). 하나도 없으면 None."""
+    if snapshot is None:
+        return None
+    now = now.astimezone(KST)
+    as_of = _parse_iso(snapshot["as_of"], "as_of") if isinstance(snapshot, dict) and snapshot.get("as_of") else None
+    if not isinstance(snapshot, dict):
+        return None
+    keep_cards, keep_fixed = [], []
+    for c in snapshot.get("cards") or []:
+        if isinstance(c, dict) and item_freshness(c.get("observed_at"), as_of, now)[0]:
+            keep_cards.append(c)
+    for f in snapshot.get("fixed_costs") or []:
+        if isinstance(f, dict) and item_freshness(f.get("observed_at"), as_of, now)[0]:
+            keep_fixed.append(f)
+    if not keep_cards and not keep_fixed:
+        return None
+    out = dict(snapshot)
+    out["cards"], out["fixed_costs"] = keep_cards, keep_fixed
+    return out
+
+
 def _card_entry(item, idx: int) -> dict:
     if not isinstance(item, dict):
         raise DigestInputError(f"cards[{idx}]: 객체가 필요합니다")
@@ -277,7 +324,7 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
                 "warnings": [], "totals": {}}
     if not isinstance(snapshot, dict):
         raise DigestInputError("cards_snapshot: 객체가 필요합니다")
-    as_of = _parse_iso(snapshot["as_of"], "as_of") if snapshot.get("as_of") else now
+    as_of = _parse_iso(snapshot["as_of"], "as_of") if snapshot.get("as_of") else None   # v25 — 없으면 '관측 시각 모름'(최신 아님)
     raw_cards = snapshot.get("cards", [])
     raw_fixed = snapshot.get("fixed_costs", [])
     if not isinstance(raw_cards, list):
@@ -296,27 +343,35 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
     upcoming.sort(key=lambda f: f["due"])
     overdue.sort(key=lambda f: f["due"])
     warnings = []
-    totals = {
-        "spend": int(sum((c["spend"] for c in cards), Decimal(0))),
-        "expected_cashback": int(sum((c["expected_cashback"] for c in cards), Decimal(0))),
-        "cashback_so_far": int(sum((c["cashback_so_far"] for c in cards), Decimal(0))),
-        "remaining_cashback": int(sum((c["remaining_cashback"] for c in cards), Decimal(0))),
-        "fixed_cost_total": int(sum(f["amount"] for f in upcoming)),
-        "fixed_cost_overdue": int(sum(f["amount"] for f in overdue)),
-    }
-    # v25 — 항목별 관측 시각: 없으면 스냅샷 as_of 를 그 항목의 관측 시각으로 본다. 오래된 항목은 따로 경고.
+    # v25 — 항목별 최신성(공통 검증기): 관측 시각(항목 observed_at → 없으면 스냅샷 as_of)이 없거나·형식 오류·미래·
+    #   48시간 초과면 최신이 아니다. 오래된 항목은 경고하고 합계에서 뺀다.
     for c in cards:
-        eff = _parse_iso(c["observed_at"], "observed_at") if c.get("observed_at") else as_of
+        fresh, eff, reason = item_freshness(c.get("observed_at"), as_of, now)
         c["effective_observed_at"] = eff.isoformat() if eff is not None else None
-        c["observed_stale"] = bool(eff is not None and (now - eff) > timedelta(hours=CARD_OBSERVED_WARN_HOURS))
-        if c["observed_stale"]:
-            warnings.append(f"⚠ {c['name']} 관측 시각이 {eff:%m/%d %H:%M} — {CARD_OBSERVED_WARN_HOURS}시간 넘게 지남(갱신 필요)")
+        c["observed_stale"] = not fresh
+        c["stale_reason"] = reason
+        if not fresh:
+            when = f" ({eff:%m/%d %H:%M})" if eff is not None else ""
+            warnings.append(f"⚠ {c['name']} 관측 시각{when} — {reason} (갱신 필요)")
     for f in list(upcoming) + list(overdue):
-        eff_f = _parse_iso(f["observed_at"], "observed_at") if f.get("observed_at") else as_of
+        fresh_f, eff_f, reason_f = item_freshness(f.get("observed_at"), as_of, now)
         f["effective_observed_at"] = eff_f.isoformat() if eff_f is not None else None
-        f["observed_stale"] = bool(eff_f is not None and (now - eff_f) > timedelta(hours=CARD_OBSERVED_WARN_HOURS))
-        if f["observed_stale"]:
-            warnings.append(f"⚠ 고정비 {f['name']} 관측 시각이 {eff_f:%m/%d %H:%M} — {CARD_OBSERVED_WARN_HOURS}시간 넘게 지남(갱신 필요)")
+        f["observed_stale"] = not fresh_f
+        f["stale_reason"] = reason_f
+        if not fresh_f:
+            when = f" ({eff_f:%m/%d %H:%M})" if eff_f is not None else ""
+            warnings.append(f"⚠ 고정비 {f['name']} 관측 시각{when} — {reason_f} (갱신 필요)")
+    fresh_cards = [c for c in cards if not c.get("observed_stale")]
+    stale_excluded = len(cards) - len(fresh_cards)
+    totals = {
+        "spend": int(sum((c["spend"] for c in fresh_cards), Decimal(0))),
+        "expected_cashback": int(sum((c["expected_cashback"] for c in fresh_cards), Decimal(0))),
+        "cashback_so_far": int(sum((c["cashback_so_far"] for c in fresh_cards), Decimal(0))),
+        "remaining_cashback": int(sum((c["remaining_cashback"] for c in fresh_cards), Decimal(0))),
+        "stale_excluded": stale_excluded,
+        "fixed_cost_total": int(sum(f["amount"] for f in upcoming if not f.get("observed_stale"))),
+        "fixed_cost_overdue": int(sum(f["amount"] for f in overdue if not f.get("observed_stale"))),
+    }
     for c in cards:
         if c["deadline"] is not None:
             c["days_to_deadline"] = (date.fromisoformat(c["deadline"]) - today).days
@@ -353,7 +408,8 @@ def _card_lines(summary: dict) -> list[str]:
                 line += f" (한도 {int(c['cap']):,})"
         if c.get("observed_stale"):
             when = str(c.get("effective_observed_at") or "")[5:16].replace("T", " ")
-            line = f"⚠ [관측 오래됨 {when}] " + line
+            tag = f"{when} · {c.get('stale_reason') or '관측 오래됨'}" if when else (c.get("stale_reason") or "관측 오래됨")
+            line = f"⚠ [관측 오래됨 {tag}] " + line
         lines.append(line)
     for f in summary.get("overdue_fixed_costs", []):
         lines.append(f"⚠ 미납 {f['name']} {f['amount']:,}원 · 납부일 {f['due'].month}/{f['due'].day} 경과")

@@ -435,6 +435,9 @@ def evaluate(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=N
         as_of_raw = _parse_iso(cards_snapshot.get("as_of"))
         if as_of_raw is not None and as_of_raw > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
             raise ProactiveInputError("cards.as_of: 미래 시각입니다")
+    # v25 — 직접 호출에서도 최신성 검증 통과 항목만 트리거로 쓴다(관측 오래된 카드·고정비 제외)
+    if cards_snapshot is not None:
+        cards_snapshot = daily_digest.fresh_cards_snapshot(cards_snapshot, now)
     cards_summary = daily_digest.card_summary(cards_snapshot, now) if cards_snapshot is not None else None
     shift_plan = shifts.plan(calendar_rows, now, lead_minutes=lead_minutes, coverage=coverage) \
         if calendar_rows is not None else None

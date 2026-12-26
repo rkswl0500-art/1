@@ -499,3 +499,87 @@ def test_first_run_ps1_has_no_v26_refs_and_separates_registration():
     assert "운영자 승인" in text and "register.ps1" in text
     assert not any(line.strip().startswith("Write-Host \"  ") and line.strip().endswith("(작업 등록)\"")
                    for line in text.splitlines())
+
+
+# ── v25 리뷰 2 보강 (아스트라 4건) ────────────────────────────────────────────────
+def test_sanitize_cards_preserves_observed_at(tmp_path):
+    old = _iso(NOW - timedelta(days=5))
+    raw = {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 100, "observed_at": _iso(NOW)},
+                                          {"name": "카드B", "spend": 200, "observed_at": old}],
+           "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-28", "autopay": True,
+                            "observed_at": old}]}
+    out, dropped = snapshots.sanitize_cards(raw)
+    assert out["cards"][0]["observed_at"] == _iso(NOW) and out["cards"][1]["observed_at"] == old
+    assert out["fixed_costs"][0]["observed_at"] == old and dropped == []
+    # 재빌드(raw → 스냅샷) 후에도 카드B·고정비는 여전히 오래됨
+    summary = daily_digest.card_summary(out, NOW)
+    cards = {c["name"]: c for c in summary["cards"]}
+    assert cards["카드A"]["observed_stale"] is False and cards["카드B"]["observed_stale"] is True
+    assert summary["fixed_costs"][0]["observed_stale"] is True
+    # observed_at 형식이 틀리면 스냅샷 검증이 거부
+    bad = {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 1, "observed_at": "어제"}], "fixed_costs": []}
+    with pytest.raises(snapshots.SnapshotError, match="observed_at"):
+        snapshots.validate_cards(bad, now=NOW)
+
+
+def test_common_freshness_rejects_missing_or_future_and_excludes_from_totals_and_proactive():
+    from debate import proactive
+
+    # as_of 도 observed_at 도 없음 → 관측 시각 없음 → 신선하지 않음(최신으로 처리하지 않는다)
+    no_ts = {"cards": [{"name": "카드A", "spend": 100000, "target": 200000}], "fixed_costs": []}
+    s1 = daily_digest.card_summary(no_ts, NOW)
+    assert s1["cards"][0]["observed_stale"] is True and s1["cards"][0]["stale_reason"] == "관측 시각 없음"
+    assert s1["totals"]["spend"] == 0 and s1["totals"]["stale_excluded"] == 1
+    assert any("관측 시각 없음" in w for w in s1["warnings"])
+    # 미래 관측 시각 → 신선하지 않음
+    future = {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 100000, "observed_at": _iso(NOW + timedelta(hours=2))}],
+              "fixed_costs": []}
+    s2 = daily_digest.card_summary(future, NOW)
+    assert s2["cards"][0]["observed_stale"] is True and s2["cards"][0]["stale_reason"] == "미래 관측 시각"
+    assert s2["totals"]["spend"] == 0
+    # 신선+오래된 혼합: 합계에는 신선한 금액만
+    mix = {"as_of": _iso(NOW), "cards": [
+        {"name": "카드A", "spend": 150000, "target": 500000, "deadline": "2026-12-28", "observed_at": _iso(NOW)},
+        {"name": "카드B", "spend": 300000, "target": 400000, "deadline": "2026-12-28",
+         "observed_at": _iso(NOW - timedelta(days=5))}],
+        "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-29", "autopay": True,
+                         "observed_at": _iso(NOW - timedelta(days=5))}]}
+    s3 = daily_digest.card_summary(mix, NOW)
+    assert s3["totals"]["spend"] == 150000 and s3["totals"]["stale_excluded"] == 1
+    assert s3["totals"]["fixed_cost_total"] == 0
+    # proactive.evaluate 직접 호출: 오래된 카드B·고정비 트리거는 나오지 않고 카드A 만 나온다
+    triggers = proactive.evaluate(NOW, cards_snapshot=mix)
+    trig_ids = " ".join(t["id"] + " " + t.get("text", "") for t in triggers)
+    assert "카드A" in trig_ids and "카드B" not in trig_ids and "통신요금" not in trig_ids
+    # 전부 오래됐으면 카드·고정비 트리거 0
+    none_fresh = proactive.evaluate(NOW, cards_snapshot=no_ts)
+    assert none_fresh == []
+    # fresh_cards_snapshot 은 신선한 항목만 남긴다
+    pruned = daily_digest.fresh_cards_snapshot(mix, NOW)
+    assert [c["name"] for c in pruned["cards"]] == ["카드A"] and pruned["fixed_costs"] == []
+    assert daily_digest.fresh_cards_snapshot(no_ts, NOW) is None
+
+
+def test_update_card_refuses_before_writing_when_other_snapshot_is_corrupt(tmp_path):
+    out = tmp_path / "snaps"
+    _write_snapshot(out, "cards.json", {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 100}],
+                                        "fixed_costs": []})
+    _write_snapshot(out, "budget.json", {"day": "2026-12-26", "tokens": -5, "limit_tokens": 10, "usd": "0",
+                                         "limit_usd": "1", "paused": False, "bogus": 1})   # 깨진 기존 스냅샷
+    before = (out / "cards.json").read_bytes()
+    with pytest.raises(onboarding.QuickUpdateError, match="기존 스냅샷 검증 실패"):
+        onboarding.update_card(out, alias="카드A", spent=500, now=NOW)
+    assert (out / "cards.json").read_bytes() == before
+    # 직접 dry_run 도 같은 사전 검증에서 멈춘다
+    with pytest.raises(onboarding.QuickUpdateError, match="기존 스냅샷 검증 실패"):
+        onboarding.update_card(out, alias="카드A", spent=500, now=NOW, dry_run=True)
+    assert (out / "cards.json").read_bytes() == before
+
+
+def test_check_env_rates_rejects_infinity_and_allows_empty_object(tmp_path):
+    inf = onboarding.check_env(tmp_path / ".env", env=_good_env(RATES='{"m":[Infinity, 0]}'))
+    assert next(c for c in inf["checks"] if c["key"] == "RATES")["status"] == "fail"
+    nan = onboarding.check_env(tmp_path / ".env", env=_good_env(RATES='{"m":[NaN, 0]}'))
+    assert next(c for c in nan["checks"] if c["key"] == "RATES")["status"] == "fail"
+    empty = onboarding.check_env(tmp_path / ".env", env=_good_env(RATES="{}"))
+    assert empty["ok"] is True and next(c for c in empty["checks"] if c["key"] == "RATES")["status"] == "ok"
