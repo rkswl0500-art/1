@@ -57,7 +57,7 @@ WATCH_CALENDAR=1
 ## 안전 스위치 (켜져 있는지 확인)
 - `ALLOW_PAID_API=0` — 유료 단가 모델은 호출 자체를 막습니다. 이 값을 1로 바꾸기 전에는 과금 위험을 직접 판단하세요.
 - `DAILY_TOKENS` · `DAILY_USD` — 하루 상한. 넘으면 KST 자정까지 호출이 멈춥니다.
-- Slack 무료 플랜 전환 **2027-01-02**: 전환 전 마지막 `--archive`, `--verify-archive <폴더>` 로 무결성 확인, 전환 뒤 `.env` 에 `SLACK_FREE_PLAN=1`. 아카이브 원문은 공개 Git 에 올리지 않습니다.
+- Slack 무료 플랜 전환 **2027-01-02**: 전환 전 마지막 `--archive` → `scripts\free-plan-prep.ps1` (또는 `--free-plan-prep`: 아카이브 전체 재검증+점검표 갱신) → `--verify-archive <폴더>` 로 무결성 확인, 전환 뒤 `.env` 에 `SLACK_FREE_PLAN=1`. 아카이브 원문은 공개 Git 에 올리지 않습니다.
 
 ## v13~v16 새 기능 (모두 기본 OFF · 외부 호출 0 으로 먼저 확인)
 
@@ -72,6 +72,7 @@ WATCH_CALENDAR=1
 | 개인정보 유출 방지 스캔 | `python -m debate.jarvis --pii-scan` · `--pii-scan --pii-history` |
 | 7일 3교대 카오스 리플레이 | `python -m debate.jarvis --replay-week` |
 
+- 실운영 1단계 전환 순서는 **`GO-LIVE.md`** 에 있습니다 — 1단계 읽기 전용+`DIGEST_BRIEFING=1` 1주 → 2단계 `PROACTIVE=1` → 3단계 `WEEKLY_BRIEF=1`, 롤백 한 줄 포함.
 - 실운영에서 켜려면 `.env` 에 `PROACTIVE=1` · `WEEKLY_BRIEF=1` 중 필요한 것만 넣습니다(기본 OFF — 넣기 전에는 아무것도 달라지지 않습니다). 3교대 입력은 `JARVIS_CONNECTORS_DIR`, 금지어 목록은 `JARVIS_PII_DENYLIST` 입니다.
 - v17: 데몬 캘린더 조회 창은 기본 **7일(168시간)** 입니다 — 주간 브리핑이 '다음 주 3교대 전체'를 합계로 보여 주고 다음 주 일정 충돌도 잡습니다. 예전처럼 앞으로 48시간만 보려면 `.env` 에 `CALENDAR_WINDOW_HOURS=48` 을 넣습니다(1~336).
 - 대시보드 HTML 은 실데이터가 들어가므로 `reports/`(무시된 경로) 또는 저장소 밖에만 씁니다 — 공개 Git 에 커밋하지 않습니다.

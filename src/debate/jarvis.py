@@ -1382,16 +1382,34 @@ def _env_int(env, name):
     return value
 
 
-def _checklist_from_env(env, out, manifest=None, now=None):
-    """환경변수(SLACK_FREE_PLAN_DATE·SLACK_CHANNEL_COUNT·SLACK_APP_COUNT)로 무료 플랜 점검 결과를 만든다."""
+def _checklist_from_env(env, out, manifest=None, now=None, archived_channels=None):
+    """환경변수(SLACK_FREE_PLAN_DATE·SLACK_CHANNEL_COUNT·SLACK_APP_COUNT)로 무료 플랜 점검 결과를 만든다.
+
+    archived_channels: 채널 수 검증에 쓸 '검증된 채널' 목록. None 이면 전체 아카이브 기준(verified_channels),
+    `--free-plan-prep` 는 대상 채널 중 검증 성공한 것만 넘겨 SLACK_CHANNEL_COUNT 와 대조한다.
+    """
     return archive.free_plan_report(
         now or datetime.now(calendar.KST),
         transition=(env.get("SLACK_FREE_PLAN_DATE") or "") or None,
         channel_count=_env_int(env, "SLACK_CHANNEL_COUNT"),
-        archived_channels=archive.verified_channels(out),
+        archived_channels=archive.verified_channels(out) if archived_channels is None else list(archived_channels),
         app_count=_env_int(env, "SLACK_APP_COUNT"),
         manifest=manifest,
     )
+
+
+def _resolve_archive_team(configured, actual):
+    """--archive 의 팀 ID 결정 — **실제 auth.test 팀 ID 를 확인하지 못하면 아카이브를 중단**한다.
+
+    SLACK_TEAM_ID 가 있으면 실제 값과 같아야 한다(다르면 중단). 설정값만으로 통과하지 않는다.
+    """
+    configured = (configured or "").strip()
+    actual = (actual or "").strip()
+    if not actual:
+        raise ValueError("실제 워크스페이스 ID 확인 불가(auth.test 실패) — 아카이브를 중단합니다")
+    if configured and configured != actual:
+        raise ValueError(f"SLACK_TEAM_ID({configured}) 와 실제 워크스페이스({actual})가 다릅니다")
+    return configured or actual
 
 
 async def archive_cli(args):
@@ -1457,7 +1475,11 @@ async def archive_cli(args):
     free_plan = os.getenv("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"}
     web = SlackWeb(token)
     try:
-        team = os.getenv("SLACK_TEAM_ID", "").strip() or await archive.team_id(web) or "default"
+        # v19 — 실제 워크스페이스(auth.test)와 SLACK_TEAM_ID 를 대조: 다르면 다른 워크스페이스를 백업하지 않도록 중단
+        try:
+            team = _resolve_archive_team(os.getenv("SLACK_TEAM_ID", "").strip(), await archive.team_id(web))
+        except ValueError as exc:
+            raise SystemExit(f"아카이브 중단: {exc}") from exc
         try:
             manifest = await archive.export(
                 web, channel, out_root=out, team=team, oldest=os.getenv("OLDEST") or None, free_plan=free_plan
@@ -1505,10 +1527,123 @@ def free_plan_checklist_cli(args):
         load_dotenv(".env", encoding="utf-8-sig")
     out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
     try:
-        report = _checklist_from_env(os.environ, out)
+        report = _checklist_from_env(os.environ, out, now=_free_plan_now(args))
     except ValueError as exc:
         raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
     print(archive.render_free_plan_checklist(report))
+
+
+def _free_plan_now(args):
+    """--free-plan-now ISO(지정 시) 또는 지금 KST — 테스트·재현에서 시계를 고정한다."""
+    raw = getattr(args, "free_plan_now", None)
+    if not raw:
+        return datetime.now(calendar.KST)
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit("--free-plan-now: ISO 시각이 아닙니다") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=calendar.KST)
+    return dt.astimezone(calendar.KST)
+
+
+def rollback_switches_cli(args):
+    """--rollback-switches: .env(--rollback-env PATH, 기본 ./.env)의 DIGEST_BRIEFING·PROACTIVE·WEEKLY_BRIEF 를 0 으로 되돌린다.
+
+    문자열 검색이 아니라 dotenv 파싱 결과로 세 스위치가 각각 정확히 0 인지 확인한다(외부 호출 0).
+    종료 코드: 0 세 스위치 모두 0 확인 · 1 미확인/오류(호출한 스크립트가 데몬을 재시작하지 않도록).
+    """
+    from . import switches
+
+    path = Path(args.rollback_env or ".env")
+    if not path.is_file() or path.is_symlink():
+        print(f"롤백 실패: .env 파일이 없거나 심볼릭 링크입니다 ({path})")
+        raise SystemExit(1)
+    try:
+        result = switches.rollback_file(path)
+    except (OSError, ValueError) as exc:
+        print(f"롤백 실패: {exc}")
+        raise SystemExit(1)
+    if result["active"] or not result["all_zero"]:
+        print(f"롤백 미확인 — 아직 활성: {', '.join(result['active']) or '없음'} · 세 스위치 모두 0 아님")
+        raise SystemExit(1)
+    print(f"롤백 완료: {path} — DIGEST_BRIEFING=0 · PROACTIVE=0 · WEEKLY_BRIEF=0 (dotenv 파싱 확인)")
+    # v19 보강 — 시스템 환경변수는 load_dotenv 가 덮어쓰지 않는다: 켜짐으로 남아 있으면 경고(자동 재시작은 하지 않는다)
+    overridden = [key for key in switches.SWITCH_KEYS
+                  if str(os.environ.get(key) or "").strip().lower() in switches.TRUTHY]
+    if overridden:
+        print(f"주의: 지금 환경변수에 {', '.join(overridden)} 이(가) 켜짐으로 설정돼 있습니다 — "
+              f"load_dotenv 는 기존 환경변수를 덮어쓰지 않으므로 데몬을 켜기 전에 시스템 환경변수에서 지우세요")
+
+
+def free_plan_prep_cli(args):
+    """--free-plan-prep: 무료 플랜 전환 전 마무리 점검 — 무결성 재검증 → 채널별 최신 백업 점검 → 점검표 갱신 → 요약.
+
+    Slack 을 부르지 않는다(외부 호출 0). 증분 백업은 `--archive` 가 새 run 을 index 에 더한다(전환 전날 한 번 더).
+    - 무결성(verify) 실패 또는 채널별 최신 백업 점검 실패 → **그 자리에서 종료 코드 2**(점검표를 쓰지 않는다).
+    - 점검표 항목 중 하나라도 `ok is True` 가 아니면(전환일·채널 수·앱 수 미지정 포함) → 종료 코드 3.
+    - 모두 확인됐을 때만 0.
+    """
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
+    if not out.exists():
+        raise SystemExit(f"아카이브 폴더가 없습니다: {out} — 먼저 --archive 를 실행하세요")
+    now = _free_plan_now(args)
+    verified = archive.verify_archive(out)
+    print(f"아카이브 재검증: {'통과' if verified['ok'] else '실패'} "
+          f"(아카이브 {verified.get('archives', 0)}개 · 파일 {verified.get('files_checked', 0)}개)")
+    for msg in verified.get("problems") or []:
+        print("  -", msg)
+    if not verified["ok"]:
+        raise SystemExit(2)                       # 검증 실패 — 점검표를 쓰지 않고 즉시 종료
+    # v19 보강 — 명시적인 워크스페이스(SLACK_TEAM_ID)·대상 채널 ID 목록(SLACK_TARGET_CHANNELS, 쉼표 구분)과 대조한다
+    team = (os.getenv("SLACK_TEAM_ID") or "").strip() or None
+    targets_raw = (os.getenv("SLACK_TARGET_CHANNELS") or "").strip()
+    targets = [c.strip() for c in targets_raw.split(",") if c.strip()] if targets_raw else None
+    backups = archive.backup_status(out, now=now, targets=targets, team=team)
+    print(archive.render_backup_status(backups))
+    # 채널 수(SLACK_CHANNEL_COUNT)는 전체 아카이브가 아니라 **대상 채널 중 검증 성공한 수**와 대조한다
+    passing_targets = [ch for ch, info in backups["channels"].items() if info.get("ok")]
+    try:
+        report = _checklist_from_env(os.environ, out, now=now,
+                                     archived_channels=passing_targets if targets is not None else None)
+    except ValueError as exc:
+        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
+    report["checks"].append({
+        "name": "채널별 최신 백업", "ok": bool(backups["ok"]),
+        "detail": f"대상 채널 {len(backups['targets'])}개 · 최신 백업 {backups['max_age_hours']:.0f}시간 이내(검증된 manifest 시각) · "
+                  f"수집 완전성·무결성·조회 범위(전체 조회 또는 전체까지 연속 사슬) {'통과' if backups['ok'] else '실패'}",
+    })
+    report["checks"].append({
+        "name": "대상 채널 목록",
+        "ok": None if targets is None else bool(backups["ok"]),
+        "detail": "SLACK_TARGET_CHANNELS 미지정 — 대상 채널 ID 목록을 적어 백업과 대조해야 합니다" if targets is None
+                  else f"대상 {len(targets)}개 채널 ID 와 대조: {', '.join(targets)}",
+    })
+    report["checks"].append({
+        "name": "워크스페이스 ID",
+        "ok": None if team is None else not any("워크스페이스 불일치" in r for info in backups["channels"].values()
+                                                for r in info.get("reasons") or []),
+        "detail": "SLACK_TEAM_ID 미지정 — 워크스페이스 ID 를 적어 manifest.team 과 대조해야 합니다" if team is None
+                  else f"SLACK_TEAM_ID {team} — manifest.team 대조",
+    })
+    report["backups"] = {ch: {k: info.get(k) for k in ("ok", "age_hours", "complete", "verified", "messages", "team", "range")}
+                         for ch, info in backups["channels"].items()}
+    if not backups["ok"]:
+        raise SystemExit(2)                       # 오래됐거나 불완전·불일치·범위 미입증 백업 — 점검표를 쓰지 않는다
+    if not args.dry_run:
+        try:
+            path = archive.write_checklist(out, report)
+        except ValueError as exc:
+            raise SystemExit(f"점검표 저장 경로 거부: {exc}") from exc
+        print(f"점검표 저장: {path}")
+    print(archive.render_free_plan_checklist(report))
+    unresolved = [f"{c['name']}={'미지정' if c['ok'] is None else '실패'}" for c in report["checks"] if c["ok"] is not True]
+    if unresolved:
+        print("확인되지 않은 항목:", ", ".join(unresolved))
+        raise SystemExit(3)
+    print("무료 플랜 전환 준비: 정상 (모든 항목 확인)")
 
 
 async def run(args):
@@ -2096,6 +2231,14 @@ def main():
                         help="아카이브 폴더(또는 루트)의 파일 해시·크기·건수·index 를 검증 (외부 요청 0)")
     parser.add_argument("--free-plan-checklist", action="store_true",
                         help="Slack 무료 플랜 전환 점검표(90일 경계·채널 수·연동 앱 수)를 출력")
+    parser.add_argument("--free-plan-prep", action="store_true",
+                        help="v19 — 무료 플랜 전환 전 마무리: 아카이브 전체 재검증 + 채널별 최신 백업 점검 + 점검표 갱신 · 외부 호출 0")
+    parser.add_argument("--free-plan-now", default=None, metavar="ISO",
+                        help="--free-plan-prep/--free-plan-checklist 기준 시각(기본 지금 KST — 테스트·재현에서 시계 고정)")
+    parser.add_argument("--rollback-switches", action="store_true",
+                        help="v19 — .env 의 DIGEST_BRIEFING·PROACTIVE·WEEKLY_BRIEF 를 0 으로 되돌리고 dotenv 파싱으로 확인(재시작은 하지 않음 · 외부 호출 0)")
+    parser.add_argument("--rollback-env", default=None, metavar="PATH",
+                        help="--rollback-switches 대상 .env 경로(기본 ./.env)")
     parser.add_argument("--check-deploy", action="store_true",
                         help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
     parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,
@@ -2262,6 +2405,10 @@ def main():
         verify_archive_cli(args)
     elif args.free_plan_checklist:
         free_plan_checklist_cli(args)
+    elif args.free_plan_prep:
+        free_plan_prep_cli(args)
+    elif args.rollback_switches:
+        rollback_switches_cli(args)
     elif args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:
