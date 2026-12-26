@@ -1695,11 +1695,12 @@ def pii_cli(args):
     from . import pii_guard
 
     root = Path.cwd()
-    env = dict(os.environ)
     if (root / ".env").exists():
-        load_dotenv(root / ".env", encoding="utf-8-sig")
+        load_dotenv(root / ".env", encoding="utf-8-sig")     # 먼저 .env 를 환경에 올린 뒤 복사 — JARVIS_PII_DENYLIST 가 빠지지 않게
+    env = dict(os.environ)
     paths = [Path(p) for p in (args.pii_scan or [])] or [root]
-    result = pii_guard.scan_paths(paths, root=root, env=env, denylist=args.pii_deny)
+    result = pii_guard.scan_paths(paths, root=root, env=env, denylist=args.pii_deny,
+                                  explicit=bool(args.pii_scan))
     history = pii_guard.scan_git_history(root, env=env, denylist=args.pii_deny) if args.pii_history else None
     print(pii_guard.render_report(result, history=history))
     ok = result["ok"] and (history is None or history.get("ok", True))
@@ -1711,9 +1712,9 @@ def status_cli(args):
     from . import daily_digest, status_page
 
     root = Path.cwd()
-    env = dict(os.environ)
     if (root / ".env").exists():
         load_dotenv(root / ".env", encoding="utf-8-sig")
+    env = dict(os.environ)
     now = datetime.now(calendar.KST)
     if args.status_now:
         try:
@@ -1732,7 +1733,14 @@ def status_cli(args):
 
     cal = _load(args.status_calendar, "--status-calendar") if args.status_calendar else status_page.AUTO
     cards = _load(args.status_cards, "--status-cards") if args.status_cards else status_page.AUTO
-    budget = _load(args.status_budget, "--status-budget") if args.status_budget else status_page.AUTO
+    budget = status_page.AUTO
+    if args.status_budget:
+        try:
+            budget = status_page.load_budget_snapshot(args.status_budget, env, now)
+        except snapshots.SnapshotError as exc:
+            _fail2(f"--status-budget: {exc}")
+        if budget is None:
+            _fail2("--status-budget: 파일이 없습니다")
     model = status_page.collect_status(
         now, root, env, calendar_rows=cal, cards_snapshot=cards, budget_snapshot=budget,
         do_doctor=not args.status_no_doctor,

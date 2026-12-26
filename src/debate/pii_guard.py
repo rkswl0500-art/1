@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import os
 import re
 import subprocess
@@ -54,10 +55,13 @@ SCAN_SKIP_DIRS = {
     "state", "logs", "archive", "reports", "data", "dist", "build", ".mypy_cache", "downloads",
 }
 SCAN_SKIP_FILES = {".env"}
-SCAN_SKIP_SUFFIX = {
+#: 이진(바이너리) 확장자만 건너뛴다 — .html·.md·.json 같은 텍스트 산출물은 **검사 대상**이다.
+#: (git 이 추적하는 파일은 아래 건너뜀 규칙과 무관하게 검사한다.)
+BINARY_SUFFIX = {
     ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".gz", ".db", ".sqlite",
-    ".pdf", ".xlsx", ".docx", ".ttf", ".woff", ".woff2", ".mp3", ".mp4", ".bin", ".html",
+    ".pdf", ".xlsx", ".docx", ".ttf", ".woff", ".woff2", ".mp3", ".mp4", ".bin",
 }
+SCAN_SKIP_SUFFIX = BINARY_SUFFIX
 MAX_SCAN_BYTES = 2_000_000
 MAX_FINDINGS = 200
 
@@ -133,9 +137,15 @@ def scan_line(line: str, denylist=()) -> list[str]:
         if not _email_allowed(m.group(0)):
             kinds.add(KIND_EMAIL)
     low = line.lower()
-    for term in denylist or ():
-        if term and term.lower() in low:
-            kinds.add(KIND_DENY)
+    if denylist:
+        # HTML 이스케이프(&amp; → &)된 형태로 숨겨진 금지 문자열도 잡는다
+        low_plain = html_lib.unescape(line).lower()
+        for term in denylist:
+            if not term:
+                continue
+            t = term.lower()
+            if t in low or t in low_plain:
+                kinds.add(KIND_DENY)
     return [k for k in KIND_ORDER if k in kinds]
 
 
@@ -162,8 +172,14 @@ def _git_tracked(root: Path) -> set[str] | None:
 
 
 def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None,
-               max_files: int = 5000) -> dict:
-    """파일·디렉토리를 검사한다. 디렉토리는 git 추적 파일 우선 규칙으로 훑는다."""
+               max_files: int = 5000, explicit: bool = False) -> dict:
+    """파일·디렉토리를 검사한다.
+
+    - git 이 추적하는 파일은 건너뜀 규칙(.gitignore·.env·logs 등)보다 우선해 검사한다.
+    - explicit=True(사용자가 경로를 직접 지정)면 logs/·state/·.env 같은 건너뜀 규칙을 적용하지 않는다.
+    - 이진 확장자만 건너뛰고 .html 같은 텍스트 산출물도 검사한다.
+    - 검사한 파일이 0개면 성공이 아니다(미검사를 성공으로 처리하지 않는다).
+    """
     root = Path(root) if root is not None else Path.cwd()
     terms = load_denylist(env, denylist)
     targets = [Path(p) for p in (paths if paths is not None else [root])]
@@ -215,16 +231,18 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
             except (ValueError, OSError):
                 rel = path.name
             parts = rel.split("/")
-            is_tracked = bool(tracked and rel in tracked)
-            if path.suffix.lower() in SCAN_SKIP_SUFFIX:
+            if path.suffix.lower() in BINARY_SUFFIX:
                 continue
-            if not is_tracked:
+            is_tracked = bool(tracked and (rel in tracked or path.relative_to(target).as_posix() in tracked))
+            if not is_tracked and not explicit:
                 if any(part in SCAN_SKIP_DIRS for part in parts[:-1]):
                     continue
                 if path.name in SCAN_SKIP_FILES:
                     continue
             _scan_file(path, rel)
 
+    if scanned == 0 and not errors:
+        errors.append({"file": str(targets[0]), "error": "검사할 파일 없음"})
     ok = not findings and not errors and not limit_hit
     return {"ok": ok, "findings": findings, "errors": errors[:50], "errors_total": len(errors),
             "scanned_files": scanned, "limit_hit": limit_hit, "max_files": max_files,
@@ -314,7 +332,7 @@ def main(argv: list[str] | None = None, root: Path | str | None = None, env=None
     env = os.environ if env is None else env
     root = Path(root) if root is not None else Path.cwd()
     paths = [Path(p) for p in args.paths] or [root]
-    result = scan_paths(paths, root=root, env=env, denylist=args.deny)
+    result = scan_paths(paths, root=root, env=env, denylist=args.deny, explicit=bool(args.paths))
     history = scan_git_history(root, env=env, denylist=args.deny) if args.history else None
     if args.as_json:
         import json

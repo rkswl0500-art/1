@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from debate import pii_guard, preflight, status_page
+from debate import pii_guard, preflight, shifts, status_page
 from debate.watchers.calendar import KST
 
 NOW = datetime(2026, 12, 28, 7, 0, tzinfo=KST)          # 월요일 아침
@@ -316,3 +316,115 @@ def test_cli_render_status_and_pii_denylist_blocks_write(tmp_path):
         env={**os.environ, **env, "JARVIS_PII_DENYLIST": "예시카드A"})
     assert proc2.returncode == 2 and not out2.exists()
     assert "개인정보 의심" in proc2.stdout and "예시카드A" not in proc2.stdout
+
+
+# ── v15 리뷰 보강 ────────────────────────────────────────────────────────────
+def test_tracked_html_is_scanned_and_explicit_paths_bypass_skip_rules(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True, capture_output=True)
+    (tmp_path / "reports.html").write_text(f"<p>{_phone()}</p>\n", encoding="utf8")
+    (tmp_path / "app.py").write_text("print('ok')\n", encoding="utf8")
+    git("add", "reports.html", "app.py")
+    res = pii_guard.scan_paths([tmp_path], root=tmp_path)
+    assert res["ok"] is False
+    assert res["findings"] == [{"file": "reports.html", "line": 1, "kind": pii_guard.KIND_MOBILE}]
+    # 기본 디렉토리 스캔은 logs/ 를 건너뛰지만, 명시적으로 지정하면 검사한다
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "fallback.txt").write_text(f"메일 {_email()}\n", encoding="utf8")
+    (tmp_path / "reports.html").unlink()
+    assert pii_guard.scan_paths([tmp_path], root=tmp_path)["ok"] is True
+    explicit = pii_guard.scan_paths([tmp_path / "logs"], root=tmp_path, explicit=True)
+    assert explicit["ok"] is False and explicit["findings"][0]["kind"] == pii_guard.KIND_EMAIL
+    # 검사한 파일이 0개면 성공이 아니다
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    none_scanned = pii_guard.scan_paths([empty], root=tmp_path, explicit=True)
+    assert none_scanned["ok"] is False and none_scanned["errors"][0]["error"] == "검사할 파일 없음"
+
+
+def test_cli_pii_scan_reads_denylist_from_dotenv_and_catches_html_escaped_terms(tmp_path):
+    # HTML 엔티티로 이스케이프된 금지 문자열도 잡는다
+    assert pii_guard.scan_line("이름: 비밀&amp;별명", ["비밀&별명"]) == [pii_guard.KIND_DENY]
+    assert pii_guard.scan_line("이름: 비밀&#48324;명", ["비밀별명"]) == [pii_guard.KIND_DENY]
+    (tmp_path / ".env").write_text("JARVIS_PII_DENYLIST=비밀별명\n", encoding="utf8")
+    (tmp_path / "page.html").write_text("<p>비밀&amp;별명? 아니고 비밀별명</p>\n", encoding="utf8")
+    env = {k: v for k, v in os.environ.items() if k != "JARVIS_PII_DENYLIST"}
+    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--pii-scan", "page.html"],
+                          cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=120, env=env)
+    assert proc.returncode == 1 and "page.html:1 (금지 문자열)" in proc.stdout
+    assert "비밀별명" not in proc.stdout
+
+
+def test_dashboard_hides_message_text_by_default_and_write_status_refuses_tracked_file(tmp_path):
+    _seed_root(tmp_path)
+    secret_like = "sk-live-ish 업무 메모 APIKEY123"
+    with open(tmp_path / "logs" / "fallback" / "queue.jsonl", "a", encoding="utf8") as fp:
+        fp.write("\n" + json.dumps({"id": "e9", "key": "gmail:ad", "status": "queued", "priority": "P0",
+                                     "text": secret_like}) + "\n")
+    model = status_page.collect_status(NOW, tmp_path, {"DAILY_TOKENS": "100000", "DAILY_USD": "1"}, doctor_checks=None)
+    assert model["show_texts"] is False
+    assert all(p["text"] is None for p in model["fallback"]["pending"])
+    html_text = status_page.render_html(model)
+    assert secret_like not in html_text and "환율 1500" not in html_text
+    assert "gmail:ad" in html_text and "ambiguous" in html_text
+    shown = status_page.collect_status(NOW, tmp_path, {"DAILY_TOKENS": "100000", "DAILY_USD": "1"},
+                                       doctor_checks=None, show_texts=True)
+    assert secret_like in status_page.render_html(shown)
+    # Git 이 추적 중인 파일 경로에는 쓰지 않는다
+    repo = tmp_path / "repo2"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+    (repo / ".gitignore").write_text("reports/\n", encoding="utf8")
+    (repo / "reports").mkdir()
+    (repo / "reports" / "tracked.html").write_text("old", encoding="utf8")
+    subprocess.run(["git", "-C", str(repo), "add", "-f", "reports/tracked.html"], check=True, capture_output=True)
+    with pytest.raises(ValueError):
+        status_page.write_status(repo / "reports" / "tracked.html", "<html></html>")
+    with pytest.raises(ValueError):
+        status_page.write_status(repo / "other.html", "<html></html>")
+
+
+def test_engine_status_distinguishes_no_state_lease_expired_and_strict_budget(tmp_path):
+    env = {"DAILY_TOKENS": "100000", "DAILY_USD": "1"}
+    # 상태 파일 없음 → '정상' 이 아니다
+    m0 = status_page.collect_status(NOW, tmp_path / "nothing", env, doctor_checks=None)
+    assert m0["engine"]["state"] == "no_state" and "상태 파일 없음" in status_page.render_html(m0)
+    # 날짜만 있는 예산 파일 → 0토큰·기본 한도로 정상 표시하지 않는다
+    _seed_root(tmp_path)
+    (tmp_path / "state" / "budget.json").write_text(json.dumps({"day": "2026-12-28"}), encoding="utf8")
+    m1 = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
+    assert m1["budget"] is None and any("예산 상태 손상·거부" in n for n in m1["notes"])
+    assert "API 토큰 · 예산 게이지</h2><p class='empty'>" in status_page.render_html(m1)
+    # 한도 환경변수도 없고 파일에도 없으면 지어내지 않는다
+    (tmp_path / "state" / "budget.json").write_text(json.dumps(
+        {"day": "2026-12-28", "tokens": 20, "usd": "0", "paused": False}), encoding="utf8")
+    m2 = status_page.collect_status(NOW, tmp_path, {}, doctor_checks=None)
+    assert m2["budget"] is None
+    # 임대 만료
+    (tmp_path / "state" / "lease.json").write_text(json.dumps(
+        {"owner": "pc", "heartbeat_at": (NOW - timedelta(hours=2)).isoformat(), "ttl_s": 900}), encoding="utf8")
+    (tmp_path / "state" / "budget.json").write_text(json.dumps(
+        {"day": "2026-12-28", "tokens": 20, "usd": "0", "paused": False}), encoding="utf8")
+    m3 = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
+    assert m3["engine"]["lease_expired"] is True and m3["engine"]["state"] == "lease_expired"
+    assert "임대 만료" in status_page.render_html(m3)
+
+
+def test_svg_timeline_uses_per_day_24h_coordinates_and_splits_night_shift(tmp_path):
+    _seed_root(tmp_path)
+    plan = shifts.plan([
+        _row("데이", datetime(2026, 12, 28, 8, 0, tzinfo=KST), 12),            # 08:00~20:00 (하루 안)
+        _row("나이트", datetime(2026, 12, 28, 8, 0, tzinfo=KST), 24),        # 보정 → 12/28 20:00~12/29 08:00
+    ], NOW)
+    svg = status_page._svg_timeline(plan, NOW)
+    plot_w = status_page.SVG_W - status_page.SVG_LABEL_W - status_page.SVG_PAD
+    # 데이: 행0, 08:00~20:00 → x = 52 + plot_w*8/24, w = plot_w*12/24
+    assert f'x="{52 + plot_w * 8 / 24:.1f}" y="17" width="{plot_w * 12 / 24:.1f}"' in svg
+    # 나이트: 행0 20:00~24:00 (x = 52+plot_w*20/24, w = plot_w*4/24) + 행1 00:00~08:00 (x = 52.0, w = plot_w*8/24)
+    assert f'x="{52 + plot_w * 20 / 24:.1f}" y="17" width="{plot_w * 4 / 24:.1f}"' in svg
+    assert f'x="52.0" y="47" width="{plot_w * 8 / 24:.1f}"' in svg
+    assert svg.count("<rect") == 4                                            # 배경 1 + 막대 3(데이 1 · 나이트 2)
+    # 현재 시각(07:00) 표시선: 행0(오늘) x = 52 + plot_w*7/24, y 14~44
+    assert f'<line x1="{52 + plot_w * 7 / 24:.1f}" y1="14" x2="{52 + plot_w * 7 / 24:.1f}" y2="44"' in svg
