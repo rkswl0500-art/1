@@ -239,7 +239,14 @@ def _coverage_for(now: datetime, window: int, coverage, export_meta: dict | None
         return None, notes
     if cov is None:
         cov = coverage_range(now, window)
-    # 검증 범위를 쓰려면 실제 export 범위가 **양쪽 24시간 보정 여유까지** 덮어야 한다(경계에 걸친 나이트 등).
+    # ① 스냅샷 보존 범위 안이어야 한다 — sanitize_calendar 는 과거 7일(±여유) ~ 지금+설정 창(+여유) 밖의 원본을 버린다.
+    #    coverage 가 그보다 넓으면 스냅샷에 없는 근무를 '전체'라고 표시하게 된다(예: 창 48시간인데 coverage 7일).
+    retain_lo = now - timedelta(hours=snapshots.PAST_DAYS * 24)
+    retain_hi = now + timedelta(hours=window)
+    if cov[0] < retain_lo or cov[1] > retain_hi:
+        notes.append(f"coverage 가 스냅샷 보존 범위(과거 7일 ~ 지금+{window}시간) 밖 — 쓰지 않음(부분 표시)")
+        return None, notes
+    # ② 실제 export 범위가 **양쪽 24시간 보정 여유까지** 덮어야 한다(경계에 걸친 나이트 등).
     if cov[0] - MARGIN < export_meta["from"] or cov[1] + MARGIN > export_meta["to"]:
         notes.append("coverage 가 실제 export 범위(±24시간 여유 포함) 밖 — 쓰지 않음(부분 표시)")
         return None, notes

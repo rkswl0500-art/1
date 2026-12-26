@@ -447,3 +447,33 @@ def test_pipeline_calendar_window_hours_reach_sanitizer_and_coverage_needs_margi
     _write_meta(src3, fetched_at=now - timedelta(minutes=30), from_dt=COVERAGE[0], to_dt=COVERAGE[1])
     r3 = run_pipeline(src_dir=src3, out_dir=tmp_path / "out_narrow", now=now, env=_env(), coverage=COVERAGE)
     assert r3["coverage"] is None and any("±24시간 여유 포함" in n for n in r3["notes"])
+
+
+def test_pipeline_coverage_limited_to_snapshot_retention_range(tmp_path):
+    # window_hours=48 이면 스냅샷에는 지금+48h(+24h 여유)까지만 남는다 — export 범위가 7일을 덮어도
+    # 명시적 7일 coverage 는 승인하면 안 된다(스냅샷에 없는 6일 뒤 근무를 '전체 합계'로 속이게 된다).
+    now = SUNDAY
+    rows = [
+        _event("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), datetime(2026, 12, 29, 20, 0, tzinfo=KST)),   # 창 안(now+36h)
+        _event("데이", datetime(2027, 1, 2, 8, 0, tzinfo=KST), datetime(2027, 1, 2, 20, 0, tzinfo=KST)),     # now+6일 — 창 밖
+    ]
+    src = _make_raw(tmp_path / "w48", now=now, calendar_rows=rows, cards_as_of=now - timedelta(days=5),
+                    budget_day="2026-12-26", window_hours=168)      # export 메타는 7일(+여유)을 덮는 최신 상태
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out48", now=now, env=_env(),
+                          window_hours=48, coverage=COVERAGE)       # 명시적 7일 coverage
+    assert report["coverage"] is None
+    assert any("스냅샷 보존 범위" in n for n in report["notes"])
+    out = Path(report["run_dir"])
+    saved = json.loads((out / "snapshots" / "calendar.json").read_text(encoding="utf8"))
+    assert not any(r["start"].get("dateTime", "").startswith("2027-01-02") for r in saved)
+    weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "일부만 보일 수 있음" in weekly_md or "계산 불가" in weekly_md
+    # 같은 조건이라도 coverage 가 창 안(향후 48시간)이면 승인된다
+    win_cov = (now - timedelta(days=7), now + timedelta(hours=48))
+    report2 = run_pipeline(src_dir=src, out_dir=tmp_path / "out48b", now=now, env=_env(),
+                           window_hours=48, coverage=win_cov)
+    assert report2["coverage"] == [win_cov[0].isoformat(), win_cov[1].isoformat()]
+    assert report2["stages"]["weekly"]["detail"]["coverage"] is True
+    weekly2 = (Path(report2["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "데이 12/29 08:00~12/29 20:00 KST (12.0시간)" in weekly2
+    assert "일부만 보일 수 있음" in weekly2      # 48시간 창은 다음 주 7일을 다 덮지 못한다 — 정직하게 부분 표시
