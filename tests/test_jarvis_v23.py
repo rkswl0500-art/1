@@ -28,6 +28,8 @@ NOW = datetime(2026, 12, 26, 18, 20, tzinfo=KST)
 REPO = Path(__file__).resolve().parents[1]
 ENV0 = {"SIGNALS_ENABLED": "0", "ALLOW_PAID_API": "0"}
 ENV_LIVE = {"SIGNALS_ENABLED": "1", "ALLOW_PAID_API": "0"}
+FX_A_URL = "https://fx.example.com/usd.json"
+FX_B_URL = "https://fx.example.com/usd-b.json"
 
 
 def _iso(dt: datetime) -> str:
@@ -858,7 +860,7 @@ def test_partial_update_same_pair_keeps_spread_and_is_shown_in_briefing(tmp_path
     spread = rec["spread"]
     assert spread["min"] == 1335.00 and spread["max"] == 1339.40 and spread["sources"] == 2
     assert spread["conflict"] is True and spread["stale_sources"] == []
-    assert saved2["partial"] == {"sources": ["환율 B"], "fallback_items": 1}
+    assert saved2["partial"] == {"sources": ["환율 B"], "fallback_items": 1, "dropped_sources": []}
     summary = signals.validate_signals(saved2, now=later, env=ENV0)
     assert any("부분 갱신" in w for w in summary["warnings"])
     # 부분 갱신 사실이 실제 브리핑(통합·주간)에도 표시된다
@@ -908,7 +910,7 @@ def test_http200_with_missing_rate_field_is_failure_not_success(tmp_path):
     rec = saved["signals"][0]
     assert rec["value"] == 1339.90 and rec["spread"]["min"] == 1332.78 and rec["spread"]["max"] == 1339.90
     assert rec["spread"]["sources"] == 2
-    assert saved["partial"] == {"sources": ["환율 A"], "fallback_items": 1}
+    assert saved["partial"] == {"sources": ["환율 A"], "fallback_items": 1, "dropped_sources": []}
 
 
 def test_304_rechecks_current_denylist_and_scrubs_cache(tmp_path):
@@ -961,3 +963,97 @@ def test_spread_warning_hides_stale_source_names_that_fail_pii_scan():
     assert "(환율 B, 환율 C)" in line2 and "(이름 숨김)" not in line2
     deny = {**rec, "spread": {**rec["spread"], "stale_sources": ["비밀단어 출처"]}}
     assert "비밀단어" not in signals.spread_warning(deny, env={"JARVIS_PII_DENYLIST": "비밀단어"})
+
+
+# ── v23 리뷰 3 보강 (아스트라 2건) ────────────────────────────────────────────────
+def test_stale_cache_is_not_counted_as_recovered_and_304_stale_fails(tmp_path):
+    adapters = [
+        {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-b", "template": "fx_json", "url": FX_B_URL, "source": "환율 B", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    # 첫 수집: A 만 성공, B 는 실패 → 캐시에는 A 의 신선 항목만
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}))
+    first = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV0, fixture_dir=fx1)
+    assert first["written"] is True and first["usable"] == 1
+    # 25시간 뒤: B 는 새 값, A 는 실패 → A 의 캐시는 25시간 지나 오래됨 → 복구 건수 0, dropped 로 명시
+    late = NOW + timedelta(hours=25)
+    fx2 = tmp_path / "fx2"
+    fx2.mkdir()
+    (fx2 / "fx-b.json").write_text(json.dumps({"rate": 1339.90, "updated_at": _iso(late)}))
+    second = signals_live.refresh_before_brief(registry_path, out, now=late, env=ENV0, fixture_dir=fx2)
+    assert second["written"] is True and second["partial"] is True
+    assert any("실패한 출처 1곳은 신선한 직전 데이터가 없어" in n and "빠졌습니다" in n for n in second["notices"])
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    rec = saved["signals"][0]
+    assert rec["value"] == 1339.90 and rec.get("spread") is None         # 오래된 A 값을 지어 넣지 않는다
+    assert saved["partial"] == {"sources": ["환율 A"], "fallback_items": 0, "dropped_sources": ["환율 A"]}
+    block = daily_digest.signal_lines(saved, late, env=ENV0)
+    assert any("이번 브리핑에서 빠졌습니다" in line for line in block["lines"])
+    signals.validate_signals(saved, now=late, env=ENV0)
+    # 304 응답이어도 캐시가 현재 오래됐으면 어댑터 성공으로 세지 않는다
+    b_adapters = [adapters[0]]
+    b_reg = _write_yaml(tmp_path / "b.yaml", _registry(b_adapters))
+    out2 = tmp_path / "snap2"
+    body = json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}).encode()
+    r200 = signals_live.collect_registry(signals_live.load_registry(b_reg), out_dir=out2, now=NOW, env=ENV_LIVE,
+                                         fetcher=_fetcher(_StubHTTP([_resp(body=body, headers={"etag": '"v1"'})])))
+    assert r200["adapters"][0]["ok"] is True
+    r304 = signals_live.collect_registry(signals_live.load_registry(b_reg), out_dir=out2, now=NOW + timedelta(hours=25), env=ENV_LIVE,
+                                         fetcher=_fetcher(_StubHTTP([_resp(status=304, body=b"")])))
+    assert r304["adapters"][0]["ok"] is False and r304["adapters"][0]["error"] == "not_modified_stale"
+    assert r304["written"] is False
+    assert "fx-a" not in signals_live.load_cache(out2)["adapters"]          # 오래된 캐시는 버린다
+    # 부분 갱신 변조: dropped_sources 가 sources 의 부분집합이 아니거나, 복구 0 인데 dropped 도 없으면 거부
+    bad = json.loads(json.dumps(saved))
+    bad["partial"] = {"sources": ["환율 A"], "fallback_items": 0, "dropped_sources": []}
+    with pytest.raises(signals.SignalError, match="partial"):
+        signals.validate_signals(bad, now=late, env=ENV0)
+    bad2 = json.loads(json.dumps(saved))
+    bad2["partial"]["dropped_sources"] = ["환율 X"]
+    with pytest.raises(signals.SignalError, match="dropped_sources"):
+        signals.validate_signals(bad2, now=late, env=ENV0)
+
+
+def test_changed_adapter_url_and_domains_disable_previous_source_recovery(tmp_path):
+    a_v1 = {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+            "rate_field": "rate", "time_field": "updated_at"}
+    reg1 = _write_yaml(tmp_path / "v1.yaml", _registry([a_v1], domains=["example.com"]))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}))
+    first = signals_live.refresh_before_brief(reg1, out, now=NOW, env=ENV0, fixture_dir=fx1)
+    assert first["written"] is True and first["usable"] == 1
+    # 어댑터 URL·허용 도메인을 바꾼 새 레지스트리 — 지문 불일치 → 이전 도메인 데이터를 복구하지 않는다
+    a_v2 = {**a_v1, "url": "https://fx.other-example.org/a.json"}
+    reg2 = _write_yaml(tmp_path / "v2.yaml", _registry([a_v2], domains=["other-example.org"]))
+    later = NOW + timedelta(minutes=10)
+    second = signals_live.refresh_before_brief(reg2, out, now=later, env=ENV0, fixture_dir=tmp_path / "empty")
+    assert second["written"] is False and second["partial"] is False and second["usable"] == 1
+    # 새 레지스트리의 수집이 실패해도 이전 스냅샷(다른 허용 도메인 출처)을 새 스냅샷으로 다시 저장하지 않는다
+    r = signals_live.collect_registry(signals_live.load_registry(reg2), out_dir=out, now=later, env=ENV0,
+                                      fixture_dir=tmp_path / "empty")
+    assert r["written"] is False and r["snapshot"]["signals"] == []
+    assert r["dropped_sources"] == ["환율 A"] and r["failed_sources"] == ["환율 A"]
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    assert saved["generated_at"] == NOW.isoformat()           # 기존 파일 그대로
+    # 같은 시나리오인데 다른 정상 출처 B 가 함께 있으면: A 는 복구 불가로 빠지고 B 만 새 스냅샷에 남는다
+    b_v2 = {"id": "fx-b", "template": "fx_json", "url": "https://fx.other-example.org/b.json", "source": "환율 B",
+            "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"}
+    reg3 = _write_yaml(tmp_path / "v3.yaml", _registry([a_v2, b_v2], domains=["other-example.org"]))
+    fx3 = tmp_path / "fx3"
+    fx3.mkdir()
+    (fx3 / "fx-b.json").write_text(json.dumps({"rate": 1339.90, "updated_at": _iso(later)}))
+    third = signals_live.refresh_before_brief(reg3, out, now=later, env=ENV0, fixture_dir=fx3)
+    assert third["written"] is True and third["partial"] is True
+    saved3 = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    assert [r["source"] for r in saved3["signals"]] == ["환율 B"]
+    assert saved3["signals"][0]["value"] == 1339.90
+    assert saved3["partial"] == {"sources": ["환율 A"], "fallback_items": 0, "dropped_sources": ["환율 A"]}
+    assert "example.com" not in json.dumps(saved3)
