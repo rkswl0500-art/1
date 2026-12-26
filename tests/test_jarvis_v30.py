@@ -23,16 +23,23 @@ def test_replay_v30_passes_offline_with_zero_external_and_paid_calls(tmp_path):
     if os.name != "nt":
         assert res["passed"] == res["total"] and "POSIX 0600 실측" in names
         assert report["permissions"]["posix_0600_checked"] is True
-    for needle in ("pre_day", "멀티턴", "--remember", "--recall", "--forget", "PII 거부", "확인 게이트",
-                   "카드 갱신 제안은 확인용", "on_shift", "night_quiet", "post_shift", "일시중지",
-                   "실제 외부 HTTP·DNS 호출 0회", "유료 사용 흔적 0건", "ALLOW_PAID_API=0"):
+    for needle in ("on_shift — 월 21:00", "on_shift P0 우회", "night_quiet — 화 03:00", "post_shift — 화 09:30",
+                   "pre_night — 화 18:30", "시간선", "멀티턴", "--remember", "--recall", "--forget", "PII 거부",
+                   "확인 게이트", "카드 갱신 제안은 확인용", "실행 0: 제안 저장소·잠금 외 모든 상태 파일",
+                   "실제 외부 HTTP·DNS 호출 0회", "제공자(유료) 호출 시도 0회", "유료 사용 흔적 0건", "ALLOW_PAID_API=0"):
         assert needle in names, needle
+    assert report["result"]["missing_required"] == []
+    assert report["result"]["total"] >= report["result"]["min_assertions"]
+    assert report["timeline"]["monotonic"] is True and report["timeline"]["span_hours"] <= 24.0
+    assert report["timeline"]["start"] < report["timeline"]["end"]
     assert report["network"]["real_external_calls_blocked"] == 0
     assert report["network"]["httpx_calls_blocked"] == 0
     ext = report["external"]
     assert ext["paid_api_calls"] == 0 and ext["paid_usage_files"] == 0
+    assert report["network"]["provider_attempts_blocked"] == 0
     assert ext["slack_posts"] == 0 and ext["sheet_writes"] == 0 and ext["cloud_deploys"] == 0
-    assert set(ext["not_exercised"]) == {"slack_posts", "slack_read_calls", "sheet_writes", "cloud_deploys"}
+    assert set(ext["not_exercised"]) == {"paid_provider_calls", "slack_posts", "slack_read_calls",
+                                         "sheet_writes", "cloud_deploys"}
     md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
     js = json.loads(Path(report["files"]["json"]).read_text(encoding="utf8"))
     assert "v30 리플레이 보고서" in md and "✓ 통과" in md and js["version"] == "30"
@@ -76,3 +83,33 @@ def test_midnight_demo_is_one_page_with_exact_commands():
         assert needle in text, needle
     # 정확히 5개의 번호 명령 묶음
     assert text.count("## ①") == 1 and text.count("## ⑤") == 1
+
+
+def test_replay_v30_fails_when_a_network_attempt_happens(tmp_path, monkeypatch):
+    """회귀 테스트 — 리플레이 중 외부 호출 시도가 있으면 결과는 반드시 FAIL 이어야 한다(차단 계수>0)."""
+    from debate import signals as signals_mod
+
+    original = replay_v30._replay_on_shift
+
+    def probing(rp, root):
+        res = original(rp, root)
+        try:
+            signals_mod._default_http_get("https://example.com/x", 1, 100, {})
+        except Exception:  # noqa: BLE001 - 차단된 호출이 이 테스트의 목적
+            pass
+        return res
+
+    monkeypatch.setattr(replay_v30, "_replay_on_shift", probing)
+    report = replay_v30.run_replay_v30(tmp_path / "r30-net")
+    assert report["network"]["real_external_calls_blocked"] == 1
+    assert report["result"]["ok"] is False                     # 차단 호출이 있으면 성공으로 보지 않는다
+    assert "실제 외부 HTTP·DNS 호출 0회" in "\n".join(
+        a["name"] for a in report["assertions"] if not a["ok"])
+
+
+def test_replay_v30_fails_when_required_assertions_are_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay_v30, "REQUIRED_ASSERTIONS",
+                        replay_v30.REQUIRED_ASSERTIONS + ("존재하지 않는 필수 단언",))
+    report = replay_v30.run_replay_v30(tmp_path / "r30-req")
+    assert report["result"]["ok"] is False
+    assert "존재하지 않는 필수 단언" in report["result"]["missing_required"]
