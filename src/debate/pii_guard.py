@@ -97,10 +97,15 @@ def _decode_text(raw: bytes) -> tuple[str | None, str]:
         except UnicodeDecodeError:
             return None, "binary"
         return (text, enc) if _printable_ratio(text) >= 0.85 else (None, "binary")
-    text = raw.decode("utf-8", errors="replace")
-    if not text:
-        return "", "utf-8"
-    return (text, "utf-8") if _printable_ratio(text) >= 0.85 or "\ufffd" not in text else (text, "utf-8")
+    try:
+        return raw.decode("utf-8"), "utf-8"          # 엄격 UTF-8 — 잘못된 바이트는 실패로 간주
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = raw.decode("cp949")                   # 한국 Windows 텍스트(CP949)
+    except UnicodeDecodeError:
+        return None, "binary"
+    return (text, "cp949") if _printable_ratio(text) >= 0.85 else (None, "binary")
 
 
 def _looks_text_bytes(head: bytes) -> bool:
@@ -112,11 +117,26 @@ def _looks_text_bytes(head: bytes) -> bool:
 
 
 def _mask_terms(text, terms) -> str:
-    """보고에 쓰는 파일명·경로에서 금지 문자열을 *** 로 가린다(검사 결과 자체가 유출 경로가 되지 않게)."""
+    """금지 문자열을 *** 로 가린다."""
     out = str(text)
     for t in terms or ():
         if t and len(t) >= 2:
             out = re.sub(re.escape(t), "***", out, flags=re.I)
+    return out
+
+
+def _mask_label(text, terms) -> str:
+    """보고에 쓰는 파일명·경로 마스킹 — 금지 문자열 + 개인정보 탐지 규칙(전화·이메일·카드·주민번호) 모두 적용.
+
+    검사 결과 자체가 유출 경로가 되지 않게 한다(예: 파일 이름에 번호·메일이 들어 있는 경우).
+    """
+    out = _mask_terms(text, terms)
+    out = MOBILE_RE.sub("***", out)
+    out = LANDLINE_RE.sub("***", out)
+    out = RRN_RE.sub("***", out)
+    out = CARD_SEP_RE.sub("***", out)
+    out = CARD_DIGITS_RE.sub(lambda m: "***" if luhn_ok(m.group(0)) else m.group(0), out)
+    out = EMAIL_RE.sub(lambda m: m.group(0) if _email_allowed(m.group(0)) else "***", out)
     return out
 
 
@@ -250,7 +270,7 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
         if scanned >= max_files:
             limit_hit = True
             return
-        disp = _mask_terms(label, terms)
+        disp = _mask_label(label, terms)
         try:
             if path.stat().st_size > MAX_SCAN_BYTES:
                 errors.append({"file": disp, "error": "too_large — 검사하지 못함"})
@@ -279,7 +299,7 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
             _scan_file(target, label, True)
             continue
         if not target.is_dir():
-            errors.append({"file": _mask_terms(str(target), terms), "error": "not_found"})
+            errors.append({"file": _mask_label(str(target), terms), "error": "not_found"})
             continue
         for path in sorted(target.rglob("*")):
             if limit_hit or len(findings) >= MAX_FINDINGS:
@@ -307,12 +327,12 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
                     head = b""
                 if not _looks_text_bytes(head):          # 진짜 이진이면 건너뜀(추적·명시 파일은 미검사로 남김)
                     if required:
-                        errors.append({"file": _mask_terms(rel, terms), "error": "이진 파일 — 검사하지 못함"})
+                        errors.append({"file": _mask_label(rel, terms), "error": "이진 파일 — 검사하지 못함"})
                     continue
             _scan_file(path, rel, required)
 
     if scanned == 0 and not errors:
-        errors.append({"file": _mask_terms(str(targets[0]), terms), "error": "검사할 파일 없음"})
+        errors.append({"file": _mask_label(str(targets[0]), terms), "error": "검사할 파일 없음"})
     ok = not findings and not errors and not limit_hit
     return {"ok": ok, "findings": findings, "errors": errors[:50], "errors_total": len(errors),
             "scanned_files": scanned, "limit_hit": limit_hit, "max_files": max_files,
@@ -354,7 +374,7 @@ def scan_git_history(root: Path | str, *, env=None, denylist=None, max_commits: 
             path = line[6:]
         elif line.startswith("+") and not line.startswith("+++"):
             for kind in scan_line(line[1:], terms):
-                findings.append({"commit": cur, "file": _mask_terms(path, terms), "kind": kind})
+                findings.append({"commit": cur, "file": _mask_label(path, terms), "kind": kind})
                 if len(findings) >= MAX_FINDINGS:
                     break
     return {"ok": not findings, "known": True, "commits_scanned": len(commits),

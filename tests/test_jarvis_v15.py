@@ -480,3 +480,23 @@ def test_pii_report_masks_denylist_terms_in_file_names_and_paths(tmp_path):
     report = pii_guard.render_report(res)
     assert "비밀별명" not in report and "***-report.txt:1 (휴대폰)" in report
     assert "비밀별명" not in json.dumps(res, ensure_ascii=False)
+
+
+def test_pii_scan_strict_utf8_decode_and_metadata_masking_in_file_names(tmp_path):
+    # 잘못된 바이트(해석 불가)는 거짓 통과하지 않고 미검사 오류로 남긴다
+    (tmp_path / "broken.txt").write_bytes(b"abc\xff\xfe\xfd\x80\x81 text")
+    res = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res["ok"] is False and any("해석 불가" in e["error"] or "이진" in e["error"] for e in res["errors"])
+    (tmp_path / "broken.txt").unlink()
+    # 한국 Windows CP949 텍스트도 읽는다
+    (tmp_path / "cp949.txt").write_bytes(f"연락처 {_phone()}\n".encode("cp949"))
+    res_cp = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res_cp["ok"] is False and res_cp["findings"] == [{"file": "cp949.txt", "line": 1, "kind": pii_guard.KIND_MOBILE}]
+    (tmp_path / "cp949.txt").unlink()
+    # 파일 이름에 번호·메일이 들어 있으면 보고서에서도 *** 로 가린다
+    (tmp_path / f"{_phone()}.txt").write_text("평범한 내용\n", encoding="utf8")
+    (tmp_path / f"{_email()}.txt").write_text("평범한 내용\n", encoding="utf8")
+    res2 = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res2["ok"] is True
+    report = pii_guard.render_report(res2)
+    assert "5678" not in report and "naver" not in report
