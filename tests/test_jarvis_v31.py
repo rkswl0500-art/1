@@ -180,6 +180,8 @@ def test_approval_cli_end_to_end(tmp_path):
     assert p.returncode == 0, p.stderr
     data = json.loads(p.stdout)
     assert data["pending_count"] == 3
+    assert all("command" not in it and "argv" not in it for it in data["pending"])
+    assert any(it["has_command"] is True for it in data["pending"])
     p = run("--approve", brief, "--reason", "아침 확인", "--decision-now", _iso(NOW))
     assert p.returncode == 0 and "승인 기록" in p.stdout and "직접 실행" in p.stdout
     assert "자동 실행하지 않았어요" in p.stdout and "--digest --dry-run" in p.stdout
@@ -199,12 +201,20 @@ def test_approval_cli_end_to_end(tmp_path):
     assert run("--decisions", "--rollback-switches").returncode == 2
     assert run("--approve", "not-an-id").returncode == 2
     assert run("--approve", brief, "--remember", "a", "--tag", "pref", "--recall", "b").returncode == 2
+    # 보조 인자·상황 인자와의 충돌도 분기 전에 거부 — 파일 변경 0
+    before_dec = (root / "state" / "decisions.jsonl").read_bytes()
+    assert run("--proposals", "--chat-session", "x").returncode == 2
+    assert run("--decisions", "--now", "bad-date").returncode == 2
+    assert run("--decisions", "--situational-json").returncode == 2
+    assert (root / "state" / "decisions.jsonl").read_bytes() == before_dec
     # 거절 결과(JSON 포함)에는 명령이 남지 않는다
     p = run("--reject", card, "--decision-json")
     assert p.returncode == 0, p.stdout
     rej = json.loads(p.stdout)
     assert rej["decision"]["argv"] is None and rej["prepared_argv"] is None
-    assert rej["proposal"]["command"] is None and rej["proposal"]["argv"] is None
+    assert "command" not in rej["proposal"] and "argv" not in rej["proposal"]
+    assert "source" not in rej["proposal"]                   # 화이트리스트 밖 필드(추가 필드 포함) 미노출
+    assert rej["proposal"]["has_command"] is False
     p = run("--decisions", "--decision-json")
     assert p.returncode == 0
     for d in json.loads(p.stdout)["decisions"]:
@@ -240,7 +250,7 @@ def test_tampered_argv_is_refused_and_rejected_never_stores_command(tmp_path):
     # 정상 거절 — 결정 일지에도 응답에도 argv 가 없다
     ok_reject = approval_queue.decide(root2, c_brief, decision="rejected", reason="나중에", now=NOW, env=env)
     assert ok_reject["ok"] and ok_reject["decision"]["argv"] is None and ok_reject["prepared_argv"] is None
-    assert ok_reject["proposal"]["command"] is None and ok_reject["proposal"]["argv"] is None
+    assert "command" not in ok_reject["proposal"] and "argv" not in ok_reject["proposal"]
 
 
 def test_reason_pii_checked_before_truncation_and_denylist_on_read(tmp_path):
@@ -267,3 +277,35 @@ def test_reason_pii_checked_before_truncation_and_denylist_on_read(tmp_path):
     dpath.write_text(json.dumps(bad, ensure_ascii=False) + "\n", encoding="utf8")
     with pytest.raises(approval_queue.ApprovalError):
         approval_queue.load_decisions(root, env)
+
+
+def test_journal_integrity_and_argv_path_limits(tmp_path):
+    root, (brief, _snooze, _card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    dpath = approval_queue.decisions_path(root)
+    # 승인·거절 기록이 같은 제안에 공존하면 거부
+    approval_queue.decide(root, brief, decision="approved", now=NOW, env=env)
+    rec = json.loads(dpath.read_text(encoding="utf8").splitlines()[0])
+    dup_prop = {**rec, "decision_id": "dec-aaaaaaaa", "decision": "rejected", "argv": None, "status_after": "rejected"}
+    dpath.write_text(json.dumps(rec, ensure_ascii=False) + "\n" + json.dumps(dup_prop, ensure_ascii=False) + "\n",
+                     encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root, env)
+    # status_after 가 decision 과 다르면 거부
+    mismatch = {**rec, "status_after": "rejected"}
+    dpath.write_text(json.dumps(mismatch, ensure_ascii=False) + "\n", encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root, env)
+    # argv 허용 목록 — 상위 경로(..), .json 아님, 중복 플래그 거부
+    good = {"action": "briefing_preview", "argv": ["python", "-m", "debate.jarvis", "--digest", "--dry-run",
+                                                    "--digest-now", _iso(NOW), "--digest-calendar", "state/snapshots/calendar.json"]}
+    assert approval_queue.validated_argv("briefing_preview", good["argv"], env) == good["argv"]
+    bads = [
+        good["argv"][:-1] + ["../secret.json"],
+        good["argv"][:-1] + ["state/snapshots/calendar.txt"],
+        good["argv"] + ["--digest-calendar", "state/snapshots/cards.json"],
+        good["argv"][:-2] + ["--evil", "x.json"],
+    ]
+    for argv in bads:
+        with pytest.raises(approval_queue.ApprovalError):
+            approval_queue.validated_argv("briefing_preview", argv, env)

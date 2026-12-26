@@ -53,7 +53,9 @@ def _valid_iso_arg(value: str) -> bool:
 
 
 def _safe_arg(value) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= 500 and not any(ord(c) < 32 for c in value)
+    """브리핑 스냅샷 경로 인자 — 길이·제어문자·상위 경로(..)·확장자(.json) 제한."""
+    return (isinstance(value, str) and 0 < len(value) <= 300 and not any(ord(c) < 32 for c in value)
+            and value.endswith(".json") and ".." not in value.replace("\\", "/").split("/"))
 
 
 def validated_argv(action: str, argv, env: dict | None = None) -> list[str] | None:
@@ -71,9 +73,11 @@ def validated_argv(action: str, argv, env: dict | None = None) -> list[str] | No
         rest = argv[7:]
         if len(rest) % 2:
             raise ApprovalError("브리핑 미리보기 명령 인자가 짝이 맞지 않습니다")
+        seen_flags: set[str] = set()
         for flag, path in zip(rest[::2], rest[1::2]):
-            if flag not in _BRIEF_FLAGS or not _safe_arg(path):
+            if flag not in _BRIEF_FLAGS or flag in seen_flags or not _safe_arg(path):
                 raise ApprovalError("브리핑 미리보기 명령에 허용되지 않은 인자가 있습니다")
+            seen_flags.add(flag)
     elif action == "snooze_alerts":
         ok = (len(argv) == 11 and argv[:4] == _BASE + ["--remember"] and argv[5:7] == ["--tag", "shift"]
               and argv[7] == "--ttl-hours" and argv[9] == "--memory-now")
@@ -164,6 +168,7 @@ def load_decisions(root: Path | str, env: dict | None = None) -> list[dict]:
         raise ApprovalError("결정 저장소를 읽지 못했습니다 — 원본을 보존하고 중단합니다") from None
     out: list[dict] = []
     seen: set[str] = set()
+    seen_props: set[str] = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
         if not line.strip():
             continue
@@ -174,7 +179,12 @@ def load_decisions(root: Path | str, env: dict | None = None) -> list[dict]:
         _validate_decision(rec, lineno, env)
         if rec["decision_id"] in seen:
             raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 중복 decision_id — 원본을 보존하고 중단합니다")
+        if rec["proposal_id"] in seen_props:
+            raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 같은 제안의 결정이 둘 — 원본을 보존하고 중단합니다")
+        if rec.get("status_after") != rec["decision"]:
+            raise ApprovalError(f"결정 저장소 {lineno}번째 줄: status_after 가 decision 과 다릅니다 — 중단합니다")
         seen.add(rec["decision_id"])
+        seen_props.add(rec["proposal_id"])
         out.append(rec)
     return out
 
@@ -212,9 +222,26 @@ def summarize_decisions(records: list[dict]) -> dict:
             "rejected": sum(1 for r in records if r.get("decision") == "rejected")}
 
 
+PUBLIC_PROPOSAL_KEYS = ("proposal_id", "action", "title", "impact", "status", "requires_approval", "executed",
+                        "created_at", "missing_inputs", "preview", "decided_at", "decision_id")
+
+
 def _proposal_fields_ok(p: dict, env: dict | None) -> bool:
-    shown = {k: p.get(k) for k in ("proposal_id", "action", "title", "impact", "command", "argv", "status")}
-    return not memory_store.sensitive_kinds(json.dumps(shown, ensure_ascii=False), env)
+    """제안 **전체 객체**(preview·source·추가 필드 포함)를 현재 DENYLIST 로 검사 — 조금이라도 걸리면 표시 금지."""
+    return not memory_store.sensitive_kinds(json.dumps(p, ensure_ascii=False), env)
+
+
+def public_proposal(p: dict) -> dict:
+    """응답에 내보낼 화이트리스트 필드만 — command/argv 원문 문자열은 절대 싣지 않는다."""
+    return {k: p.get(k) for k in PUBLIC_PROPOSAL_KEYS if k in p}
+
+
+def proposal_has_valid_command(p: dict, env: dict | None) -> bool:
+    """대기 목록 표시용 — 허용 목록을 통과한 argv 가 있을 때만 True(명령 문자열은 내보내지 않음)."""
+    try:
+        return validated_argv(str(p.get("action")), p.get("argv"), env) is not None
+    except ApprovalError:
+        return False
 
 
 def list_queue(root: Path | str, env: dict | None = None) -> dict:
@@ -228,9 +255,11 @@ def list_queue(root: Path | str, env: dict | None = None) -> dict:
             raise ApprovalError("제안에 민감한 값이 있어 표시할 수 없습니다 — 원본을 보존하고 중단합니다")
         d = by_proposal.get(p.get("proposal_id"))
         if d is None and p.get("status") == "pending_approval":
-            pending.append(p)
+            item = public_proposal(p)
+            item["has_command"] = proposal_has_valid_command(p, env)   # 명령 문자열이 아니라 검증된 argv 유무만
+            pending.append(item)
         else:
-            q = dict(p)
+            q = public_proposal(p)
             q["status"] = d["decision"] if d else "already_decided"
             q["decision_id"] = d["decision_id"] if d else None
             decided.append(q)
@@ -287,13 +316,11 @@ def decide(root: Path | str, proposal_id: str, *, decision: str, reason: str | N
         }
         if not dry_run:
             _save_decisions(root, decisions + [record])
-        shown = dict(hit)
+        shown = public_proposal(hit)                                 # 화이트리스트만 — command/argv 원문 미포함
         shown["status"] = decision
         shown["decided_at"] = _iso(now)
         shown["decision_id"] = dec_id
-        if decision == "rejected":                                   # 거절 응답에는 실행 명령을 싣지 않는다
-            shown["command"] = None
-            shown["argv"] = None
+        shown["has_command"] = prepared is not None if decision == "approved" else False
         return {"ok": True, "decision": dict(record), "proposal": shown,
                 "prepared_argv": (prepared if decision == "approved" else None),
                 "executed": False, "dry_run": bool(dry_run)}
@@ -321,7 +348,7 @@ def render_queue(queue: dict) -> str:
         lines.append("· 대기 중인 제안 없음")
     for p in queue["pending"]:
         lines.append(f"· {p['proposal_id']} [{p['action']}] {p['title']}"
-                     + (" · 준비된 명령 있음" if p.get("argv") else " · 확인용(명령 없음)"))
+                     + (" · 준비된 명령 있음" if p.get("has_command") else " · 확인용(명령 없음)"))
     if queue["decided"]:
         lines.append("· 최근 결정: " + " / ".join(
             f"{p['proposal_id']}→{p.get('status')}" for p in queue["decided"][-5:]))
@@ -352,10 +379,10 @@ def cli(args, *, root: Path | str | None = None, env: dict | None = None) -> int
         if getattr(args, "approval_proposals", False):
             queue = list_queue(root, env)
             if as_json:
+                pend = [public_proposal(p) | {"has_command": bool(p.get("has_command"))}
+                        for p in queue["pending"]]                   # command/argv 문자열은 내보내지 않는다
                 print(json.dumps({"pending_count": queue["pending_count"], "total": queue["total"],
-                                  "pending": [{k: p.get(k) for k in ("proposal_id", "action", "title", "status",
-                                                                      "requires_approval", "executed", "command")}
-                                              for p in queue["pending"]]}, ensure_ascii=False))
+                                  "pending": pend}, ensure_ascii=False))
             else:
                 print(render_queue(queue))
             return 0
