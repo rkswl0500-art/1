@@ -28,12 +28,13 @@ from __future__ import annotations
 import math
 from datetime import date, datetime, timedelta
 
-from . import daily_digest, shifts
+from . import daily_digest, shifts, snapshots
 from .watchers.calendar import KST
 
 DEFAULT_COOLDOWN_HOURS = 24
 D1_COOLDOWN_HOURS = 12
 SIGNAL_MAX_AGE_HOURS = 24
+FUTURE_SKEW_MINUTES = 5
 RECORD_KEEP_DAYS = 30
 CARD_STALE_HOURS = 48
 
@@ -239,12 +240,19 @@ def budget_triggers(budget: dict | None, now: datetime, *, thresholds=(50, 80), 
 
 
 def threshold_triggers(signals: list[dict] | None, now: datetime) -> list[dict]:
-    """로컬 신호 임계치 초과(above) / 미달(below). 오래된 신호(as_of 24h 초과)는 건넌다."""
+    """로컬 신호 임계치 초과(above) / 미달(below).
+
+    최신성을 확인할 수 없는 신호는 건넌다: `as_of` 가 없거나 · 24시간보다 오래됐거나 · 미래 시각(5분 넘게).
+    """
     out = []
     for sig in normalize_signals(signals):
         as_of = _parse_iso(sig.get("as_of"))
-        if sig.get("as_of") is not None and (as_of is None or now - as_of > timedelta(hours=SIGNAL_MAX_AGE_HOURS)):
-            continue
+        if as_of is None:
+            continue                                   # as_of 없음 — 최신성 확인 불가
+        if as_of > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            continue                                   # 미래 시각
+        if now - as_of > timedelta(hours=SIGNAL_MAX_AGE_HOURS):
+            continue                                   # 오래된 신호
         value, threshold, unit = sig["value"], sig["threshold"], sig["unit"]
         hit = value >= threshold if sig["direction"] == "above" else value <= threshold
         if not hit:
@@ -317,8 +325,18 @@ def pre_shift_triggers(shift_plan: dict | None, now: datetime) -> list[dict]:
 
 def evaluate(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, signals=None,
              thresholds=(50, 80), lead_minutes: int = 60, coverage=None, paid_allowed: bool = False) -> list[dict]:
-    """모든 규칙을 돌려 지금 말 걸 만한 트리거를 점수 내림차순으로 돌려준다(상태 없음 — 순수 함수)."""
+    """모든 규칙을 돌려 지금 말 걸 만한 트리거를 점수 내림차순으로 돌려준다(상태 없음 — 순수 함수).
+
+    카드 스냅샷은 보내기 전에 **v12 화이트리스트 검증**을 거치고, `as_of` 가 미래 시각이면 거부한다.
+    """
     now = _kst(now)
+    if cards_snapshot is not None:
+        if not isinstance(cards_snapshot, dict):
+            raise ProactiveInputError("cards_snapshot: 객체가 필요합니다")
+        snapshots.validate_cards(cards_snapshot, now=now)       # 화이트리스트 밖 필드 거부 — 실패 시 SnapshotError
+        as_of_raw = _parse_iso(cards_snapshot.get("as_of"))
+        if as_of_raw is not None and as_of_raw > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            raise ProactiveInputError("cards.as_of: 미래 시각입니다")
     cards_summary = daily_digest.card_summary(cards_snapshot, now) if cards_snapshot is not None else None
     shift_plan = shifts.plan(calendar_rows, now, lead_minutes=lead_minutes, coverage=coverage) \
         if calendar_rows is not None else None
@@ -334,28 +352,45 @@ def evaluate(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=N
 
 
 # ── 알림 상태 통합(기존 장치와 연결) ───────────────────────────────────────────
-def job_key(trigger_or_id) -> str:
+def job_prefix(trigger_or_id) -> str:
+    """논리적 트리거 키 — 같은 트리거의 모든 회차를 한데 묶는 접두사(`proactive:<id>#`)."""
     tid = trigger_or_id["id"] if isinstance(trigger_or_id, dict) else str(trigger_or_id)
-    return f"proactive:{tid}"
+    return f"proactive:{tid}#"
 
 
-def notification_view(key: str, state: dict, entries=()) -> dict:
-    """같은 키의 현재 알림 상태를 하나로 모은다 — state.jobs · state.done · 폴백 큐 entries.
+def job_key(trigger_or_id, now: datetime) -> str:
+    """회차별 작업·메시지 키 — 논리적 트리거 키 + 이번 회차 시각(분 단위).
 
-    상태: pending · deferred · queued · ambiguous · delivered · expired · dead · none
+    같은 트리거가 쿨다운 뒤 다시 나갈 때 메시지 ID(client_msg_id·metadata)가 바뀌도록 분리한다.
     """
+    return job_prefix(trigger_or_id) + _kst(now).strftime("%Y%m%dT%H%M")
+
+
+def notification_view(prefix: str, state: dict, entries=()) -> dict:
+    """같은 논리 키의 현재 알림 상태를 하나로 모은다 — state.jobs · state.done · 폴백 큐 entries.
+
+    prefix 는 `job_prefix()` 접두사(또는 예전 키 그대로). 상태: pending · deferred · queued ·
+    ambiguous · delivered · expired · dead · none
+    """
+    base = prefix[:-1] if prefix.endswith("#") else prefix
+
+    def match(key) -> bool:
+        return isinstance(key, str) and (key == base or key.startswith(base + "#"))
+
     jobs = state.get("jobs") or {}
-    if key in jobs:
-        job = jobs[key]
-        return {"status": "deferred" if job.get("deferred") else "pending", "job_key": key}
+    for key in jobs:
+        if match(key):
+            job = jobs[key]
+            return {"status": "deferred" if job.get("deferred") else "pending", "job_key": key}
     for entry in reversed(list(entries or [])):
-        if entry.get("key") == key:
+        if match(entry.get("key")):
             status = entry.get("status")
             if status in {"queued", "ambiguous", "dead", "expired", "delivered"}:
                 return {"status": status, "entry_id": entry.get("id"), "ts": entry.get("ts"),
-                        "delivered_at": entry.get("delivered_at")}
-    if key in (state.get("done") or []):
-        return {"status": "delivered"}
+                        "delivered_at": entry.get("delivered_at"), "job_key": entry.get("key")}
+    for key in reversed(state.get("done") or []):
+        if match(key):
+            return {"status": "delivered", "job_key": key}
     return {"status": "none"}
 
 
@@ -364,18 +399,22 @@ SETTLED_STATUSES = {"delivered", "expired", "dead"}
 
 
 def should_fire(trigger: dict, *, state: dict, entries=(), now: datetime, existing_keys=()) -> tuple[bool, str]:
-    """이 트리거를 지금 큐에 넣어도 되는지 — (가능 여부, 이유)."""
+    """이 트리거를 지금 큐에 넣어도 되는지 — (가능 여부, 이유).
+
+    쿨다운은 **실제 전달 시점**(record.last_delivered · 폴백 엔트리 delivered_at) 기준이고,
+    그 시각을 알 수 없을 때만 큐에 넣은 시각(last_attempt)을 쓴다.
+    """
     now = _kst(now)
     for dedupe in trigger.get("dedupe_keys") or []:
         if dedupe in existing_keys:
             return False, "dedupe"
-    key = job_key(trigger)
-    view = notification_view(key, state, entries)
+    view = notification_view(job_prefix(trigger), state, entries)
     status = view["status"]
     if status in ACTIVE_STATUSES:
         return False, status
     record = ((state.get("proactive") or {}).get("records") or {}).get(trigger["id"]) or {}
-    last = _parse_iso(record.get("last_attempt")) or _parse_iso(view.get("delivered_at"))
+    last = (_parse_iso(record.get("last_delivered")) or _parse_iso(view.get("delivered_at"))
+            or _parse_iso(record.get("last_attempt")))
     if status in SETTLED_STATUSES:
         cooldown = timedelta(hours=float(trigger.get("cooldown_hours") or DEFAULT_COOLDOWN_HOURS))
         if last is not None and now - last < cooldown:
@@ -387,6 +426,7 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
                    existing_keys=()) -> list[dict]:
     """트리거 중 지금 말 걸 것만 state['jobs'] 에 넣는다(상태를 직접 바꾼다).
 
+    - 작업 키는 `proactive:<id>#<회차>` — 논리 키(접두사)로 기존 상태를 확인하고, 메시지 ID 는 회차마다 새로 갖는다.
     - 활성 상태(pending·deferred·queued·ambiguous)면 다시 넣지 않는다.
     - delivered·expired·dead 뒤에는 키별 쿨다운(기본 24시간, D-1 은 12시간)이 지나야 다시 넣는다.
     - dedupe_keys(예: v5 `budget:날짜:80` · `briefing:날짜:교대`)가 이미 알림 이력에 있으면 억제한다.
@@ -403,7 +443,7 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
         ok, _reason = should_fire(trigger, state=state, entries=entries, now=now, existing_keys=existing)
         if not ok:
             continue
-        key = job_key(trigger)
+        key = job_key(trigger, now)
         state["jobs"][key] = {
             "notice": "proactive", "thread": None, "body": trigger["message"],
             "proactive_id": trigger["id"], "proactive_type": trigger["type"],
@@ -415,7 +455,7 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
         fired.append(trigger)
     cutoff = now - timedelta(days=RECORD_KEEP_DAYS)
     for tid in [tid for tid, rec in records.items()
-                if isinstance(rec, dict) and (_parse_iso(rec.get("last_attempt")) or now) < cutoff]:
+                if isinstance(rec, dict) and (_parse_iso(rec.get("last_delivered")) or _parse_iso(rec.get("last_attempt")) or now) < cutoff]:
         records.pop(tid, None)
     return fired
 

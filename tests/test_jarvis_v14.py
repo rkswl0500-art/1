@@ -106,6 +106,10 @@ def _entry_id(key: str) -> str:
     return hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12]
 
 
+def _job_key(tid: str, now: datetime) -> str:
+    return f"proactive:{tid}#{now:%Y%m%dT%H%M}"
+
+
 def _posts_for(web, key: str) -> list[dict]:
     eid = _entry_id(key)
     return [p for p in web.posts if (p.get("metadata") or {}).get("event_payload", {}).get("id") == eid]
@@ -206,6 +210,12 @@ def test_signal_thresholds_direction_units_stale_and_invalid():
     fx = trig[0]
     assert "1485원" in fx["message"] and "1450원을 넘었어요" in fx["message"] and "환전 참고" in fx["message"]
     assert "아래로 내려왔어요" in trig[1]["message"] and fx["score"] >= 55
+    # as_of 가 없거나 미래 시각인 신호는 최신성을 확인할 수 없어 건넌다
+    no_as_of = [{"id": "fx", "label": "환율", "value": 1500, "threshold": 1450}]
+    assert proactive.threshold_triggers(no_as_of, NOW) == []
+    future = [{"id": "fx", "label": "환율", "value": 1500, "threshold": 1450,
+               "as_of": (NOW + timedelta(minutes=30)).isoformat()}]
+    assert proactive.threshold_triggers(future, NOW) == []
     # dict 모양도 받는다
     dict_form = proactive.normalize_signals({"signals": {"oil": {"label": "유가", "value": 90, "threshold": 80}}})
     assert dict_form[0]["id"] == "oil" and dict_form[0]["direction"] == "above"
@@ -251,7 +261,7 @@ def test_evaluate_sorts_by_score_and_escapes_html():
     cards["fixed_costs"] = [{"name": "전기<script>", "amount": 43000, "due": NOW.date().isoformat(), "autopay": False}]
     trig = proactive.evaluate(
         NOW, calendar_rows=None, cards_snapshot=cards, budget=_budget(tokens=19000),
-        signals=[{"id": "fx", "label": "환율<", "value": 1500, "threshold": 1450}],
+        signals=[{"id": "fx", "label": "환율<", "value": 1500, "threshold": 1450, "as_of": NOW.isoformat()}],
     )
     scores = [t["score"] for t in trig]
     assert scores == sorted(scores, reverse=True)
@@ -271,6 +281,16 @@ def _trig(tid="card:예시카드A:2026-12-31:3", **kw):
     return base
 
 
+def test_evaluate_rejects_future_cards_as_of_and_unvalidated_fields():
+    future = _cards(NOW, deadline_days=3, as_of=NOW + timedelta(hours=2))
+    with pytest.raises(proactive.ProactiveInputError):
+        proactive.evaluate(NOW, cards_snapshot=future)
+    dirty = _cards(NOW, deadline_days=3)
+    dirty["cards"][0]["card_number"] = "0000-****-****-0000"
+    with pytest.raises(snapshots.SnapshotError):
+        proactive.evaluate(NOW, cards_snapshot=dirty)
+
+
 def test_notification_view_collects_states_from_jobs_done_and_fallback_queue():
     key = "proactive:card:a:3"
     empty = {"jobs": {}, "done": [], "alert_keys": {}}
@@ -284,33 +304,50 @@ def test_notification_view_collects_states_from_jobs_done_and_fallback_queue():
     # 다른 키는 섞지 않는다
     assert proactive.notification_view(
         key, empty, entries=[{"id": "y", "key": "proactive:other", "status": "queued"}])["status"] == "none"
+    # 회차별 키(접두사#회차)도 같은 논리 키로 모은다
+    prefix = proactive.job_prefix(_trig("card:a:3"))
+    round_key = proactive.job_key(_trig("card:a:3"), NOW)
+    assert round_key.startswith(prefix) and round_key != prefix
+    assert proactive.notification_view(prefix, {"jobs": {round_key: {"deferred": True}}, "done": []})["status"] == "deferred"
+    assert proactive.notification_view(prefix, {"jobs": {}, "done": [round_key]})["status"] == "delivered"
 
 
 def test_should_fire_respects_active_states_dedupe_and_cooldown():
-    key = proactive.job_key(_trig())
+    round_key = proactive.job_key(_trig(), NOW)
+    assert round_key.startswith(proactive.job_prefix(_trig()))
     state = {"jobs": {}, "done": [], "alert_keys": {}}
     assert proactive.should_fire(_trig(), state=state, now=NOW, existing_keys=set()) == (True, "ok")
     # 활성 상태면 다시 넣지 않는다
     for jobs_job, expected in (({}, "pending"), ({"deferred": True}, "deferred")):
-        s = {"jobs": {key: jobs_job}, "done": []}
+        s = {"jobs": {round_key: jobs_job}, "done": []}
         assert proactive.should_fire(_trig(), state=s, now=NOW, existing_keys=set()) == (False, expected)
     for status in ("queued", "ambiguous"):
-        entries = [{"id": "e1", "key": key, "status": status}]
+        entries = [{"id": "e1", "key": round_key, "status": status}]
         assert proactive.should_fire(_trig(), state=state, entries=entries, now=NOW, existing_keys=set())[0] is False
     # dedupe_keys 가 이미 알림 이력에 있으면 억제(예: v5 예산 경고)
     budget_trig = _trig("budget:2026-12-28:80", dedupe_keys=["budget:2026-12-28:80"])
     assert proactive.should_fire(budget_trig, state=state, now=NOW,
                                  existing_keys={"budget:2026-12-28:80"}) == (False, "dedupe")
     # delivered 뒤 쿨다운: 기록상 23시간 전이면 skip, 25시간 전이면 다시 가능
-    delivered = {"jobs": {}, "done": [key], "proactive": {"records": {_trig()["id"]: {
+    delivered = {"jobs": {}, "done": [round_key], "proactive": {"records": {_trig()["id"]: {
         "last_attempt": (NOW - timedelta(hours=23)).isoformat()}}}}
     assert proactive.should_fire(_trig(), state=delivered, now=NOW, existing_keys=set()) == (False, "cooldown")
-    old = {"jobs": {}, "done": [key], "proactive": {"records": {_trig()["id"]: {
+    old = {"jobs": {}, "done": [round_key], "proactive": {"records": {_trig()["id"]: {
         "last_attempt": (NOW - timedelta(hours=25)).isoformat()}}}}
     assert proactive.should_fire(_trig(), state=old, now=NOW, existing_keys=set()) == (True, "ok")
+    # 쿨다운은 큐에 넣은 시각이 아니라 **실제 전달 시각** 기준: 25시간 전에 큐에 넣었어도 1초 전 전달됐으면 skip
+    just_delivered = {"jobs": {}, "done": [round_key], "proactive": {"records": {_trig()["id"]: {
+        "last_attempt": (NOW - timedelta(hours=25)).isoformat(),
+        "last_delivered": (NOW - timedelta(seconds=1)).isoformat()}}}}
+    assert proactive.should_fire(_trig(), state=just_delivered, now=NOW, existing_keys=set()) == (False, "cooldown")
+    # 폴백 엔트리의 실제 delivered_at 도 기준으로 쓴다
+    entry_delivered = [{"id": "e1", "key": round_key, "status": "delivered",
+                        "delivered_at": (NOW - timedelta(minutes=5)).isoformat()}]
+    assert proactive.should_fire(_trig(), state=state, entries=entry_delivered, now=NOW,
+                                 existing_keys=set()) == (False, "cooldown")
     # D-1 은 12시간 쿨다운
     d1 = _trig("card:예시카드A:2026-12-29:1", cooldown_hours=12)
-    d1_state = {"jobs": {}, "done": [proactive.job_key(d1)], "proactive": {"records": {d1["id"]: {
+    d1_state = {"jobs": {}, "done": [proactive.job_key(d1, NOW)], "proactive": {"records": {d1["id"]: {
         "last_attempt": (NOW - timedelta(hours=13)).isoformat()}}}}
     assert proactive.should_fire(d1, state=d1_state, now=NOW, existing_keys=set()) == (True, "ok")
 
@@ -321,7 +358,7 @@ def test_queue_triggers_writes_p1_jobs_and_prunes_old_records():
     state["proactive"] = {"records": {old_id: {"last_attempt": (NOW - timedelta(days=40)).isoformat(), "score": 1}}}
     fired = proactive.queue_triggers([_trig(), _trig("fixed:x:3", score=50)], state=state, now=NOW)
     assert [t["id"] for t in fired] == ["card:예시카드A:2026-12-31:3", "fixed:x:3"]      # 점수 내림차순
-    job = state["jobs"]["proactive:card:예시카드A:2026-12-31:3"]
+    job = state["jobs"][_job_key("card:예시카드A:2026-12-31:3", NOW)]
     assert job["notice"] == "proactive" and job["body"] == "m" and notify.priority(job) == "P1"
     assert old_id not in state["proactive"]["records"]
     # 같은 트리거를 다시 넣지 않는다(pending)
@@ -340,8 +377,8 @@ def test_weekly_due_key_only_sunday_21_window():
 def test_weekly_does_not_claim_past_card_performance_and_uses_logs_only():
     now = SUNDAY_2100
     usage = [
-        {"at": (now - timedelta(days=2)).isoformat(), "model": "fake/a", "input": 1000, "output": 500, "usd": "0"},
-        {"at": (now - timedelta(days=9)).isoformat(), "model": "fake/a", "input": 9999, "output": 1, "usd": "0"},
+        {"at": (now - timedelta(days=2)).isoformat(), "model": "provider-a", "input": 1000, "output": 500, "usd": "0"},
+        {"at": (now - timedelta(days=9)).isoformat(), "model": "provider-a", "input": 9999, "output": 1, "usd": "0"},
     ]
     cards = _cards(now, deadline_days=2)
     rows = [_row("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 12)]
@@ -412,13 +449,15 @@ async def test_proactive_posts_once_and_survives_retick_and_restart(tmp_path):
     web = RecordingWeb()
     clock = Clock(NOW)
     env = _env(PROACTIVE="1")
-    key = "proactive:card:예시카드A:2026-12-31:3"
+    tid = "card:예시카드A:2026-12-31:3"
+    key = _job_key(tid, NOW)
     app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=Calendar([]), clock=clock)
     await app.tick()
     posts = _posts_for(web, key)
     assert len(posts) == 1 and "예시카드A 실적 마감 D-3" in posts[0]["text"] and "88,000원 남았어요" in posts[0]["text"]
     assert posts[0]["blocks"] is None and key in app.state["done"] and app.state["jobs"] == {}
-    assert "card:예시카드A:2026-12-31:3" in app.state["proactive"]["records"]
+    rec = app.state["proactive"]["records"][tid]
+    assert rec["last_attempt"] == NOW.isoformat() and rec["last_delivered"] == NOW.isoformat()
     # 같은 창 재틱 → 추가 게시 없음
     clock.now = NOW + timedelta(minutes=10)
     await app.tick()
@@ -436,14 +475,17 @@ async def test_proactive_respects_quiet_hours_then_sends_after(tmp_path):
     web = RecordingWeb()
     clock = Clock(night)
     env = _env(PROACTIVE="1", QUIET_AUTO="1")
-    key = f"proactive:card:예시카드A:{(night.date() + timedelta(days=1)).isoformat()}:1"
+    tid = f"card:예시카드A:{(night.date() + timedelta(days=1)).isoformat()}:1"
+    key = _job_key(tid, night)
     app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=Calendar([]), clock=clock)
     await app.tick()
     assert web.posts == [] and app.state["jobs"][key]["deferred"] is True
-    # 조용한 시간이 끝나면(다음 날 07:05) 같은 작업이 그대로 나간다
+    assert "last_delivered" not in app.state["proactive"]["records"][tid]
+    # 조용한 시간이 끝나면(다음 날 07:05) 같은 작업이 그대로 나간다 — 쿨다운은 실제 전달 시각 기준으로 기록된다
     clock.now = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
     await app.tick()
     assert len(_posts_for(web, key)) == 1 and key in app.state["done"]
+    assert app.state["proactive"]["records"][tid]["last_delivered"] == "2026-12-29T07:05:00+09:00"
 
 
 async def test_proactive_ignores_stale_and_broken_cards_snapshot(tmp_path):
@@ -486,7 +528,7 @@ async def test_proactive_goes_through_fallback_queue_and_recovers_once(tmp_path)
     web = RecordingWeb(fail=True)
     clock = Clock(NOW)
     env = _env(PROACTIVE="1")
-    key = "proactive:card:예시카드A:2026-12-31:3"
+    key = _job_key("card:예시카드A:2026-12-31:3", NOW)
     app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=Calendar([]), clock=clock)
     await app.tick()
     entries = [e for e in app.notifier.entries if e.get("key") == key]
@@ -513,7 +555,7 @@ async def test_proactive_expired_deferred_job_is_not_sent(tmp_path):
     app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1", QUIET_AUTO="1"), True,
                  calendar_source=Calendar([]), clock=clock)
     await app.tick()
-    key = f"proactive:card:예시카드A:{night.date().isoformat()}:1"
+    key = _job_key(f"card:예시카드A:{night.date().isoformat()}:1", night)
     assert app.state["jobs"][key]["deferred"] is True and web.posts == []
     # 만료 시각(자정)이 지난 뒤 조용한 시간이 끝나면: 보내지 않고 버린다
     clock.now = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
@@ -527,7 +569,7 @@ async def test_proactive_signals_file_threshold_and_stale_as_of(tmp_path):
         {"id": "fx_usd_krw", "label": "원/달러 환율", "value": 1485, "threshold": 1450, "direction": "above",
          "unit": "원", "as_of": NOW.isoformat()}]}, ensure_ascii=False), encoding="utf8")
     web = RecordingWeb()
-    key = "proactive:signal:fx_usd_krw"
+    key = _job_key("signal:fx_usd_krw", NOW)
     app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1", PROACTIVE_SIGNALS=str(sig)), True,
                  calendar_source=Calendar([]), clock=Clock(NOW))
     await app.tick()
@@ -588,6 +630,10 @@ async def test_weekly_brief_default_off_and_sunday_2100_once(tmp_path):
     # WEEKLY_BRIEF=1 → 일요일 21:00 한 번만
     root2 = tmp_path / "on"
     _write_cards(root2, _cards(SUNDAY_2100, deadline_days=3))
+    (root2 / "logs").mkdir(parents=True, exist_ok=True)
+    (root2 / "logs" / "token_usage.jsonl").write_text(
+        json.dumps({"at": (SUNDAY_2100 - timedelta(days=1)).isoformat(), "model": "fake/gemini",
+                    "input": 5000, "output": 100, "usd": "0"}) + "\n", encoding="utf8")
     web2 = RecordingWeb()
     app2 = Daemon(root2, web2, Demo(), _env(WEEKLY_BRIEF="1"), True, calendar_source=Calendar([night]), clock=clock)
     await app2.tick()
@@ -596,12 +642,143 @@ async def test_weekly_brief_default_off_and_sunday_2100_once(tmp_path):
     assert "weekly:2026-12-27" in app2.state["done"]
     blocks_text = "\n".join(b["text"]["text"] for b in posts[0]["blocks"][1:])
     assert "현재 스냅샷 기준" in blocks_text and "다음 주 3교대" in blocks_text
+    # 데몬 캘린더는 미래 48시간만 조회 → 다음 주 전체 합계를 내지 않고 일부만 보인다고 밝힌다
+    assert "앞으로 48시간까지만 덮어요" in blocks_text and "합계 1교대" not in blocks_text
+    # 모의(fake) 사용 로그는 합계에서 제외한다
+    assert "모의 호출 1회 제외" in blocks_text and "5,100" not in blocks_text
     # 같은 창 재틱 · 재시작 → 추가 없음
     clock.now = SUNDAY_2100 + timedelta(minutes=10)
     await app2.tick()
     app3 = Daemon(root2, web2, Demo(), _env(WEEKLY_BRIEF="1"), True, calendar_source=Calendar([night]), clock=clock)
     await app3.tick()
     assert len([p for p in web2.posts if "주간 브리핑" in p["text"]]) == 1
+
+
+async def test_deferred_proactive_cancelled_when_condition_resolves(tmp_path):
+    # ① 카드: 밤사이 보류됐는데 아침에 실적을 이미 채웠다 → 보내지 않고 취소
+    night = datetime(2026, 12, 28, 23, 30, tzinfo=KST)
+    deadline = (night.date() + timedelta(days=1)).isoformat()
+    _write_cards(tmp_path, _cards(night, deadline_days=1))
+    web = RecordingWeb()
+    clock = Clock(night)
+    app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1", QUIET_AUTO="1"), True,
+                 calendar_source=Calendar([]), clock=clock)
+    await app.tick()
+    key = _job_key(f"card:예시카드A:{deadline}:1", night)
+    assert app.state["jobs"][key]["deferred"] is True
+    morning = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
+    clock.now = morning
+    resolved = {"as_of": morning.isoformat(), "fixed_costs": [], "cards": [{
+        "name": "예시카드A", "spend": 600000, "target": 500000, "rate": 0.05, "cap": 30000,
+        "cashback_so_far": 12000, "deadline": deadline}]}
+    _write_cards(tmp_path, resolved)
+    await app.tick()
+    assert web.posts == [] and key not in app.state["jobs"] and key in app.state["done"]
+    assert app.state["proactive"]["records"][f"card:예시카드A:{deadline}:1"].get("cancelled_at") == morning.isoformat()
+    # ② 신호: 밤사이 보류됐는데 아침에 기준선 아래로 내려왔다 → 취소
+    sig = tmp_path / "signals.json"
+    sig.write_text(json.dumps({"signals": [{"id": "fx_usd_krw", "label": "원/달러 환율", "value": 1485,
+                                            "threshold": 1450, "as_of": night.isoformat()}]}), encoding="utf8")
+    root2 = tmp_path / "signal"
+    web2 = RecordingWeb()
+    clock2 = Clock(night)
+    app2 = Daemon(root2, web2, Demo(), _env(PROACTIVE="1", QUIET_AUTO="1", PROACTIVE_SIGNALS=str(sig)), True,
+                  calendar_source=Calendar([]), clock=clock2)
+    await app2.tick()
+    key2 = _job_key("signal:fx_usd_krw", night)
+    assert app2.state["jobs"][key2]["deferred"] is True
+    clock2.now = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
+    sig.write_text(json.dumps({"signals": [{"id": "fx_usd_krw", "label": "원/달러 환율", "value": 1400,
+                                            "threshold": 1450, "as_of": clock2.now.isoformat()}]}), encoding="utf8")
+    await app2.tick()
+    assert _posts_for(web2, key2) == [] and key2 not in app2.state["jobs"] and key2 in app2.state["done"]
+
+
+async def test_proactive_cooldown_uses_delivered_time_and_round_keys_change_message_id(tmp_path):
+    deadline = NOW.date() + timedelta(days=1)
+    snap = {"as_of": NOW.isoformat(), "fixed_costs": [], "cards": [{
+        "name": "예시카드A", "spend": 412000, "target": 500000, "rate": 0.05, "cap": 30000,
+        "cashback_so_far": 12000, "deadline": deadline.isoformat()}]}
+    _write_cards(tmp_path, snap)
+    web = RecordingWeb()
+    clock = Clock(NOW)
+    env = _env(PROACTIVE="1")
+    app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=Calendar([]), clock=clock)
+    await app.tick()
+    tid = f"card:예시카드A:{deadline.isoformat()}:1"
+    first_key = _job_key(tid, NOW)
+    assert len(_posts_for(web, first_key)) == 1
+    # 13시간 뒤(같은 D-1, 쿨다운 12시간 경과): 다시 나가되 **회차 키가 달라 메시지 ID 도 달라야** 한다
+    later = NOW + timedelta(hours=13)
+    clock.now = later
+    _write_cards(tmp_path, dict(snap, as_of=later.isoformat()))
+    await app.tick()
+    second_key = _job_key(tid, later)
+    assert second_key != first_key
+    first_posts = _posts_for(web, first_key)
+    second_posts = _posts_for(web, second_key)
+    assert len(first_posts) == 1 and len(second_posts) == 1
+    assert first_posts[0]["client_msg_id"] != second_posts[0]["client_msg_id"]
+    assert (first_posts[0]["metadata"]["event_payload"]["id"]
+            != second_posts[0]["metadata"]["event_payload"]["id"])
+    # 1시간 뒤(쿨다운 12시간 안): 전달 시각 기준이라 다시 나가지 않는다
+    clock.now = later + timedelta(hours=1)
+    _write_cards(tmp_path, dict(snap, as_of=(later + timedelta(hours=1)).isoformat()))
+    await app.tick()
+    assert len(web.posts) == 2
+
+
+async def test_kill_switch_daily_cap_dedupes_proactive_paused_warning(tmp_path):
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "budget.json").write_text(json.dumps(
+        {"day": "2026-12-28", "tokens": 1000, "usd": "0", "paused": True, "warned": False}), encoding="utf8")
+    web = RecordingWeb()
+    clock = Clock(NOW)
+    app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1", DAILY_TOKENS="1000"), True,
+                 calendar_source=Calendar([]), clock=clock)
+    await app.tick()
+    cap_posts = [p for p in web.posts if "Daily Cap" in p["text"]]
+    assert len(cap_posts) == 1
+    assert "daily-cap:2026-12-28" in app.state["alert_keys"]
+    assert not any(k.startswith("proactive:budget:") for k in list(app.state["jobs"]) + app.state["done"])
+    assert [p for p in web.posts if "예산 한도에 닿아" in p["text"]] == []
+    # 다음 틱: warned=True + alert_keys → 다시 안 나간다
+    clock.now = NOW + timedelta(minutes=5)
+    await app.tick()
+    assert len([p for p in web.posts if "Daily Cap" in p["text"]]) == 1
+
+
+def test_weekly_brief_coverage_log_absence_and_mock_exclusion():
+    now = SUNDAY_2100
+    cards = _cards(now, deadline_days=3)
+    rows = [_row("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 12)]
+    # ① 로그 파일 없음(None) + 조회 범위가 48시간만 앞을 덮음
+    weekly = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=cards,
+                                       budget=_budget(day="2026-12-27", tokens=100), usage_rows=None,
+                                       coverage=(now - timedelta(days=1), now + timedelta(hours=48)))
+    text = "\n".join(line for sec in weekly["sections"] for line in sec["lines"])
+    assert "토큰 사용 로그 파일 없음" in text and "토큰 사용 로그 0회" not in text
+    assert "앞으로 48시간까지만 덮어요" in text and "일부만 보일 수 있음" in text and "합계 1교대" not in text
+    # ② 모의(fake/mock) 로그는 합계에서 빠진다
+    usage = [{"at": (now - timedelta(days=1)).isoformat(), "model": "fake/gemini", "input": 5000,
+              "output": 100, "usd": "0"},
+             {"at": (now - timedelta(days=1)).isoformat(), "model": "mock/x", "input": 10, "output": 10, "usd": "0"},
+             {"at": (now - timedelta(days=1)).isoformat(), "model": "real-model", "input": 100, "output": 50,
+              "usd": "0"}]
+    w2 = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=cards,
+                                   budget=_budget(day="2026-12-27", tokens=100), usage_rows=usage,
+                                   coverage=(now - timedelta(days=8), now + timedelta(days=8)))
+    text2 = "\n".join(line for sec in w2["sections"] for line in sec["lines"])
+    assert "토큰 사용 로그 1회 · 150 tok" in text2 and "모의 호출 2회 제외" in text2
+    assert "5,100" not in text2 and "합계 1교대 · 12.0시간" in text2         # 범위가 7일을 덮으면 합계
+    # ③ 샘플 표시는 Slack blocks 에도 넣는다
+    w3 = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=cards,
+                                   budget=_budget(day="2026-12-27", tokens=100), usage_rows=[],
+                                   coverage=(now - timedelta(days=8), now + timedelta(days=8)),
+                                   sample_sources=["calendar", "cards"])
+    blocks = weekly_brief.render_slack_blocks(w3)
+    assert blocks["blocks"][1]["type"] == "context" and "샘플 데이터 사용" in blocks["blocks"][1]["elements"][0]["text"]
+    assert "[샘플 데이터]" in blocks["text"]
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

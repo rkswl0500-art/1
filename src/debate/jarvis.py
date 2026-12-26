@@ -151,6 +151,7 @@ class Daemon:
         self.weekly_enabled = _flag(env, "WEEKLY_BRIEF", "0")
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
+        self._proactive_valid = None
         snapshot_dir = (env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip()
         snapshot_path = Path(snapshot_dir)
         self.digest_dir = snapshot_path if snapshot_path.is_absolute() else Path(root) / snapshot_path
@@ -513,7 +514,7 @@ class Daemon:
 
     # ── v14: 능동 트리거 엔진(기본 off) · 주간 브리핑(기본 off) ──────────────────
     def _proactive_cards(self, now):
-        """능동 알림에 쓸 카드 스냅샷 — 없거나 깨졌거나 as_of 가 48시간을 넘으면 쓰지 않는다."""
+        """능동 알림에 쓸 카드 스냅샷 — 없거나 깨졌거나 오래됐거나(as_of 48h 초과) 미래면 쓰지 않는다."""
         try:
             cards = self._digest_snapshot("cards")
         except daily_digest.DigestInputError as exc:
@@ -531,8 +532,16 @@ class Daemon:
             return None
         if at.tzinfo is None:
             at = at.replace(tzinfo=calendar.KST)
+        if at.astimezone(calendar.KST) > now + timedelta(minutes=proactive.FUTURE_SKEW_MINUTES):
+            self.proactive_last_error = f"cards 스냅샷 as_of 가 미래 시각({as_of}) — 능동 알림에 쓰지 않음"
+            return None
         if now - at.astimezone(calendar.KST) > timedelta(hours=proactive.CARD_STALE_HOURS):
             self.proactive_last_error = f"cards 스냅샷 오래됨(as_of {as_of}) — 능동 알림에 쓰지 않음"
+            return None
+        try:
+            snapshots.validate_cards(cards, now=now)              # v12 화이트리스트 검증 — 발송 경로에서 생략하지 않는다
+        except (snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
+            self.proactive_last_error = f"cards: {str(exc)[:120]}"
             return None
         return cards
 
@@ -566,7 +575,10 @@ class Daemon:
             )
         except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
+            self._proactive_valid = None
             return []
+        # 지금도 유효한 트리거 id — 보내기 직전 재검증(보류·대기 중 무효화된 알림 취소)에 쓴다
+        self._proactive_valid = {t["id"] for t in triggers}
         fired = proactive.queue_triggers(
             triggers, state=s, entries=self.notifier.entries, now=now,
             existing_keys=set(s.get("alert_keys") or {}) | set(s["jobs"]) | set(s.get("done") or []),
@@ -574,6 +586,28 @@ class Daemon:
         if fired:
             self.save()
         return fired
+
+    def cancel_invalid_proactive(self, now):
+        """보내기 직전 재검증 — 보류·대기 중이던 능동 알림이 이제 유효하지 않으면(실적 충족 · 기준선 해소 등)
+        보내지 않고 취소한다. 폴백 큐의 ambiguous 항목은 이력 대조 규칙에 맡기고 건드리지 않는다."""
+        if self._proactive_valid is None:
+            return []
+        s = self.state
+        cancelled = []
+        for key, job in list(s["jobs"].items()):
+            if job.get("notice") != "proactive":
+                continue
+            pid = job.get("proactive_id")
+            if pid and pid in self._proactive_valid:
+                continue
+            del s["jobs"][key]
+            s["done"].append(key)
+            rec = (s.setdefault("proactive", {}).setdefault("records", {})).setdefault(pid or key, {})
+            rec["cancelled_at"] = now.isoformat()
+            cancelled.append(key)
+        if cancelled:
+            self.save()
+        return cancelled
 
     def queue_weekly(self, now, calendar_rows):
         """v14: 일요일 21:00 주간 브리핑 1회 — 키 weekly:YYYY-MM-DD (P1 · blocks + Markdown 폴백)."""
@@ -583,8 +617,11 @@ class Daemon:
         cards = None
         try:
             cards = self._digest_snapshot("cards")
-        except daily_digest.DigestInputError as exc:
-            self.proactive_last_error = f"weekly cards: {exc}"[:160]
+            if cards is not None:
+                snapshots.validate_cards(cards, now=now)
+        except (daily_digest.DigestInputError, snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
+            self.proactive_last_error = f"weekly cards: {str(exc)[:120]}"
+            cards = None
         budget = None
         try:
             live = self._live_budget_snapshot()
@@ -592,10 +629,15 @@ class Daemon:
             budget = live
         except daily_digest.DigestInputError:
             budget = None
-        usage_rows = monitor.load_usage(self.root, None)
+        # 사용 로그 파일이 없으면 0회로 지어내지 않고 '로그 파일 없음'으로 넘긴다
+        log_path = self.root / "logs" / "token_usage.jsonl"
+        usage_rows = monitor.load_usage(self.root, None) if log_path.is_file() else None
+        # 이 틱의 캘린더 watcher 가 실제로 조회한 범위 — 미래 48시간까지만 덮는다
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        coverage = (midnight - timedelta(days=1), now + timedelta(hours=48))
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
-            thresholds=self.thresholds, paid_allowed=self.paid_allowed,
+            thresholds=self.thresholds, paid_allowed=self.paid_allowed, coverage=coverage,
         )
         markdown = weekly_brief.render_markdown(weekly)
         payload = weekly_brief.render_slack_blocks(weekly)
@@ -636,12 +678,16 @@ class Daemon:
     async def alert(self):
         d = self.budget.data
         if d["paused"] and not d["warned"]:
+            key = f"daily-cap:{d.get('day')}"
             await self.post(
                 self.channel,
                 f"⚠ Daily Cap 도달 또는 다음 호출 예산 부족 — KST 자정까지 중지 · {d['tokens']} tokens USD {d['usd']}",
-                key=f"daily-cap:{d.get('day')}",
+                key=key,
             )
             d["warned"] = True
+            # 능동 엔진의 dedupe_keys(daily-cap:날짜)와 공유 — 같은 halted 상태를 두 번 알리지 않는다
+            notify.remember(self.state, key, self.call_now())
+            self.save()
             atomic(self.budget.state, d)
 
     async def process(self, ts, job, now=None):
@@ -702,6 +748,13 @@ class Daemon:
                     }
             else:
                 job["posted"] = reply.get("ts")
+            if job.get("notice") == "proactive" and job.get("proactive_id"):
+                # 쿨다운은 큐에 넣은 시각이 아니라 **실제로 나간 시각** 기준 — 전달 시점에 기록한다.
+                rec = (self.state.setdefault("proactive", {}).setdefault("records", {})
+                       .setdefault(job["proactive_id"], {}))
+                rec.setdefault("last_attempt", now.isoformat())
+                if job.get("posted"):
+                    rec["last_delivered"] = now.isoformat()
             del job["sending"]
             self.save()
         if job.get("notice") == "urgent" and job.get("topic") and not job.get("debate_queued"):
@@ -986,6 +1039,7 @@ class Daemon:
             # v5 예산 경고를 먼저 큐에 넣고 alert_keys 를 기록한 뒤에 평가한다 — 같은 예산 경고를 두 번 말하지 않게.
             try:
                 self.queue_proactive(now, calendar_rows)
+                self.cancel_invalid_proactive(now)          # 보내기 직전 재검증 — 무효가 된 보류·대기 알림 취소
             except Exception as exc:  # noqa: BLE001 - 트리거 평가 실패가 틱 전체를 막지 않게
                 self.proactive_last_error = f"proactive: {type(exc).__name__}"[:160]
                 errors.append(("proactive", type(exc).__name__))
@@ -1539,14 +1593,29 @@ def weekly_cli(args):
         usage_rows = sample_inputs["usage_rows"]
         sample.append("usage")
     else:
-        usage_rows = monitor.load_usage(Path.cwd(), None)
+        log_path = Path.cwd() / "logs" / "token_usage.jsonl"
+        usage_rows = monitor.load_usage(Path.cwd(), None) if log_path.is_file() else None
+    weekly_coverage = None
+    if args.weekly_coverage_start or args.weekly_coverage_end:
+        if not (args.weekly_coverage_start and args.weekly_coverage_end):
+            _fail2("--weekly-coverage-start 와 --weekly-coverage-end 는 함께 주어야 합니다")
+        try:
+            wcs = datetime.fromisoformat(args.weekly_coverage_start.strip().replace("Z", "+00:00"))
+            wce = datetime.fromisoformat(args.weekly_coverage_end.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail2("--weekly-coverage-start/--weekly-coverage-end: ISO 시각이 아닙니다")
+        if wcs.tzinfo is None:
+            wcs = wcs.replace(tzinfo=calendar.KST)
+        if wce.tzinfo is None:
+            wce = wce.replace(tzinfo=calendar.KST)
+        weekly_coverage = (wcs, wce)
     paid_allowed = (os.environ.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
     try:
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
-            paid_allowed=paid_allowed, sample_sources=sample,
+            coverage=weekly_coverage, paid_allowed=paid_allowed, sample_sources=sample,
         )
-    except (daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+    except (daily_digest.DigestInputError, snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
         _fail2(f"주간 브리핑 입력 오류: {exc}")
     print(weekly_brief.render_markdown(weekly))
     blocks = weekly_brief.render_slack_blocks(weekly)
@@ -1686,6 +1755,10 @@ def main():
     parser.add_argument("--weekly-calendar", default=None, metavar="FILE", help="--weekly 캘린더 스냅샷 JSON")
     parser.add_argument("--weekly-cards", default=None, metavar="FILE", help="--weekly 카드·고정비 스냅샷 JSON")
     parser.add_argument("--weekly-budget", default=None, metavar="FILE", help="--weekly 예산 스냅샷 JSON")
+    parser.add_argument("--weekly-coverage-start", default=None, metavar="ISO",
+                        help="--weekly 캘린더를 조회한 범위의 시작(주간 근무시간·다음 주 합계 판정용 — 끝과 함께)")
+    parser.add_argument("--weekly-coverage-end", default=None, metavar="ISO",
+                        help="--weekly 캘린더를 조회한 범위의 끝(시작과 함께)")
     args = parser.parse_args()
     if args.connectors:
         connectors_cli(args)

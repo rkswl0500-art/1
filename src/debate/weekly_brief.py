@@ -22,13 +22,15 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 
-from . import archive, daily_digest, shifts
+from . import archive, daily_digest, shifts, snapshots
 from .watchers.calendar import KST
 
 SCHEMA = 1
 WEEKLY_WEEKDAY = 6            # 일요일 (월=0)
 WEEKLY_HOUR = 21
 SLACK_SECTION_LIMIT = 2800
+FUTURE_SKEW_MINUTES = 5
+MOCK_MODEL_PREFIXES = ("fake", "mock")
 
 
 def _kst(now: datetime | None) -> datetime:
@@ -51,9 +53,18 @@ def due_key(now: datetime | None) -> str | None:
     return None
 
 
+def _is_mock_row(row: dict) -> bool:
+    """모의(fake/mock) 모델 호출 로그 — 실제 사용량 합계에 섞지 않는다."""
+    model = str(row.get("model") or "").strip().lower()
+    return model.startswith(MOCK_MODEL_PREFIXES)
+
+
 def usage_summary(usage_rows, start: datetime, end: datetime) -> dict:
-    """토큰 사용 로그(행마다 `at` ISO · `input` · `output` · `usd`)에서 [start, end) 합계를 낸다."""
-    calls = tokens = 0
+    """토큰 사용 로그(행마다 `at` ISO · `model` · `input` · `output` · `usd`)에서 [start, end) 합계를 낸다.
+
+    모의(fake/mock) 모델 행은 합계에서 빼고 `mock_calls` 로 따로 센다.
+    """
+    calls = tokens = mock_calls = 0
     usd = Decimal(0)
     for row in usage_rows or []:
         if not isinstance(row, dict):
@@ -70,6 +81,9 @@ def usage_summary(usage_rows, start: datetime, end: datetime) -> dict:
         at = at.astimezone(KST)
         if not (start <= at < end):
             continue
+        if _is_mock_row(row):
+            mock_calls += 1
+            continue
         calls += 1
         try:
             tokens += int(row.get("input") or 0) + int(row.get("output") or 0)
@@ -79,7 +93,7 @@ def usage_summary(usage_rows, start: datetime, end: datetime) -> dict:
             usd += Decimal(str(row.get("usd") or "0"))
         except (InvalidOperation, ValueError):
             pass
-    return {"calls": calls, "tokens": tokens, "usd": str(usd)}
+    return {"calls": calls, "tokens": tokens, "usd": str(usd), "mock_calls": mock_calls}
 
 
 def _shift_line(s: dict) -> str:
@@ -92,10 +106,32 @@ def _shift_line(s: dict) -> str:
 def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
                  coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
                  sample_sources: list[str] | None = None) -> dict:
-    """주간 요약을 한 통으로 조립한다(네트워크 0)."""
+    """주간 요약을 한 통으로 조립한다(네트워크 0).
+
+    usage_rows=None 은 '토큰 사용 로그 파일 없음'을 뜻한다(0회로 지어내지 않는다).
+    coverage=(시작, 끝)는 캘린더를 조회한 범위다 — 지난 7일 근무시간과 '다음 주 3교대'가
+    그 범위 안에 들어올 때만 합계를 내고, 아니면 일부만 보인다고 밝힌다.
+    """
     now = _kst(now)
     start = now - timedelta(days=7)
     plan = shifts.plan(calendar_rows, now, coverage=coverage) if calendar_rows is not None else None
+    cards_note = None
+    if cards_snapshot is not None:
+        if not isinstance(cards_snapshot, dict):
+            raise daily_digest.DigestInputError("cards_snapshot: 객체가 필요합니다")
+        snapshots.validate_cards(cards_snapshot, now=now)       # 화이트리스트 검증 — 실패 시 SnapshotError
+        as_of_raw = cards_snapshot.get("as_of")
+        if as_of_raw is not None:
+            try:
+                at = datetime.fromisoformat(str(as_of_raw).replace("Z", "+00:00"))
+            except ValueError:
+                at = None
+            if at is not None:
+                if at.tzinfo is None:
+                    at = at.replace(tzinfo=KST)
+                if at.astimezone(KST) > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+                    cards_note = "카드 스냅샷 as_of 가 미래 시각 — 쓰지 않음"
+                    cards_snapshot = None
     cards = daily_digest.card_summary(cards_snapshot, now) if cards_snapshot is not None else None
     api = (daily_digest.api_section(budget, None, thresholds=thresholds, paid_allowed=paid_allowed, today=now.date())
            if budget is not None else None)
@@ -106,10 +142,15 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
     # ① 지난 7일 — 시간 표시가 있는 로그에서만
     last_lines = []
     if usage_rows is None:
-        last_lines.append("토큰 사용 로그 없음 — 지난 7일 사용량 계산 불가")
+        last_lines.append("토큰 사용 로그 파일 없음 — 지난 7일 사용량 계산 불가")
     else:
         usage = usage_summary(usage_rows, start, now)
-        last_lines.append(f"토큰 사용 로그 {usage['calls']}회 · {usage['tokens']:,} tok · USD {usage['usd']}")
+        line = f"토큰 사용 로그 {usage['calls']}회 · {usage['tokens']:,} tok · USD {usage['usd']}"
+        if usage["mock_calls"]:
+            line += f" (모의 호출 {usage['mock_calls']}회 제외)"
+        last_lines.append(line)
+        if usage["calls"] == 0 and usage["mock_calls"]:
+            last_lines.append("실제(비모의) 호출 기록 없음 — 모의 호출은 합계에서 제외")
     if plan is None:
         last_lines.append("캘린더 없음 — 지난 7일 근무시간 계산 불가")
     else:
@@ -122,6 +163,8 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
 
     # ② 카드·고정비 — 현재 스냅샷 기준(과거 실적이라고 부르지 않는다)
     card_lines = []
+    if cards_note:
+        card_lines.append(cards_note)
     if cards is None or not cards.get("provided"):
         card_lines.append("카드·고정비 스냅샷 없음 — 건너뜀")
     else:
@@ -140,16 +183,34 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         warnings += list(api["warnings"])
     sections.append({"id": "api", "title": "예산 (오늘 기준)", "lines": api_lines})
 
-    # ④ 다음 주 3교대 (향후 7일)
+    # ④ 다음 주 3교대 (향후 7일) — 조회 범위가 7일을 다 덮을 때만 합계를 낸다
     next_lines = []
     if plan is None:
         next_lines.append("캘린더 없음 — 다음 주 근무 계산 불가")
     else:
         week = plan["week"]
-        if not week:
+        covers_next = False
+        horizon_hours = None
+        if coverage is not None:
+            try:
+                cov_start, cov_end = coverage
+                cov_end = _kst(cov_end)
+                covers_next = cov_end >= now + timedelta(days=7)
+                horizon_hours = max(0.0, (cov_end - now).total_seconds() / 3600)
+            except (TypeError, ValueError):
+                covers_next = False
+        listed = [_shift_line(s) for s in week]
+        if not covers_next:
+            if horizon_hours is not None:
+                next_lines.append(f"⚠ 캘린더 조회 범위가 앞으로 {horizon_hours:.0f}시간까지만 덮어요 — "
+                                  "다음 주 3교대가 일부만 보일 수 있음(전체 7일 합계 없음)")
+            else:
+                next_lines.append("⚠ 캘린더 조회 범위(coverage) 미지정 — 다음 주 3교대가 일부만 보일 수 있음(전체 7일 합계 없음)")
+            next_lines += listed or ["조회 범위 안에 예정된 근무 없음"]
+        elif not week:
             next_lines.append("향후 7일 예정된 근무 없음")
         else:
-            next_lines = [_shift_line(s) for s in week]
+            next_lines = listed
             intervals = shifts.merge_intervals(week)
             total = shifts.hours_in(intervals, now, now + timedelta(days=7))
             next_lines.append(f"합계 {len(week)}교대 · {total:.1f}시간 (캘린더에 잡힌 근무 · 겹침 합집합)")
@@ -200,13 +261,17 @@ def render_markdown(weekly: dict) -> str:
 
 def render_slack_blocks(weekly: dict) -> dict:
     blocks: list[dict] = [{"type": "header", "text": {"type": "plain_text", "text": _safe(weekly["title"])[:150]}}]
+    if weekly.get("sample_sources"):
+        note = _safe("샘플 데이터 사용: " + ", ".join(weekly["sample_sources"]) + " (실제 개인정보 아님)")
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": note}]})
     if weekly.get("warnings"):
         warn = "\n".join(f"• {_safe(w)}" for w in weekly["warnings"])[:SLACK_SECTION_LIMIT]
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*한눈에 경고*\n{warn}"}})
     for sec in weekly["sections"]:
         body = f"*{_safe(sec['title'])}*\n" + ("\n".join(_safe(line) for line in sec["lines"]) or "없음")
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": body[:SLACK_SECTION_LIMIT]}})
-    plain = weekly["title"] + "\n" + "\n".join(
+    sample_mark = " [샘플 데이터]" if weekly.get("sample_sources") else ""
+    plain = weekly["title"] + sample_mark + "\n" + "\n".join(
         f"[{sec['title']}] " + " / ".join(sec["lines"][:2]) for sec in weekly["sections"]
     )
     return {"text": _safe(plain)[:SLACK_SECTION_LIMIT], "blocks": blocks}
