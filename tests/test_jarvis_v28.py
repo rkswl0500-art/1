@@ -55,18 +55,27 @@ def _signal_snapshot(now=NOW):
     return signals.build_snapshot([("fixture", raw)], now=now, env={})
 
 
-def make_root(tmp_path, *, cards=None):
+def make_root(tmp_path, *, cards=None, budget=True):
     root = tmp_path / "root"
     snap = root / "state" / "snapshots"
     snap.mkdir(parents=True, exist_ok=True)
     (snap / "calendar.json").write_text(json.dumps(_calendar()), encoding="utf8")
     (snap / "cards.json").write_text(json.dumps(cards if cards is not None else _cards()), encoding="utf8")
     (snap / "signals.json").write_text(json.dumps(_signal_snapshot()), encoding="utf8")
+    if budget:
+        (root / "state" / "budget.json").write_text(json.dumps({
+            "day": NOW.date().isoformat(), "tokens": 1200, "limit_tokens": 100000,
+            "usd": "0", "limit_usd": "1", "paused": False}), encoding="utf8")
     return root
 
 
 def _files(root: Path) -> set[str]:
     return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+
+
+def props_count(root: Path) -> list:
+    path = root / "state" / "proposals.jsonl"
+    return json.loads(path.read_text(encoding="utf8")) if path.is_file() else []
 
 
 def test_natural_language_intents_shifts_cards_signals_status(tmp_path):
@@ -98,7 +107,7 @@ def test_natural_language_intents_shifts_cards_signals_status(tmp_path):
     r = router.chat("qwerty 아무 말", root=root, env=env, now=NOW)
     assert r["matched"] is False and "잘 알아듣지 못했어요" in r["reply"]
     assert _files(root) == {"state/snapshots/calendar.json", "state/snapshots/cards.json",
-                            "state/snapshots/signals.json"}
+                            "state/snapshots/signals.json", "state/budget.json"}
 
 
 def test_memory_remember_and_recall_through_chat(tmp_path):
@@ -154,8 +163,9 @@ def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
     assert p["proposal_id"].startswith("prop-") and isinstance(p["argv"], list)
     assert "--digest --dry-run --digest-now" in p["command"]
     assert "2026-12-27T07:00:00+09:00" in p["command"]
-    assert "--digest-calendar" in p["argv"] and "--digest-cards" in p["argv"]
+    assert "--digest-calendar" in p["argv"] and "--digest-cards" in p["argv"] and "--digest-budget" in p["argv"]
     assert p.get("missing_inputs") in (None, [])
+    assert len(props_count(root)) == 1
     assert "바로 실행하지 않았어요" in r["reply"] and "실행 안 함" in r["reply"]
 
     # ② 카드 갱신 — 실제 사용액은 사용자가 말한 숫자만 쓴다(스냅샷 spend 를 지어내지 않음)
@@ -204,7 +214,8 @@ def test_card_proposal_with_stale_snapshot_does_not_fill_amounts(tmp_path):
     p = r["proposal"]
     assert p["action"] == "card_update"
     assert "--spent" in p["argv"] and "--target" not in p["argv"]
-    assert "target" in p["missing_inputs"] and "오래되어" in p["impact"]
+    assert "target" in p["missing_inputs"] and "오래됐거나" in p["impact"]
+    assert "--dry-run" not in p["argv"]
     assert "--rate" not in p["argv"] and "--deadline" not in p["argv"]
 
 
@@ -341,3 +352,110 @@ def test_chat_cli_end_to_end(tmp_path):
     assert run("--chat-session", "x").returncode == 2
     assert run("--chat", "상태", "--chat-now", "bad-date").returncode == 2
     assert run("--chat", "상태", "--rollback-switches").returncode == 2
+
+
+def test_briefing_proposal_marks_missing_budget_sample(tmp_path):
+    root = make_root(tmp_path, budget=False)
+    r = router.chat("내일 브리핑 미리 보내", root=root, env={"ALLOW_PAID_API": "0"}, now=NOW)
+    p = r["proposal"]
+    assert "budget_snapshot" in p["missing_inputs"] and "--digest-budget" not in p["argv"]
+    assert "샘플 데이터로 대신" in p["impact"] and "실제 스냅샷 값이 아니에요" in p["impact"]
+    # 깨진 스냅샷 파일은 인자로 넣지 않고 missing 으로 표시
+    (root / "state" / "snapshots" / "calendar.json").write_text("{broken", encoding="utf8")
+    r = router.chat("내일 브리핑 미리 보내", root=root, env={"ALLOW_PAID_API": "0"}, now=NOW)
+    p = r["proposal"]
+    assert "calendar_snapshot" in p["missing_inputs"] and "--digest-calendar" not in p["argv"]
+
+
+def test_card_selection_is_exact_and_amounts_use_labels(tmp_path):
+    cards = {"as_of": _iso(NOW), "cards": [
+        {"name": "신한카드 A", "spend": 100000, "target": 300000, "rate": 0.05, "cap": 10000,
+         "observed_at": _iso(NOW - timedelta(hours=1))},
+        {"name": "신한카드 B", "spend": 200000, "target": 400000, "rate": 0.05, "cap": 10000,
+         "observed_at": _iso(NOW - timedelta(hours=1))}], "fixed_costs": []}
+    root = make_root(tmp_path, cards=cards)
+    env = {"ALLOW_PAID_API": "0"}
+    # 신한카드 B 를 요청 → A 가 아니라 B
+    r = router.chat("신한카드 B 실적 갱신해 목표 300000원 사용 260000원", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert "--card-alias" in p["argv"] and p["argv"][p["argv"].index("--card-alias") + 1] == "신한카드 B"
+    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
+    assert p["argv"][p["argv"].index("--target") + 1] == "300000"
+    assert "순서대로" not in p["impact"]                         # 라벨을 읽었으니 위치 해석 아님
+    # 브랜드만 말해 모호하면 argv=None
+    r = router.chat("신한카드 실적 갱신해 260000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"] is None and p["missing_inputs"] == ["card_alias"]
+    assert "신한카드 A" in p["impact"] and "신한카드 B" in p["impact"]
+    # 라벨 없는 숫자 2개는 순서대로 해석했다고 명시
+    r = router.chat("신한카드 B 실적 갱신해 260000 300000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
+    assert p["argv"][p["argv"].index("--target") + 1] == "300000"
+    assert "순서대로" in p["impact"]
+
+
+def test_card_observed_at_freshness_is_per_item(tmp_path):
+    # 파일 as_of 는 최신이지만 B 카드의 observed_at 이 49시간 전 → B 는 오래됨
+    cards = {"as_of": _iso(NOW), "cards": [
+        {"name": "신한카드 A", "spend": 100000, "target": 300000, "rate": 0.05,
+         "observed_at": _iso(NOW - timedelta(hours=1))},
+        {"name": "신한카드 B", "spend": 200000, "target": 400000, "rate": 0.05,
+         "observed_at": _iso(NOW - timedelta(hours=49))}], "fixed_costs": []}
+    root = make_root(tmp_path, cards=cards)
+    env = {"ALLOW_PAID_API": "0"}
+    r = router.chat("신한카드 B 실적 갱신해 260000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
+    assert "--target" not in p["argv"] and "target" in p["missing_inputs"]
+    assert "오래됐거나" in p["impact"]
+    r = router.chat("신한카드 A 실적 갱신해 260000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"][p["argv"].index("--target") + 1] == "300000"      # A 는 신선 → 목표 자동
+
+
+def test_sensitive_search_query_is_refused_without_listing_memories(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    router.chat("기억해둬: 일요일 저녁에는 장을 미리 본다", root=root, env=env, now=NOW)
+    r = router.chat("기억해둔 것 중에 카드 " + CARD + " 보여줘", root=root, env=env, now=NOW)
+    assert r["intent"] == "memory_recall" and "민감한 값이 있어 기억을 검색하지 않았어요" in r["reply"]
+    assert "일요일 저녁에는" not in r["reply"] and "4111" not in r["reply"]
+
+
+def test_session_id_and_proposal_object_reject_sensitive_values(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0", "JARVIS_PII_DENYLIST": "비밀별명"}
+    with pytest.raises(ValueError):
+        router.load_session(root, "010" + "12345678a")            # 전화 모양 + 영문 섞어도 거부
+    with pytest.raises(ValueError):
+        router.load_session(root, "../escape")
+    # 제안 객체 어딘가에서 민감 값이 보이면 저장하지 않는다(제목도 포함)
+    with pytest.raises(router.ProposalSensitiveError):
+        router.make_proposal(root, action="x", title="연락처 010" + "-1234-5678", impact="i", argv=None,
+                             now=NOW, env=env)
+    assert not (root / "state" / "proposals.jsonl").exists()
+    # 카드 별칭에 DENYLIST 단어가 있으면 제안 자체가 만들어지지 않는다
+    cards = {"as_of": _iso(NOW), "cards": [{"name": "신한 비밀별명", "spend": 0, "target": 300000,
+                                             "observed_at": _iso(NOW)}], "fixed_costs": []}
+    root2 = make_root(tmp_path / "r2", cards=cards)
+    r = router.chat("신한카드 실적 갱신해 260000", root=root2, env=env, now=NOW)
+    assert r["ok"] is False and "비밀별명" not in r["reply"] and "제안을 만들지 않았어요" in r["reply"]
+    assert not (root2 / "state" / "proposals.jsonl").exists()
+
+
+def test_concurrent_session_updates_are_not_lost(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+
+    def ask(q):
+        return router.chat(q, root=root, env=env, now=NOW, session_id="conc1")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(ask, ["지금 상태 어때?", "이번 주 출근 언제야?"]))
+    assert all(r["ok"] for r in results)
+    sess = json.loads((root / "state" / "chat_sessions" / "conc1.json").read_text(encoding="utf8"))
+    assert len(sess["turns"]) == 2
+    assert {t["intent"] for t in sess["turns"]} == {"status", "shifts"}

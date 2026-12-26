@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 from filelock import FileLock
 
-from . import archive, bot_commands, briefing, memory_store, shifts, signals
+from . import archive, bot_commands, briefing, daily_digest, memory_store, shifts, signals, snapshots
 
 KST = ZoneInfo("Asia/Seoul")
 SESSION_DIR = "state/chat_sessions"
@@ -38,7 +38,7 @@ SESSIONS_DIR = "state/chat_sessions"
 MAX_TURNS = 20
 MAX_TEXT_CHARS = 400
 LOCK_TIMEOUT_S = 10.0
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+SESSION_ID_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9_-]{1,40}$")
 PROPOSAL_ID_RE = re.compile(r"^prop-[0-9a-f]{8}$")
 TOPICS = ("cards", "shifts", "signals", "memory_recall", "briefing", "status", "proposal", "remember")
 
@@ -69,6 +69,14 @@ _SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:=+@-]+$")
 
 class RouterStateError(Exception):
     """세션·제안 저장소 손상·경로 문제 — 저장을 멈추고 원본을 보존한다(값은 메시지에 넣지 않는다)."""
+
+
+class ProposalSensitiveError(Exception):
+    """제안 객체(제목·영향·argv 포함)에 개인정보·비밀값 모양이 있어 저장하지 않는다(종류만)."""
+
+    def __init__(self, kinds: list[str]):
+        super().__init__("제안에 민감한 값이 있어 저장하지 않았어요 (걸림: " + ", ".join(kinds) + ")")
+        self.kinds = kinds
 
 
 def _kst(now: datetime | None) -> datetime:
@@ -134,9 +142,12 @@ def _lock_for(path: Path) -> FileLock:
 
 # ── 세션 ──────────────────────────────────────────────────────────────────────
 def _session_path(root: Path, session_id: str) -> Path:
-    if not SESSION_ID_RE.fullmatch(str(session_id or "")):
-        raise ValueError("--chat-session 은 영문·숫자·_- 1~40자만 허용합니다")
-    return Path(root) / SESSIONS_DIR / f"{session_id}.json"
+    sid = str(session_id or "")
+    if not SESSION_ID_RE.fullmatch(sid):
+        raise ValueError("--chat-session 은 영문 1자 이상 포함 영문·숫자·_- 1~40자만 허용합니다")
+    if memory_store.sensitive_kinds(sid, {}):
+        raise ValueError("세션 ID 에 개인정보 모양이 있어 거부합니다")
+    return Path(root) / SESSIONS_DIR / f"{sid}.json"
 
 
 def _validate_session(data, session_id: str) -> dict:
@@ -262,6 +273,9 @@ def make_proposal(root: Path | str, *, action: str, title: str, impact: str, arg
     }
     if extra:
         proposal.update(extra)
+    kinds = memory_store.sensitive_kinds(json.dumps(proposal, ensure_ascii=False), env)
+    if kinds:
+        raise ProposalSensitiveError(kinds)
     if persist and not dry_run:
         path = proposals_path(root)
         _check_state_path(path)
@@ -392,14 +406,18 @@ def _remember_tag(note: str) -> str:
     return "fact"
 
 
-def _memory_recall_answer(text: str, store: memory_store.MemoryStore, now: datetime) -> str:
+def _memory_recall_answer(text: str, store: memory_store.MemoryStore, now: datetime,
+                          env: dict | None = None) -> str:
+    # 검색어(원문 또는 정리된 말)에 민감한 값이 있으면 **검색 자체를 거부**한다 — 빈 검색어로 바꿔 전체 목록을 보여 주지 않는다
+    if memory_store.sensitive_kinds(text, env):
+        return "검색어에 민감한 값이 있어 기억을 검색하지 않았어요 — 저장된 기억은 그대로예요."
     query = text
     for word in ("내가", "뭐라고", "기억하라고", "기억해둔", "기억해 둔", "기억", "메모", "했지", "보여줘", "보여",
                  "알려줘", "알려", "목록", "정리", "요약", "아까", "정한", "거", "있어", "있나", "뭐", "해둬", "?"):
         query = query.replace(word, " ")
     query = re.sub(r"\s+", " ", query).strip()
-    if not memory_store.validate_note(query, {})["ok"] and query:
-        query = ""                                  # 검색어에 민감 정보가 섞이면 검색하지 않는다
+    if query and not memory_store.validate_note(query, env)["ok"]:
+        return "검색어에 민감한 값이 있어 기억을 검색하지 않았어요 — 저장된 기억은 그대로예요."
     hits = store.recall(query, now=now, limit=8) if query else store.recall("", now=now, limit=8)
     if not hits:
         return ("기억하고 있는 게 없어요. \"기억해둬: 내용\" 으로 저장할 수 있어요."
@@ -421,26 +439,38 @@ def _snapshot_dir(root: Path, env: dict) -> Path:
     return snap if snap.is_absolute() else root / snap
 
 
+def _snapshot_file_ok(kind: str, path: Path, now: datetime) -> bool:
+    """브리핑 입력 스냅샷이 그 종류의 엄격 스키마를 통과하는지 검사한다(실패한 파일은 인자로 넣지 않는다)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+        if kind == "calendar":
+            snapshots.validate_calendar(data, now=now)
+        elif kind == "cards":
+            snapshots.validate_cards(data, now=now)
+        elif kind == "budget":
+            snapshots.validate_budget(data, now=now)
+        return True
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError,
+            snapshots.SnapshotError, daily_digest.DigestInputError):
+        return False
+
+
 def _briefing_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool, dry_run: bool) -> dict:
     root = Path(root)
     target = _next_brief_time(now, text)
     argv = ["python", "-m", "debate.jarvis", "--digest", "--dry-run", "--digest-now", _iso(target)]
     missing: list[str] = []
     snap_dir = _snapshot_dir(root, ctx.get("env") or {})
-    cal = snap_dir / "calendar.json"
-    if cal.is_file():
-        argv += ["--digest-calendar", str(cal)]
-    else:
-        missing.append("calendar_snapshot")
-    cards = snap_dir / "cards.json"
-    if cards.is_file():
-        argv += ["--digest-cards", str(cards)]
-    else:
-        missing.append("cards_snapshot")
-    budget = root / "state" / "budget.json"
-    if budget.is_file():
-        argv += ["--digest-budget", str(budget)]
-    sample_note = (" 스냅샷 파일이 없어 빠진 입력은 샘플 데이터로 미리보게 됩니다." if missing else
+    candidates = (("calendar", snap_dir / "calendar.json", ["--digest-calendar"]),
+                  ("cards", snap_dir / "cards.json", ["--digest-cards"]),
+                  ("budget", root / "state" / "budget.json", ["--digest-budget"]))
+    for kind, path, flags in candidates:
+        if path.is_file() and _snapshot_file_ok(kind, path, now):
+            argv += flags + [str(path)]
+        else:
+            missing.append(f"{kind}_snapshot")
+    sample_note = (" 빠진 입력(" + ", ".join(missing) + ")은 dry-run 에서 샘플 데이터로 대신합니다 — "
+                   "실제 스냅샷 값이 아니에요." if missing else
                    " 실제 스냅샷 파일(state/snapshots·state/budget.json)로 조립합니다.")
     impact = ("통합 브리핑을 로컬에서 조립해 화면에만 보여 줍니다(dry-run · 파일 쓰기 0 · Slack 게시 0 · 유료 0)."
               + sample_note)
@@ -450,54 +480,100 @@ def _briefing_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persi
                          persist=persist, dry_run=dry_run)
 
 
-def _cards_fresh(ctx: dict, now: datetime) -> dict | None:
-    """카드 스냅샷이 구조 검증됐고 48시간 안이면 그 스냅샷, 아니면 None(오래됨·없음)."""
-    snap = ctx.get("cards")
-    if not isinstance(snap, dict):
-        return None
-    as_of = memory_store._parse_iso(snap.get("as_of"))
-    if as_of is None:
-        return None
-    age_h = (now - as_of).total_seconds() / 3600
-    if age_h < 0 or age_h > bot_commands.CARD_STALE_HOURS:
-        return None
-    return snap
+def _card_fresh(card: dict, snap: dict, now: datetime) -> bool:
+    """항목 observed_at 우선(없으면 스냅샷 as_of)으로 그 카드의 관측 나이를 따진다 — 48시간 초과/미상은 오래됨."""
+    ts = memory_store._parse_iso(card.get("observed_at")) or memory_store._parse_iso(snap.get("as_of"))
+    if ts is None:
+        return False
+    age_h = (now - ts).total_seconds() / 3600
+    return 0 <= age_h <= bot_commands.CARD_STALE_HOURS
+
+
+def _pick_card(cards: list[dict], text: str) -> tuple[dict | None, str, list[str]]:
+    """요청 문장에서 카드를 정확히 고른다 — 모호하면 (None, 'ambiguous', 후보 이름들)."""
+    named = [w for w in _CARD_WORDS if w in text]
+    if named:
+        cands = [c for c in cards if any(w in str(c["name"]) for w in named)]
+        if not cands:
+            return None, "not_found", named
+        if len(cands) == 1:
+            return cands[0], "ok", named
+        low = text.casefold()
+        full = [c for c in cands if str(c["name"]).casefold() in low]
+        if len(full) == 1:
+            return full[0], "ok", named
+
+        def extra_tokens(name: str) -> list[str]:
+            rest = name
+            for w in named:
+                rest = rest.replace(w, " ")
+            return [tok for tok in re.split(r"[^0-9A-Za-z가-힣.]+", rest) if tok]
+
+        hits = [c for c in cands if any(tok.casefold() in low for tok in extra_tokens(str(c["name"])))]
+        if len(hits) == 1:
+            return hits[0], "ok", named
+        return None, "ambiguous", [str(c["name"]) for c in cands]
+    if len(cards) == 1:
+        return cards[0], "ok", named
+    return None, ("ambiguous" if cards else "empty"), [str(c.get("name")) for c in cards]
+
+
+def _parse_amounts(text: str) -> tuple[int | None, int | None, bool]:
+    """사용액·목표액 — 라벨(사용/쓴/spent · 목표/한도/target)을 우선하고, 라벨 없는 숫자만 순서대로 해석한다."""
+    spent = target = None
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"(?:사용(?:액)?|쓴|썼|쓰고|spent)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
+        spent = int(m.group(1).replace(",", ""))
+        spans.append(m.span())
+    for m in re.finditer(r"(?:목표(?:액)?|한도|target)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
+        target = int(m.group(1).replace(",", ""))
+        spans.append(m.span())
+    unlabeled: list[int] = []
+    for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})(?!\d)", text):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        val = int(m.group(1).replace(",", ""))
+        if val >= 1000:
+            unlabeled.append(val)
+    positional = False
+    if spent is None and unlabeled:
+        spent = unlabeled.pop(0)
+        positional = True
+    if target is None and unlabeled:
+        target = unlabeled.pop(0)
+        positional = True
+    return spent, target, positional
 
 
 def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool, dry_run: bool) -> dict:
     snap = ctx.get("cards") if isinstance(ctx.get("cards"), dict) else None
-    fresh = _cards_fresh(ctx, now)
     cards = [c for c in (snap or {}).get("cards", []) if isinstance(c, dict) and c.get("name")]
-    named = [w for w in _CARD_WORDS if w in text]
-    card = None
-    if named:
-        card = next((c for c in cards if any(w in str(c["name"]) for w in named)), None)
-        if card is None:
-            return make_proposal(root, action="card_update",
-                                 title=f"카드 실적 갱신 — {'/'.join(named)} 카드를 스냅샷에서 찾지 못함",
-                                 impact="스냅샷에 그 이름의 카드가 없어 다른 카드로 대신 제안하지 않았어요. "
-                                        "카드 이름을 확인하거나 스냅샷을 먼저 갱신해 주세요(외부 전송 0).",
-                                 argv=None, now=now, env=ctx.get("env"), source="chat",
-                                 extra={"missing_inputs": ["card_alias"]}, persist=persist, dry_run=dry_run)
-    elif len(cards) == 1:
-        card = cards[0]
-    else:
-        return make_proposal(root, action="card_update", title="카드 실적 갱신 — 어느 카드인지 알려 주세요",
-                             impact="스냅샷에 카드가 여러 장(또는 없음)이라 어떤 카드를 갱신할지 먼저 정해야 해요"
-                                    "(외부 전송 0).", argv=None, now=now, env=ctx.get("env"), source="chat",
-                             extra={"missing_inputs": ["card_alias"]}, persist=persist, dry_run=dry_run)
+    card, status, detail = _pick_card(cards, text)
+    if card is None:
+        if status == "not_found":
+            title = f"카드 실적 갱신 — {'/'.join(detail)} 카드를 스냅샷에서 찾지 못함"
+            impact = "스냅샷에 그 이름의 카드가 없어 다른 카드로 대신 제안하지 않았어요. 카드 이름을 확인하거나 스냅샷을 먼저 갱신해 주세요(외부 전송 0)."
+        elif status == "empty":
+            title = "카드 실적 갱신 — 카드 스냅샷이 없어 카드를 알 수 없음"
+            impact = "카드 스냅샷에 카드가 없어 어느 카드인지 제안하지 않았어요(외부 전송 0)."
+        else:
+            names = ", ".join(detail) if detail else "여러 장"
+            title = "카드 실적 갱신 — 어느 카드인지 알려 주세요"
+            impact = f"후보: {names}. 카드 이름을 함께 말해 주세요 — 모호하면 다른 카드로 대신 제안하지 않아요(외부 전송 0)."
+        return make_proposal(root, action="card_update", title=title, impact=impact, argv=None, now=now,
+                             env=ctx.get("env"), source="chat", extra={"missing_inputs": ["card_alias"]},
+                             persist=persist, dry_run=dry_run)
     alias = str(card["name"])
-    # 실제 사용액은 지어내지 않는다 — 사용자가 말한 숫자만 쓴다(쉼표 허용 · 3자리 이상)
-    numbers = [int(m.replace(",", "")) for m in re.findall(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})(?!\d)", text)]
-    numbers = [n for n in numbers if n >= 1000]
-    spent = numbers[0] if numbers else None
-    target = numbers[1] if len(numbers) >= 2 else (card.get("target") if fresh else None)
+    fresh = bool(snap) and _card_fresh(card, snap, now)
+    spent, target, positional = _parse_amounts(text)
     missing: list[str] = []
     argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias]
     if spent is not None:
         argv += ["--spent", str(int(spent))]
     else:
         missing.append("spent")
+    if target is None and fresh and card.get("target") is not None:
+        target = card.get("target")
     if target is not None:
         argv += ["--target", str(int(target))]
     else:
@@ -508,7 +584,9 @@ def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: 
                 argv += [flag, str(card[key])]
     impact_parts = ["로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."]
     if not fresh:
-        impact_parts.append("카드 스냅샷이 오래되어(또는 없어) 목표·비율은 자동으로 채우지 않았어요 — 금액을 직접 말해 주세요.")
+        impact_parts.append("이 카드의 관측이 오래됐거나(또는 없어) 목표·비율·마감은 자동으로 채우지 않았어요 — 금액을 직접 말해 주세요.")
+    if positional and spent is not None and target is not None:
+        impact_parts.append("라벨 없는 숫자 2개는 순서대로 사용액·목표액으로 해석했어요 — 다르면 '목표 300000원 사용 260000원'처럼 말해 주세요.")
     if missing:
         impact_parts.append("빠진 값: 실제 사용액" + ("·목표액" if "target" in missing else "")
                             + ". 예: \"신한카드 실적 갱신해 260000원\"")
@@ -595,11 +673,11 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
     session_lock = None
     try:
         if session_id:
-            session = load_session(root, session_id)          # 손상이면 RouterStateError → 아래 except
+            spath = _session_path(root, session_id)
             if allow_write:
-                spath = _session_path(root, session_id)
                 session_lock = _lock_for(spath)
-                session_lock.acquire()
+                session_lock.acquire()                         # 잠금 획득 → 읽기 → 수정 → 저장 → 해제
+            session = load_session(root, session_id)          # 손상이면 RouterStateError → 아래 except
         intent = _classify(raw)
         if intent == "unknown" and session and session.get("last_intent") and _FOLLOWUP_RE.match(raw):
             prev = session["last_intent"]
@@ -634,7 +712,7 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
                                             f"{res['record']['note']} ({res['record']['id']})")
             elif intent == "memory_recall":
                 result.update(intent="memory_recall", matched=True,
-                              reply=_memory_recall_answer(raw, store, when))
+                              reply=_memory_recall_answer(raw, store, when, env))
             elif intent == "proposal":
                 if _has(raw, ("알림", "조용", "방해", "시끄")):
                     proposal = _snooze_proposal(root, ctx, raw, when, persist=persist, dry_run=dry_run)
@@ -667,7 +745,7 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
                 elif prev == "signals":
                     reply = _signals_answer(raw, ctx)
                 elif prev == "memory_recall":
-                    reply = _memory_recall_answer(raw, store, when)
+                    reply = _memory_recall_answer(raw, store, when, env)
                 elif prev == "briefing":
                     reply = bot_commands.answer("브리핑", ctx)["reply"]
                 else:
@@ -704,6 +782,9 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
             result["wrote"] = True
     except RouterStateError as exc:
         result.update(ok=False, reply=f"상태 파일 오류 — {exc}", warnings=["state: RouterStateError"])
+    except ProposalSensitiveError as exc:
+        result.update(ok=False, reply=f"제안을 만들지 않았어요 — {exc}",
+                      warnings=["proposal: ProposalSensitiveError"])
     finally:
         if session_lock is not None:
             session_lock.release()
