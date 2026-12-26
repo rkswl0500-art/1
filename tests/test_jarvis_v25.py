@@ -582,3 +582,59 @@ def test_check_env_rates_rejects_infinity_and_allows_empty_object(tmp_path):
     assert next(c for c in nan["checks"] if c["key"] == "RATES")["status"] == "fail"
     empty = onboarding.check_env(tmp_path / ".env", env=_good_env(RATES="{}"))
     assert empty["ok"] is True and next(c for c in empty["checks"] if c["key"] == "RATES")["status"] == "ok"
+
+
+# ── v25 리뷰 3 보강 (아스트라 2건) ────────────────────────────────────────────────
+def test_update_card_refuses_when_existing_items_have_no_observation_time(tmp_path):
+    # as_of 도 observed_at 도 없는 기존 스냅샷 — 갱신하면 다른 카드·고정비가 '지금' 관측으로 둔갑한다 → 거부
+    out = tmp_path / "snaps"
+    _write_snapshot(out, "cards.json", {"cards": [
+        {"name": "카드A", "spend": 100000, "target": 200000},
+        {"name": "카드B", "spend": 300000, "target": 400000}],
+        "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-28", "autopay": True}]})
+    before = (out / "cards.json").read_bytes()
+    with pytest.raises(onboarding.QuickUpdateError, match="최신성을 확인할 수 없는 기존 항목"):
+        onboarding.update_card(out, alias="카드A", spent=150000, now=NOW)
+    assert (out / "cards.json").read_bytes() == before
+    # 카드A 만 있고 다른 항목이 없으면(관측 시각 없이도) 갱신 가능 — 다른 항목을 최신으로 바꾸지 않으므로
+    only = tmp_path / "only"
+    _write_snapshot(only, "cards.json", {"cards": [{"name": "카드A", "spend": 100000}], "fixed_costs": []})
+    res = onboarding.update_card(only, alias="카드A", spent=150000, now=NOW)
+    saved = json.loads((only / "cards.json").read_text(encoding="utf8"))
+    assert saved["cards"][0]["observed_at"] == NOW.isoformat() and res["spent"] == 150000
+    # as_of 가 있는 옛 스냅샷은 그 as_of 로 고정해 갱신할 수 있다
+    old = tmp_path / "old"
+    _write_snapshot(old, "cards.json", {"as_of": _iso(NOW - timedelta(days=5)),
+                                        "cards": [{"name": "카드A", "spend": 1}, {"name": "카드B", "spend": 2}],
+                                        "fixed_costs": []})
+    onboarding.update_card(old, alias="카드A", spent=10, now=NOW)
+    saved_old = json.loads((old / "cards.json").read_text(encoding="utf8"))
+    by_name = {c["name"]: c for c in saved_old["cards"]}
+    assert by_name["카드B"]["observed_at"] == _iso(NOW - timedelta(days=5))
+
+
+def test_briefing_and_dashboard_distinguish_stale_totals_and_items(tmp_path):
+    from debate import status_page
+
+    old = _iso(NOW - timedelta(days=5))
+    mix = {"as_of": _iso(NOW), "cards": [
+        {"name": "카드A", "spend": 150000, "target": 500000, "observed_at": _iso(NOW)},
+        {"name": "카드B", "spend": 300000, "target": 400000, "observed_at": old}],
+        "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-27", "autopay": False,
+                         "observed_at": old}]}
+    lines = daily_digest._card_lines(daily_digest.card_summary(mix, NOW))
+    totals_line = [ln for ln in lines if "합계" in ln][0]
+    assert totals_line.startswith("부분 합계(신선한 항목만)") and "150,000원" in totals_line
+    assert "관측 오래된 카드 1개 제외(확인 불가)" in totals_line
+    assert any("⚠ [관측 오래됨" in ln and "카드B" in ln for ln in lines)
+    assert any("통신요금" in ln and "관측 오래됨" in ln for ln in lines)
+    # 전부 오래됨 → '합계 0원'이 아니라 확인 불가로 표시
+    all_old = {"as_of": old, "cards": [{"name": "카드A", "spend": 150000}], "fixed_costs": []}
+    lines2 = daily_digest._card_lines(daily_digest.card_summary(all_old, NOW))
+    total2 = [ln for ln in lines2 if "합계" in ln][0]
+    assert "확인 불가" in total2 and "0원" not in total2
+    # 대시보드도 오래된 항목을 일반 실적처럼 보여 주지 않는다
+    model = status_page.collect_status(NOW, tmp_path, {"ALLOW_PAID_API": "0"}, cards_snapshot=mix)
+    html_text = status_page.render_html(model)
+    assert "⚠ 관측 오래됨" in html_text and "카드B" in html_text
+    assert "⚠ 관측 오래됨(확인 불가)" in html_text and "관측 오래된 카드 1개는 '확인 불가'로 표시" in html_text
