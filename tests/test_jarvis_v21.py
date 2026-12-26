@@ -565,3 +565,55 @@ async def test_archive_complete_uses_verify_archive(tmp_path):
     assert "완전" not in line.replace("불완전", "")
     state = bot.answer("상태", _ctx(root, env=aenv))["reply"]
     assert "미검증" in state or "불완전" in state
+
+
+# ── 리뷰 보강 2 (아스트라 경계 조건 3건) ────────────────────────────────────────
+def test_chatter_does_not_consume_cooldown_and_requires_strict_command(tmp_path):
+    """경계 1 — 일반 대화는 쿨다운을 쓰지 않고, '카드 분실했어'·다른 사람 멘션은 명령이 아니다."""
+    assert bot.normalize_command("카드 분실했어") is None
+    assert bot.normalize_command("카드 어때?") == "카드"
+    assert bot.normalize_command("무료 플랜") == "무료전환"
+    assert bot.normalize_command("<@U9> 카드", strip_mention=False) is None   # message 이벤트에서 다른 사람 멘션 → 명령 아님
+    assert bot.normalize_command("<@UBOT> 상태 알려줘") == "상태"
+    root = make_root(tmp_path, calendar=_night_rows())
+    r = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW, cooldown_s=30)
+    chat = r.handle_event(_event("오늘 점심 뭐 먹지", ts="700.001"), event_id="Ev-c1", team_id="T1", now=NOW)
+    assert chat["reason"] == "not_a_command"
+    # 바로 이어서 온 정상 명령이 쿨다운에 막히면 안 된다
+    ok = r.handle_event(_event("상태", ts="700.002"), event_id="Ev-c2", team_id="T1", now=NOW + timedelta(seconds=1))
+    assert ok["status"] == "replied"
+    # message 이벤트로 다른 사람을 멘션한 카드 → 명령 아님
+    other = r.handle_event({"type": "message", "user": "U1", "channel": "C1", "text": "<@U9> 카드", "ts": "700.003"},
+                           event_id="Ev-c3", team_id="T1", now=NOW + timedelta(seconds=40))
+    assert other["reason"] == "not_a_command"
+    # app_mention 에서도 봇 멘션 뒤에 다른 사람 멘션이 더 있으면 명령 아님
+    both = r.handle_event({"type": "app_mention", "user": "U1", "channel": "C1", "text": "<@UBOT> <@U9> 카드",
+                           "ts": "700.004"}, event_id="Ev-c4", team_id="T1", now=NOW + timedelta(seconds=80))
+    assert both["reason"] == "not_a_command"
+    # '카드 분실했어' 는 Slack 에서도 무응답
+    lost = r.handle_event(_event("카드 분실했어", ts="700.005"), event_id="Ev-c5", team_id="T1",
+                          now=NOW + timedelta(seconds=120))
+    assert lost["reason"] == "not_a_command" and lost["reply"] is None
+
+
+def test_shift_empty_snapshot_without_coverage_not_definitive(tmp_path):
+    """경계 3 — coverage 없는 빈 스냅샷에서 '예정된 근무 없음'이라고 단정하지 않는다."""
+    root = make_root(tmp_path, calendar=[])
+    reply = bot.answer("근무", _ctx(root))["reply"]
+    assert "스냅샷 내 근무 없음 — 전체 조회 범위 미확인" in reply
+    assert "예정된 근무 없음" not in reply
+
+
+async def test_corrupt_archive_index_is_not_complete(tmp_path):
+    """경계 2 — index.json 이 손상되면 개별 manifest 가 멀쩡해도 '완전·verified'가 아니다."""
+    from debate import archive
+    root = tmp_path / "root"
+    root.mkdir()
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=root, team="T1", now=NOW - timedelta(hours=2))
+    aenv = {"ARCHIVE_DIR": str(root)}
+    assert "완전" in bot.answer("무료전환", _ctx(root, env=aenv))["reply"]
+    (root / "index.json").write_text("{broken json", encoding="utf8")
+    reply = bot.answer("무료전환", _ctx(root, env=aenv))["reply"]
+    line = next(x for x in reply.splitlines() if "아카이브 manifest" in x)
+    assert "미검증" in line or "불완전" in line
+    assert "완전" not in line.replace("불완전", "")

@@ -63,7 +63,10 @@ ALIASES = {
 _LOOKUP = {**{c.lower(): c for c in COMMANDS}, **{k.lower(): v for k, v in ALIASES.items()}}
 _KEYWORDS = tuple(sorted(_LOOKUP, key=len, reverse=True))
 _PARTICLES = ("요", "야", "는", "은", "좀", "해", "줘", "보여", "알려", "확인")
+#: 명령 뒤에 붙어도 되는 꼬리말(이것만 허용 — '카드 분실했어' 같은 문장은 명령이 아니다)
+_TAIL_RE = re.compile(r"^(?:요|야|좀|해|줘|보여|보여줘|알려|알려줘|확인|확인해줘|어때|브리핑|일정|브리핑보여줘|일정보여줘)$")
 _MENTION_RE = re.compile(r"<@[^>]+>")
+_LEADING_MENTION_RE = re.compile(r"^<@[^>]+>\s*")
 _STRIP = "[](){}<>!?.,;:~`'\"*_- "
 
 REPLY_MAX_CHARS = 2800
@@ -136,24 +139,41 @@ def _read_json(path: Path):
 
 
 # ── 명령 정규화 ──────────────────────────────────────────────────────────────
-def normalize_command(text) -> str | None:
-    """'<@U1> [상태] 알려줘' 같은 문장 → 표준 명령 이름. 모르면 None."""
+def normalize_command(text, *, strip_mention: bool = True) -> str | None:
+    """'<@U1> [상태] 알려줘' 같은 명시적 명령 → 표준 명령 이름. 모르면 None.
+
+    - 명령 이름 뒤에는 정해진 꼬리말만 붙을 수 있다 — '카드 분실했어' 처럼 문장 속에 단어가 있는 것은 명령이 아니다.
+    - `strip_mention=True`: 맨 앞의 멘션 하나만 벗긴다(CLI·app_mention). 다른 사람을 멘션한 문장은 명령이 아니다.
+    """
     if not isinstance(text, str):
         return None
-    cleaned = _MENTION_RE.sub(" ", text)
-    cleaned = " ".join(cleaned.split()).strip(_STRIP)
+    raw = text.strip()
+    if strip_mention:
+        m = _LEADING_MENTION_RE.match(raw)
+        if m:
+            raw = raw[m.end():]
+    if _MENTION_RE.search(raw):            # 다른 사람을 멘션한 문장 — 명령으로 보지 않는다
+        return None
+    cleaned = " ".join(raw.split()).strip(_STRIP)
     if not cleaned:
         return None
     low = cleaned.lower()
+    compact = low.replace(" ", "")
     for word in _KEYWORDS:
-        if low == word:
+        if low == word or compact == word:
             return _LOOKUP[word]
     for word in _KEYWORDS:
-        if not low.startswith(word):
+        if low.startswith(word):
+            rest = low[len(word):]
+        elif compact.startswith(word):
+            rest = compact[len(word):]
+        else:
             continue
-        rest = low[len(word):]
         if rest[:1].isspace() or rest[:1] in {":", "/", "-"}:
-            return _LOOKUP[word]
+            tail = rest.strip(_STRIP + " \t").replace(" ", "")
+            if tail == "" or _TAIL_RE.match(tail):
+                return _LOOKUP[word]
+            continue
         if rest.startswith(_PARTICLES):
             return _LOOKUP[word]
     return None
@@ -203,7 +223,15 @@ def _archive_summary(root: Path, env: dict) -> dict:
         base = root / base
     count = 0
     newest = None
+    root_ok = False
+    root_complete = False
     if base.is_dir():
+        try:                                   # 루트 무결성(index.json·모든 run 대조)도 반영한다
+            check = archive.verify_archive(base)
+            root_ok = bool(check.get("ok"))
+            root_complete = check.get("complete") is True
+        except Exception:  # noqa: BLE001 - 검증 실패는 미검증으로 남긴다
+            root_ok = root_complete = False
         try:
             manifests = sorted(base.rglob("manifest.json"))[:200]
         except OSError:
@@ -219,16 +247,8 @@ def _archive_summary(root: Path, env: dict) -> dict:
             if isinstance(created, str) and _parse_iso(created) is not None:
                 if newest is None or created > newest["created_at"]:
                     newest = {"created_at": created, "channel": data.get("channel"),
-                              "complete": data.get("complete") is True, "manifest_dir": str(mp.parent)}
-        # 최신 manifest 는 v19 verify_archive 로 무결성·완전성 재검증 — 문자열 "false" 같은 변조는 '완전'이 아니다
-        if newest is not None:
-            try:
-                check = archive.verify_archive(newest.pop("manifest_dir"))
-                newest["verified"] = bool(check.get("ok"))
-                newest["complete"] = bool(newest["complete"] and check.get("complete") is True and check.get("ok"))
-            except Exception:  # noqa: BLE001 - 검증 실패는 미검증으로만 남긴다
-                newest["verified"] = False
-                newest["complete"] = False
+                              "complete": data.get("complete") is True and root_ok and root_complete,
+                              "verified": root_ok}
     return {"count": count, "newest": newest,
             "checklist": (base / archive.CHECKLIST_NAME).is_file()}
 
@@ -423,19 +443,20 @@ def _shift_lines(ctx: dict) -> list[str]:
         return lines
     plan = shifts.plan(rows, now, horizon_hours=SHIFT_HORIZON_HOURS)
     cur, nxt = plan.get("current"), plan.get("next")
+    cov = ctx.get("calendar_coverage")
+    covered = bool(cov and cov[0] <= now and cov[1] >= now + timedelta(hours=SHIFT_HORIZON_HOURS))
+    no_shift = "예정된 근무 없음" if covered else "스냅샷 내 근무 없음 — 전체 조회 범위 미확인"
     lines.append("- 지금: " + (shifts._shift_line(cur) if cur else "근무 중 아님"))
     if nxt:
         lines.append(f"- 다음 근무: {shifts._shift_line(nxt)} · 출근까지 {shifts._when(plan.get('starts_in_min') or 0)}")
     else:
-        lines.append("- 다음 근무: 예정된 근무 없음")
+        lines.append(f"- 다음 근무: {no_shift}")
     week = plan.get("week") or []
     if not week:
-        lines.append(f"- 앞으로 {SHIFT_HORIZON_HOURS // 24}일: 예정된 근무 없음")
+        lines.append(f"- 앞으로 {SHIFT_HORIZON_HOURS // 24}일: {no_shift}")
     else:
         intervals = shifts.merge_intervals(week, now=now)
         total = shifts.hours_in(intervals, now, now + timedelta(hours=SHIFT_HORIZON_HOURS))
-        cov = ctx.get("calendar_coverage")
-        covered = bool(cov and cov[0] <= now and cov[1] >= now + timedelta(hours=SHIFT_HORIZON_HOURS))
         label = "합계" if covered else "부분 합계(조회 범위 미확인)"
         lines.append(f"- 앞으로 {SHIFT_HORIZON_HOURS // 24}일: {len(week)}교대 · {label} {total:.1f}시간 (겹침 합집합)")
         for item in week[:12]:
@@ -695,6 +716,9 @@ class BotRouter:
         return all(item is not None and len(item) > 0
                    for item in (self.allowed_teams, self.allowed_users, self.allowed_channels))
 
+    def _seen_duplicate(self, event_id: str, extra_keys=()) -> bool:
+        return any(k in self._seen for k in [event_id, *(k for k in extra_keys if k)])
+
     def _gate(self, user: str, channel: str, event_id: str | None, now: datetime, *,
               extra_keys=()) -> str | None:
         """차단 사유 코드 또는 None(통과). 허용 목록은 설정돼 있으면 fail-closed."""
@@ -796,7 +820,18 @@ class BotRouter:
                     "user": user, "channel": channel}
         # 같은 메시지가 message 와 app_mention 으로 따로 와도 team:channel:ts 로 한 번만
         ts_key = f"{team}:{channel}:{ts}" if ts else None
-        reason = self._gate(user, channel, eid, now, extra_keys=(ts_key,) if ts_key != eid else ())
+        extra = (ts_key,) if ts_key != eid else ()
+        if self._seen_duplicate(eid, extra):           # 중복은 쿨다운·명령 판정 전에 바로 거른다
+            self.stats["duplicate"] += 1
+            return {"status": "ignored", "reason": "duplicate_event", "command": None, "reply": None,
+                    "event_id": eid, "user": user, "channel": channel}
+        # 명시적 명령이 아닌 일반 대화는 **쿨다운·중복 기록을 쓰기 전에** 걸러낸다(직후 정상 명령이 막히지 않게)
+        text = str(event.get("text") or "")
+        if normalize_command(text, strip_mention=(event.get("type") == "app_mention")) is None:
+            self.stats["ignored"] += 1
+            return {"status": "ignored", "reason": "not_a_command", "reply": None, "command": None,
+                    "event_id": eid, "user": user, "channel": channel}
+        reason = self._gate(user, channel, eid, now, extra_keys=extra)
         if reason:
             if reason == "duplicate_event":
                 self.stats["duplicate"] += 1
@@ -807,12 +842,6 @@ class BotRouter:
             return {"status": "blocked" if reason.startswith("unauthorized") else "ignored",
                     "reason": reason, "command": None, "reply": None, "event_id": eid,
                     "user": user, "channel": channel}
-        # 명시적 명령이 아닌 일반 대화에는 응답하지 않는다
-        text = str(event.get("text") or "")
-        if normalize_command(text) is None:
-            self.stats["ignored"] += 1
-            return {"status": "ignored", "reason": "not_a_command", "reply": None, "command": None,
-                    "event_id": eid, "user": user, "channel": channel}
         ctx = ctx if ctx is not None else self.context_loader(self.root, self.env, now)
         res = answer(text, ctx)
         res.update({"status": "replied" if res["ok"] else "unknown_command",
