@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from debate import bot_commands, daily_digest, onboarding, snapshots, weekly_brief
+from debate import archive, bot_commands, daily_digest, onboarding, snapshots, weekly_brief
 
 KST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 12, 26, 20, 30, tzinfo=KST)
@@ -41,7 +41,7 @@ def _good_env(**extra):
         "RATES": '{"gemini-free/gemini-3.6-flash":[0,0]}', "SLACK_TARGET_CHANNELS": "C0AAA11111,C0BBB22222",
         "SLACK_TEAM_ID": "T0ABC12", "SLACK_FREE_PLAN_DATE": "2027-01-02", "SLACK_CHANNEL_COUNT": "2",
         "SLACK_APP_COUNT": "3", "DIGEST_BRIEFING": "0", "SIGNALS_ENABLED": "0", "AUTO_REFRESH_SIGNALS": "0",
-        "ARCHIVE_ALL_ENABLED": "0", "BOT_COMMANDS_ENABLED": "0",
+        "ARCHIVE_ALL_ENABLED": "0", "BOT_COMMANDS_ENABLED": "0", "JARVIS_ROLE": "pc",
     }
     env.update(extra)
     return env
@@ -175,7 +175,9 @@ def test_update_card_updates_existing_and_preserves_other_fields(tmp_path):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     saved = json.loads(path.read_text(encoding="utf8"))
     assert saved["as_of"] == NOW.isoformat()                 # 정확한 관측 시각
-    assert saved["fixed_costs"] == _cards_doc()["fixed_costs"]
+    # 다른 항목(고정비)은 옛 관측 시각(= 옛 as_of)을 그대로 유지 — 한 장 갱신이 다른 항목을 최신으로 만들지 않는다
+    assert saved["fixed_costs"] == [{**_cards_doc()["fixed_costs"][0],
+                                     "observed_at": _cards_doc()["as_of"]}]
     assert saved["cards"][0]["spend"] == 247990 and saved["cards"][0]["deadline"] == "2026-12-31"
     assert saved["cards"][0]["cap"] == 30000
     assert result["verification"]["ok"] is True and "cards.json" in result["verification"]["checked"]
@@ -196,7 +198,8 @@ def test_update_card_adds_new_card_and_creates_snapshot(tmp_path):
     result = onboarding.update_card(out, alias="신한  B.Big", spent="50,000", now=NOW)
     assert result["ok"] is True and result["created"] is True and result["alias"] == "신한 B.Big"
     saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
-    assert saved["cards"] == [{"name": "신한 B.Big", "spend": 50000}] and saved["fixed_costs"] == []
+    assert saved["cards"] == [{"name": "신한 B.Big", "spend": 50000, "observed_at": NOW.isoformat()}]
+    assert saved["fixed_costs"] == []
     assert saved["as_of"] == NOW.isoformat()
     assert result["target"] is None and result["progress_pct"] is None
 
@@ -242,7 +245,7 @@ def test_update_card_updates_raw_cards_when_raw_dir_given(tmp_path):
     assert result["ok"] is True and result["raw_updated"] == str(raw_dir / "raw-cards.json")
     raw = json.loads((raw_dir / "raw-cards.json").read_text(encoding="utf8"))
     assert raw["cards"][0]["spend"] == 247990 and raw["as_of"] == NOW.isoformat()
-    assert raw["fixed_costs"] == _cards_doc()["fixed_costs"]
+    assert raw["fixed_costs"] == [{**_cards_doc()["fixed_costs"][0], "observed_at": _cards_doc()["as_of"]}]
     built = snapshots.validate_snapshots(out, now=NOW)
     assert built["ok"] is True
 
@@ -335,8 +338,8 @@ def test_cli_update_card_and_budget_then_validate_snapshots(tmp_path):
     assert "신한 B.Big" in proc.stdout and "남은 실적 22,010원" in proc.stdout and "바로 검증: 통과" in proc.stdout
     saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
     assert saved["as_of"] == now and saved["cards"][0]["spend"] == 247990
-    proc_b = _cli(["--update-budget", "--tokens", "1200", "--limit-tokens", "100000", "--limit-usd", "1",
-                   "--quick-out", str(out), "--quick-now", now], tmp_path)
+    proc_b = _cli(["--update-budget", "--tokens", "1200", "--usd", "0", "--limit-tokens", "100000",
+                   "--limit-usd", "1", "--paused", "0", "--quick-out", str(out), "--quick-now", now], tmp_path)
     assert proc_b.returncode == 0, proc_b.stderr + proc_b.stdout
     proc_v = _cli(["--validate-snapshots", str(out), "--snapshots-now", now], tmp_path)
     assert proc_v.returncode == 0 and "통과" in proc_v.stdout
@@ -349,3 +352,149 @@ def test_cli_update_card_and_budget_then_validate_snapshots(tmp_path):
     assert not (tmp_path / "x" / "cards.json").exists()
     proc_missing = _cli(["--update-card", "--spent", "1000"], tmp_path)
     assert proc_missing.returncode == 2 and "--card-alias" in proc_missing.stderr
+
+
+# ── v25 리뷰 1 보강 (아스트라 5건) ────────────────────────────────────────────────
+def test_card_update_keeps_other_cards_and_fixed_costs_observed_time_frozen(tmp_path):
+    out = tmp_path / "snaps"
+    old_as_of = _iso(NOW - timedelta(days=5))
+    doc = {"as_of": old_as_of,
+           "cards": [{"name": "카드A", "spend": 100000, "target": 200000},
+                     {"name": "카드B", "spend": 300000, "target": 400000}],
+           "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-28", "autopay": True}]}
+    _write_snapshot(out, "cards.json", doc)
+    result = onboarding.update_card(out, alias="카드A", spent=150000, now=NOW)
+    saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
+    assert saved["as_of"] == NOW.isoformat()                                   # 파일 쓰기 시각
+    by_name = {c["name"]: c for c in saved["cards"]}
+    assert by_name["카드A"]["observed_at"] == NOW.isoformat()                   # 갱신한 카드만 지금
+    assert by_name["카드B"]["observed_at"] == old_as_of                        # 5일 전 관측 그대로
+    assert saved["fixed_costs"][0]["observed_at"] == old_as_of
+    assert result["observed_at"] == NOW.isoformat() and result["snapshot_as_of"] == NOW.isoformat()
+    # 요약·브리핑: B 와 고정비는 관측 오래됨으로 경고, A 는 신선
+    summary = daily_digest.card_summary(saved, NOW)
+    cards = {c["name"]: c for c in summary["cards"]}
+    assert cards["카드A"]["observed_stale"] is False and cards["카드B"]["observed_stale"] is True
+    assert summary["fixed_costs"][0]["observed_stale"] is True
+    assert any("카드B 관측 시각" in w for w in summary["warnings"])
+    assert any("고정비 통신요금 관측 시각" in w for w in summary["warnings"])
+    lines = daily_digest._card_lines(summary)
+    assert any(line.startswith("⚠ [관측 오래됨") and "카드B" in line for line in lines)
+    assert any("카드A" in line and "관측 오래됨" not in line for line in lines)
+    digest = daily_digest.build_digest(NOW, cards_snapshot=saved)
+    assert any("카드B 관측 시각" in w for w in digest["warnings"])
+    # 능동 알림용 카드 스냅샷은 관측 오래된 카드B·고정비를 빼고 카드A 만 남긴다
+    from debate.jarvis import Daemon, Demo
+
+    class _Clock:
+        def __call__(self):
+            return NOW
+
+    root = tmp_path / "d"
+    (root / "state" / "snapshots").mkdir(parents=True)
+    (root / "state" / "snapshots" / "cards.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf8")
+
+    class _W:
+        async def post(self, *a, **k):
+            return {"ok": True}
+
+    app = Daemon(root, _W(), Demo(), {"ALLOW_PAID_API": "0", "DIGEST_SNAPSHOT_DIR": str(root / "state" / "snapshots")},
+                 True, clock=_Clock())
+    fresh_cards = app._proactive_cards(NOW)
+    assert [c["name"] for c in fresh_cards["cards"]] == ["카드A"] and fresh_cards["fixed_costs"] == []
+    assert "관측 오래된 항목 제외" in (app.proactive_last_error or "")
+
+
+def test_budget_update_requires_same_day_usage_and_all_fields(tmp_path):
+    out = tmp_path / "snaps"
+    state = tmp_path / "state" / "budget.json"
+    # 어제 사용량이 든 state → 오늘 날짜로 옮기지 않는다
+    _write_snapshot(state.parent, "budget.json", {"day": "2026-12-25", "tokens": 5000, "usd": "0.50",
+                                                  "limit_tokens": 100000, "limit_usd": "1", "paused": False})
+    with pytest.raises(onboarding.QuickUpdateError, match="없습니다"):
+        onboarding.update_budget(out, now=NOW, state_path=state, limit_tokens="100000", limit_usd="1")
+    assert not (out / "budget.json").exists()
+    # 한도만 주고 사용량·중지 없이 저장하지 않는다
+    with pytest.raises(onboarding.QuickUpdateError, match="--tokens"):
+        onboarding.update_budget(out, now=NOW, limit_tokens="100000", limit_usd="1", paused=False)
+    with pytest.raises(onboarding.QuickUpdateError, match="--paused"):
+        onboarding.update_budget(out, now=NOW, tokens="100", usd="0", limit_tokens="100000", limit_usd="1")
+    with pytest.raises(onboarding.QuickUpdateError, match="--paused"):
+        onboarding.update_budget(out, now=NOW, tokens="100", usd="0", limit_tokens="100000", limit_usd="1",
+                                 paused="0")                                    # bool 가 아니면 거부
+    # 어제 state 를 쓰면서 명시값을 다 주면: state 는 무시하고 명시값으로 저장(사용량을 옮기지 않음)
+    res = onboarding.update_budget(out, now=NOW, state_path=state, tokens="0", usd="0", limit_tokens="100000",
+                                   limit_usd="1", paused=False)
+    assert res["budget"]["day"] == "2026-12-26" and res["budget"]["tokens"] == 0
+    assert "날짜" in (res["state_note"] or "") and "옮기지 않았습니다" in res["state_note"]
+    # 같은 날 state 는 그대로 채워 쓴다
+    _write_snapshot(state.parent, "budget.json", {"day": "2026-12-26", "tokens": 700, "usd": "0.05",
+                                                  "limit_tokens": 100000, "limit_usd": "1", "paused": True})
+    res2 = onboarding.update_budget(out, now=NOW, state_path=state, limit_tokens="50000")
+    assert res2["budget"]["tokens"] == 700 and res2["budget"]["paused"] is True
+    assert res2["budget"]["limit_tokens"] == 50000 and res2["state_note"] is None
+
+
+def test_target_channel_error_does_not_echo_value_and_denylist_applies_to_alias(tmp_path):
+    leaked = "xoxb-" + "S" * 10 + "E" * 10
+    with pytest.raises(ValueError) as excinfo:
+        archive.parse_target_channels("C0AAA11111," + leaked)
+    assert leaked[:12] not in str(excinfo.value) and "xoxb" not in str(excinfo.value)
+    res = onboarding.check_env(tmp_path / ".env", env=_good_env(SLACK_TARGET_CHANNELS=leaked))
+    assert leaked[:12] not in onboarding.render_env_check(res) and leaked[:12] not in json.dumps(res, ensure_ascii=False)
+    # 카드 별칭에도 JARVIS_PII_DENYLIST 적용
+    with pytest.raises(onboarding.QuickUpdateError, match="금지어"):
+        onboarding.update_card(tmp_path / "s", alias="비밀카드", spent=1000, now=NOW,
+                               env={"JARVIS_PII_DENYLIST": "비밀카드"})
+    assert not (tmp_path / "s" / "cards.json").exists()
+
+
+def test_update_card_validates_all_targets_before_writing_and_dry_run_writes_nothing(tmp_path):
+    out = tmp_path / "snaps"
+    raw_dir = tmp_path / "raw"
+    _write_snapshot(out, "cards.json", {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 100}],
+                                        "fixed_costs": []})
+    before = (out / "cards.json").read_bytes()
+    # raw-cards.json 이 깨져 있으면 cards.json 도 교체하지 않는다(부분 저장 금지)
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "raw-cards.json").write_text("{broken json", encoding="utf8")
+    with pytest.raises(onboarding.QuickUpdateError, match="raw-cards.json"):
+        onboarding.update_card(out, alias="카드A", spent=500, now=NOW, raw_dir=raw_dir)
+    assert (out / "cards.json").read_bytes() == before
+    # dry_run → 어떤 파일도 쓰지 않는다
+    res = onboarding.update_card(out, alias="카드A", spent=900, now=NOW, dry_run=True)
+    assert res["dry_run"] is True and res["written"] == [] and res["spent"] == 900
+    assert (out / "cards.json").read_bytes() == before
+    out2 = tmp_path / "fresh"
+    res2 = onboarding.update_card(out2, alias="카드A", spent=900, now=NOW, dry_run=True)
+    assert not (out2 / "cards.json").exists() and res2["spent"] == 900
+    # CLI --dry-run 도 저장하지 않는다
+    proc = _cli(["--update-card", "--card-alias", "카드A", "--spent", "1234", "--quick-out", str(tmp_path / "cli"),
+                 "--quick-now", _iso(NOW), "--dry-run"], tmp_path)
+    assert proc.returncode == 0 and "드라이런" in proc.stdout
+    assert not (tmp_path / "cli" / "cards.json").exists()
+
+
+def test_check_env_rejects_non_numeric_rates_and_missing_role(tmp_path):
+    bad = _good_env(RATES='{"model-x":["a","b"]}', JARVIS_ROLE="")
+    res = onboarding.check_env(tmp_path / ".env", env=bad)
+    failed = {c["key"] for c in res["checks"] if c["status"] == "fail"}
+    assert {"RATES", "JARVIS_ROLE"} <= failed
+    assert "JARVIS_ROLE=pc" in "\n".join(res["steps"])
+    ok = onboarding.check_env(tmp_path / ".env", env=_good_env(JARVIS_ROLE="pc"))
+    assert ok["ok"] is True
+    bad_role = onboarding.check_env(tmp_path / ".env", env=_good_env(JARVIS_ROLE="robot"))
+    assert next(c for c in bad_role["checks"] if c["key"] == "JARVIS_ROLE")["status"] == "fail"
+    # 템플릿에는 JARVIS_ROLE=pc 와 숫자 RATES 가 들어 있고, 빈 환경이면 여전히 필수 키 때문에 실패한다
+    tpl = onboarding.env_template_text()
+    assert "JARVIS_ROLE=pc" in tpl and 'RATES=\'{"gemini-free/gemini-3.6-flash":[0,0]}\'' in tpl
+
+
+def test_first_run_ps1_has_no_v26_refs_and_separates_registration():
+    raw = (REPO / "deploy" / "first-run.ps1").read_bytes()
+    text = raw.decode("utf-8-sig")
+    assert "--replay-v26" not in text and "TONIGHT-START" not in text
+    assert "--replay-v22" in text and "START-HERE.md" in text
+    assert "운영자 승인" in text and "register.ps1" in text
+    assert not any(line.strip().startswith("Write-Host \"  ") and line.strip().endswith("(작업 등록)\"")
+                   for line in text.splitlines())

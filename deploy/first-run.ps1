@@ -29,8 +29,8 @@ if ($code -eq 0) {
     Write-Host ""
     Write-Host "[4/4] 준비 완료! 다음 순서:"
     Write-Host "  1) python -m debate.jarvis --replay-v22        (오프라인 리허설)"
-    Write-Host "  2) .\scripts\register.ps1                      (작업 등록)"
-    Write-Host "  자세한 순서: TONIGHT-START.md"
+    Write-Host "  2) 자동 시작 등록(.\scripts\register.ps1)은 운영자 승인 뒤에 - START-HERE.md ② 참고"
+    Write-Host "  자세한 순서: START-HERE.md"
 } else {
     Write-Host ""
     Write-Host "[4/4] 아직 채울 항목이 있습니다 - 위 '지금 할 일'을 보고 .env 를 고친 뒤 다시 실행하세요:"

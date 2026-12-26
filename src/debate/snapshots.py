@@ -32,8 +32,8 @@ SNAPSHOT_FILES = {"calendar": "calendar.json", "cards": "cards.json", "budget": 
                  "signals": "signals.json"}
 #: v20 — 있으면 검증하는 선택 스냅샷(없어도 오류·missing 아님).
 OPTIONAL_SNAPSHOTS = ("signals",)
-CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far", "deadline")
-FIXED_KEYS = ("name", "amount", "due", "autopay")
+CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far", "deadline", "observed_at")
+FIXED_KEYS = ("name", "amount", "due", "autopay", "observed_at")
 BUDGET_KEYS = ("day", "tokens", "limit_tokens", "usd", "limit_usd", "paused")
 CALENDAR_ROW_KEYS = ("summary", "start", "end")
 #: 근무(오피스·데이·나이트)가 아닌 일정은 제목을 이 말로 바꾼다 — 이름·장소·회의 URL 이 제목에 섮여 오는 것을 막는다.
@@ -228,6 +228,19 @@ def _deadline(value, field: str) -> str:
     return value
 
 
+def _observed_at(value, field: str) -> str:
+    """항목별 관측 시각(선택, v25) — ISO 8601 문자열만. 다른 모양은 거부한다."""
+    if not isinstance(value, str) or not value.strip():
+        raise SnapshotError(f"{field}: ISO 8601 시각 문자열이 필요합니다")
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise SnapshotError(f"{field}: ISO 8601 시각이 아닙니다") from None
+    if at.tzinfo is None:
+        raise SnapshotError(f"{field}: 시간대가 있는 ISO 8601 시각이 필요합니다")
+    return value
+
+
 def _number_like(value, field: str):
     if isinstance(value, bool) or value is None:
         raise SnapshotError(f"{field}: 숫자가 필요합니다")
@@ -302,6 +315,8 @@ def validate_cards(snapshot, *, now: datetime | None = None) -> dict:
         _alias(item.get("name"), f"cards[{idx}].name")
         if item.get("deadline") is not None:
             _deadline(item["deadline"], f"cards[{idx}].deadline")
+        if item.get("observed_at") is not None:
+            _observed_at(item["observed_at"], f"cards[{idx}].observed_at")
     for idx, item in enumerate(snapshot.get("fixed_costs", []) or []):
         if not isinstance(item, dict):
             raise SnapshotError(f"fixed_costs[{idx}]: 객체가 필요합니다")
@@ -309,6 +324,8 @@ def validate_cards(snapshot, *, now: datetime | None = None) -> dict:
         if extra:
             raise SnapshotError(f"fixed_costs[{idx}]: 화이트리스트 밖 필드 {', '.join(sorted(extra))}")
         _alias(item.get("name"), f"fixed_costs[{idx}].name")
+        if item.get("observed_at") is not None:
+            _observed_at(item["observed_at"], f"fixed_costs[{idx}].observed_at")
     summary = daily_digest.card_summary(snapshot, now)
     return {"cards": len(summary["cards"]), "fixed_costs": len(summary["fixed_costs"]),
             "as_of": summary["as_of"].isoformat() if summary.get("as_of") else None}

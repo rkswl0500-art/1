@@ -1558,7 +1558,7 @@ def parse_target_channels(raw) -> list[str]:
         if not ch:
             continue
         if not CHANNEL_ID_RE.fullmatch(ch):
-            raise ValueError(f"SLACK_TARGET_CHANNELS: 채널 ID 형식이 아닙니다 ({ch[:20]}) — C·G·D + 영숫자 8자 이상")
+            raise ValueError("SLACK_TARGET_CHANNELS: 채널 ID 형식이 아닌 값이 있습니다 — C·G·D + 영숫자 8자 이상")
         if ch not in out:
             out.append(ch)
     if len(out) > MAX_TARGET_CHANNELS:

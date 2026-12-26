@@ -149,8 +149,13 @@ async def test_free_plan_prep_fails_closed_without_writing_on_integrity_or_backu
     await archive.export(archive.DemoWeb(), "CDEMO", out_root=chain_arc, team="T", now=NOW - timedelta(hours=3))
     await archive.export(archive.DemoWeb(), "CDEMO", out_root=chain_arc, team="T", now=NOW, oldest="1733700000.0")
     chain = _run_prep(tmp_path, _prep_env(chain_arc), "--free-plan-now", NOW_ISO)
-    assert chain.returncode == 0, chain.stdout[-800:]
+    # v24 리뷰 — 사슬 자체는 유효하지만 제한·증분 백업은 전체 스레드 재검증이 아니므로 무료 전환 준비 완료로 세지 않는다
+    assert chain.returncode == 2, chain.stdout[-800:]
     assert "전체 조회까지 연속 사슬 확인" in chain.stdout
+    assert "제한·증분 백업" in chain.stdout and "과거 대화가 빠질 수 있음" not in chain.stdout
+    st_chain = archive.backup_status(chain_arc, now=NOW, targets=["CDEMO"], team="T", require_full=False)
+    assert st_chain["ok"] is True and "연속 사슬" in st_chain["channels"]["CDEMO"]["range"]
+    assert archive.backup_status(chain_arc, now=NOW, targets=["CDEMO"], team="T")["ok"] is False
     #    사슬 사이에 구멍이 있으면(이전 백업 newest 가 지금 백업의 시작보다 옛날) 승인하지 않는다 → 2
     gap_arc = tmp_path / "gap"
     await archive.export(archive.DemoWeb(), "CDEMO", out_root=gap_arc, team="T", now=NOW - timedelta(hours=3),

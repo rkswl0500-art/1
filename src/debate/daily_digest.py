@@ -31,6 +31,8 @@ SHIFT_LEAD_MINUTES = 60
 SHIFT_HORIZON_HOURS = CALENDAR_WINDOW_HOURS
 FIXED_COST_HORIZON_DAYS = 7
 FIXED_COST_SOON_DAYS = 3
+#: v25 — 항목별 관측 시각(observed_at)이 이보다 오래되면 '오래됨' 경고(능동 카드 트리거 기준과 동일)
+CARD_OBSERVED_WARN_HOURS = 48
 SLACK_SECTION_LIMIT = 2800
 
 
@@ -219,8 +221,11 @@ def _card_entry(item, idx: int) -> dict:
             deadline_date = date.fromisoformat(deadline)
         except ValueError:
             raise DigestInputError(f"cards[{idx}].deadline: YYYY-MM-DD 형식이 아닙니다") from None
+    observed_raw = item.get("observed_at")
+    observed = _parse_iso(observed_raw, f"cards[{idx}].observed_at") if observed_raw is not None else None
     out = {
         "name": name, "spend": spend, "rate": rate, "target": target, "cap": cap,
+        "observed_at": observed.isoformat() if observed is not None else None,
         "expected_cashback": earned.quantize(Decimal(1)),
         "cashback_so_far": paid.quantize(Decimal(1)),
         "remaining_cashback": max(Decimal(0), (earned - paid)).quantize(Decimal(1)),
@@ -253,7 +258,10 @@ def _fixed_entry(item, idx: int, today: date, horizon_days: int) -> dict:
     days = (due - today).days
     if days > horizon_days:
         return None
+    observed_raw = item.get("observed_at")
+    observed = _parse_iso(observed_raw, f"fixed_costs[{idx}].observed_at") if observed_raw is not None else None
     return {"name": name, "amount": amount, "due": due, "days_left": days,
+            "observed_at": observed.isoformat() if observed is not None else None,
             "autopay": autopay, "soon": 0 <= days <= FIXED_COST_SOON_DAYS, "overdue": days < 0}
 
 
@@ -296,6 +304,19 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
         "fixed_cost_total": int(sum(f["amount"] for f in upcoming)),
         "fixed_cost_overdue": int(sum(f["amount"] for f in overdue)),
     }
+    # v25 — 항목별 관측 시각: 없으면 스냅샷 as_of 를 그 항목의 관측 시각으로 본다. 오래된 항목은 따로 경고.
+    for c in cards:
+        eff = _parse_iso(c["observed_at"], "observed_at") if c.get("observed_at") else as_of
+        c["effective_observed_at"] = eff.isoformat() if eff is not None else None
+        c["observed_stale"] = bool(eff is not None and (now - eff) > timedelta(hours=CARD_OBSERVED_WARN_HOURS))
+        if c["observed_stale"]:
+            warnings.append(f"⚠ {c['name']} 관측 시각이 {eff:%m/%d %H:%M} — {CARD_OBSERVED_WARN_HOURS}시간 넘게 지남(갱신 필요)")
+    for f in list(upcoming) + list(overdue):
+        eff_f = _parse_iso(f["observed_at"], "observed_at") if f.get("observed_at") else as_of
+        f["effective_observed_at"] = eff_f.isoformat() if eff_f is not None else None
+        f["observed_stale"] = bool(eff_f is not None and (now - eff_f) > timedelta(hours=CARD_OBSERVED_WARN_HOURS))
+        if f["observed_stale"]:
+            warnings.append(f"⚠ 고정비 {f['name']} 관측 시각이 {eff_f:%m/%d %H:%M} — {CARD_OBSERVED_WARN_HOURS}시간 넘게 지남(갱신 필요)")
     for c in cards:
         if c["deadline"] is not None:
             c["days_to_deadline"] = (date.fromisoformat(c["deadline"]) - today).days
@@ -330,13 +351,17 @@ def _card_lines(summary: dict) -> list[str]:
             line += f" · 예상 캐시백 {int(c['expected_cashback']):,}원"
             if c["cap"] is not None:
                 line += f" (한도 {int(c['cap']):,})"
+        if c.get("observed_stale"):
+            when = str(c.get("effective_observed_at") or "")[5:16].replace("T", " ")
+            line = f"⚠ [관측 오래됨 {when}] " + line
         lines.append(line)
     for f in summary.get("overdue_fixed_costs", []):
         lines.append(f"⚠ 미납 {f['name']} {f['amount']:,}원 · 납부일 {f['due'].month}/{f['due'].day} 경과")
     for f in summary["fixed_costs"][:5]:
         mark = "⚠ " if (f["soon"] and not f["autopay"]) else ""
         pay = "자동납부" if f["autopay"] else "수동 납부"
-        lines.append(f"{mark}{f['name']} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · {pay}")
+        tail = " · 관측 오래됨" if f.get("observed_stale") else ""
+        lines.append(f"{mark}{f['name']} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · {pay}{tail}")
     if summary.get("totals"):
         t = summary["totals"]
         line = (f"합계 · 사용 {t['spend']:,}원 · 예상 캐시백 {t['expected_cashback']:,}원 · "

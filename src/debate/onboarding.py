@@ -207,11 +207,17 @@ def check_env(env_path: Path | str = ".env", *, env: dict | None = None) -> dict
     if rates_raw:
         try:
             rates = json.loads(rates_raw)
-            if not isinstance(rates, dict) or not all(isinstance(v, list) and len(v) == 2 for v in rates.values()):
+            if not isinstance(rates, dict) or not rates:
                 raise ValueError
+            for model, pair in rates.items():
+                if not isinstance(model, str) or not model.strip() or not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError
+                for num in pair:
+                    if isinstance(num, bool) or not isinstance(num, (int, float)) or num < 0 or num != num:
+                        raise ValueError
             checks.append(_check("RATES", "ok", f"{len(rates)}개 모델 단가"))
         except (ValueError, TypeError):
-            checks.append(_check("RATES", "fail", "JSON 객체({모델:[in,out]})가 아님",
+            checks.append(_check("RATES", "fail", "JSON 객체({모델:[in,out] 숫자})가 아님",
                                  "RATES='{\"gemini-free/gemini-3.6-flash\":[0,0]}'"))
     for key, low, high in (("INTERVAL", 300, 600), ("BRIEFING_MINUTES", 1, 1440)):
         raw = (eff.get(key) or "").strip()
@@ -276,6 +282,14 @@ def check_env(env_path: Path | str = ".env", *, env: dict | None = None) -> dict
             checks.append(_check(key, "fail", "0 또는 1 이 아님", f"{key}=0"))
     if (eff.get("JARVIS_PII_DENYLIST") or "").strip():
         checks.append(_check("JARVIS_PII_DENYLIST", "info", "설정됨 (값은 표시하지 않음)"))
+    role = (eff.get("JARVIS_ROLE") or "").strip()
+    if not role:
+        checks.append(_check("JARVIS_ROLE", "fail", "없음 — 운영 주체가 정해지지 않았습니다",
+                             "이 PC 가 운영 주체면 JARVIS_ROLE=pc (클라우드면 cloud)"))
+    elif role in ("pc", "cloud"):
+        checks.append(_check("JARVIS_ROLE", "ok", role))
+    else:
+        checks.append(_check("JARVIS_ROLE", "fail", "pc 또는 cloud 가 아님", "JARVIS_ROLE=pc"))
     mode = (eff.get("EXECUTION_MODE") or "").strip()
     if mode:
         if mode in ("local", "hybrid", "cloud"):
@@ -334,10 +348,11 @@ GROQ_API_KEY=
 ALLOW_PAID_API=0
 DAILY_TOKENS=100000
 DAILY_USD=1
-RATES='{}'
+RATES='{"gemini-free/gemini-3.6-flash":[0,0]}'
 INTERVAL=300
 BRIEFING_MINUTES=60
 EXECUTION_MODE=local
+JARVIS_ROLE=pc
 # ── Slack 무료 플랜 전환 · 아카이브 ──
 SLACK_FREE_PLAN=0
 SLACK_FREE_PLAN_DATE=
@@ -395,8 +410,8 @@ def _clean_number(value: Decimal):
     return int(value) if value == value.to_integral_value() else float(value)
 
 
-def validate_card_alias(alias) -> str:
-    """카드 별칭 검증 — 개인정보(카드번호 Luhn·전화번호·이메일·4자리 이상 숫자)는 거부한다."""
+def validate_card_alias(alias, *, env=None) -> str:
+    """카드 별칭 검증 — 개인정보(카드번호 Luhn·전화번호·이메일·4자리 이상 숫자·JARVIS_PII_DENYLIST 금지어)는 거부한다."""
     if not isinstance(alias, str) or not alias.strip():
         raise QuickUpdateError("--card-alias: 비어 있습니다")
     name = " ".join(alias.split())
@@ -405,8 +420,8 @@ def validate_card_alias(alias) -> str:
     digits_only = re.sub(r"[^0-9]", "", name)
     if re.search(r"(?<!\d)\d{13,19}(?!\d)", name) or (len(digits_only) >= 13 and pii_guard.luhn_ok(digits_only)):
         raise QuickUpdateError("--card-alias: 카드번호(원본)로 보이는 값은 받지 않습니다 — 카드 별칭만 넣으세요")
-    if pii_guard.scan_text(name, source="card-alias"):
-        raise QuickUpdateError("--card-alias: 개인정보(카드번호·전화번호·이메일 등)로 보이는 값이 있어 거부합니다")
+    if pii_guard.scan_text(name, denylist=pii_guard.load_denylist(env), source="card-alias"):
+        raise QuickUpdateError("--card-alias: 개인정보(카드번호·전화번호·이메일·금지어 등)로 보이는 값이 있어 거부합니다")
     try:
         return snapshots._alias(name, "name")
     except snapshots.SnapshotError as exc:
@@ -422,7 +437,24 @@ def _load_json_file(path: Path, label: str):
         raise QuickUpdateError(f"{label}: JSON 이 아닙니다") from None
 
 
-def _apply_card(raw: dict, *, alias: str, spent: Decimal, target, rate, cap, cashback, deadline) -> tuple[dict, bool]:
+def _freeze_cards(raw: dict, fallback_as_of: str | None) -> dict:
+    """v25 — 관측 시각이 없는 기존 항목에는 스냅샷의 옛 as_of 를 그 항목의 관측 시각으로 박아 둔다.
+
+    한 장만 갱신할 때 다른 카드·고정비의 오래된 관측 시각이 '지금'으로 덮이지 않게 한다.
+    """
+    data = json.loads(json.dumps(raw))
+    for key in ("cards", "fixed_costs"):
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and not item.get("observed_at") and fallback_as_of:
+                item["observed_at"] = fallback_as_of
+    return data
+
+
+def _apply_card(raw: dict, *, alias: str, spent: Decimal, target, rate, cap, cashback, deadline,
+                observed_at: str | None = None) -> tuple[dict, bool]:
     data = json.loads(json.dumps(raw))
     cards = data.get("cards")
     if not isinstance(cards, list):
@@ -447,15 +479,36 @@ def _apply_card(raw: dict, *, alias: str, spent: Decimal, target, rate, cap, cas
         found["cashback_so_far"] = _clean_number(cashback)
     if deadline is not None:
         found["deadline"] = deadline
+    if observed_at is not None:
+        found["observed_at"] = observed_at
     return data, created
 
 
+def _write_all(writes: list[tuple[Path, dict]]) -> list[str]:
+    """검증을 마친 스냅샷들을 차례로 원자적(0600) 저장. 중간에 실패하면 이미 저장된 파일을 밝히고 중단."""
+    written: list[str] = []
+    for path, data in writes:
+        try:
+            snapshots._write(path, data)
+        except (OSError, ValueError, snapshots.SnapshotError) as exc:
+            done = ", ".join(written) if written else "없음"
+            raise QuickUpdateError(f"저장 실패({type(exc).__name__}) — 이미 저장된 파일: {done}. "
+                                   f"나머지({path.name})는 저장되지 않았습니다") from None
+        written.append(str(path))
+    return written
+
+
 def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=None, cap=None, cashback_so_far=None,
-                deadline=None, now: datetime | None = None, raw_dir: Path | str | None = None) -> dict:
-    """`cards.json` 의 카드 한 장 실적을 별칭으로 갱신(없으면 추가) — 검증 → 원자적 0600 쓰기 → 재검증."""
+                deadline=None, now: datetime | None = None, raw_dir: Path | str | None = None, env=None,
+                dry_run: bool = False) -> dict:
+    """`cards.json` 의 카드 한 장 실적을 별칭으로 갱신(없으면 추가) — 전 대상 검증 → 원자적 0600 쓰기 → 재검증.
+
+    항목별 `observed_at`: 갱신한 카드만 now, 나머지 카드·고정비는 기존 관측 시각(= 옛 as_of)을 그대로 둔다.
+    dry_run=True 면 검증만 하고 아무것도 쓰지 않는다.
+    """
     now = (now or datetime.now(KST))
     now = now.replace(tzinfo=KST) if now.tzinfo is None else now.astimezone(KST)
-    name = validate_card_alias(alias)
+    name = validate_card_alias(alias, env=env)
     spent_d = _number(spent, "--spent")
     target_d = _number(target, "--target", minimum=Decimal("0.01")) if target is not None else None
     rate_d = _number(rate, "--rate", minimum=Decimal(0), maximum=Decimal(1)) if rate is not None else None
@@ -480,14 +533,16 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
             raise QuickUpdateError(f"기존 cards.json 이 검증을 통과하지 못해 수정하지 않았습니다: {exc}") from None
     else:
         existing = {"as_of": now.isoformat(), "cards": [], "fixed_costs": []}
-    updated, created = _apply_card(existing, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
-                                   cashback=cash_d, deadline=deadline)
-    updated["as_of"] = now.isoformat()
+    old_as_of = existing.get("as_of") if isinstance(existing.get("as_of"), str) else None
+    frozen = _freeze_cards(existing, old_as_of)                      # 다른 항목의 관측 시각 고정
+    updated, created = _apply_card(frozen, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
+                                   cashback=cash_d, deadline=deadline, observed_at=now.isoformat())
+    updated["as_of"] = now.isoformat()                              # 파일 쓰기 시각(항목 관측 시각과 별개)
     try:
         snapshots.validate_cards(updated, now=now)
     except (snapshots.SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
         raise QuickUpdateError(f"갱신 결과가 검증을 통과하지 못했습니다: {exc}") from None
-    snapshots._write(path, updated)
+    writes: list[tuple[Path, dict]] = [(path, updated)]
     raw_updated = None
     if raw_dir is not None:
         raw_path = Path(raw_dir) / "raw-cards.json"
@@ -495,46 +550,50 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
             raw_existing = _load_json_file(raw_path, "raw-cards.json")
             if not isinstance(raw_existing, dict):
                 raise QuickUpdateError("raw-cards.json: 객체가 필요합니다")
-            raw_new, _ = _apply_card(raw_existing, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
-                                     cashback=cash_d, deadline=deadline)
+            raw_frozen = _freeze_cards(raw_existing, raw_existing.get("as_of") if isinstance(
+                raw_existing.get("as_of"), str) else old_as_of)
+            raw_new, _ = _apply_card(raw_frozen, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
+                                     cashback=cash_d, deadline=deadline, observed_at=now.isoformat())
             raw_new["as_of"] = now.isoformat()
             try:
-                snapshots.sanitize_cards(raw_new)                 # raw 도 개인정보 규칙을 통과해야 쓴다
+                sanitized_raw, _dropped = snapshots.sanitize_cards(raw_new)   # 모든 대상 검증을 쓰기 전에 마친다
+                snapshots.validate_cards(sanitized_raw, now=now)
             except snapshots.SnapshotError as exc:
                 raise QuickUpdateError(f"raw-cards.json 갱신 결과가 검증을 통과하지 못했습니다: {exc}") from None
-            snapshots._write(raw_path, raw_new)
+            writes.append((raw_path, raw_new))
             raw_updated = str(raw_path)
-    verification = snapshots.validate_snapshots(out, now=now)
+    written: list[str] = []
+    if dry_run:
+        verification = snapshots.validate_snapshots(out, now=now) if out.is_dir() else {"ok": True, "checked": []}
+    else:
+        written = _write_all(writes)
+        verification = snapshots.validate_snapshots(out, now=now)
     card = next(c for c in daily_digest.card_summary(updated, now)["cards"] if c["name"] == name)
     return {"ok": bool(verification.get("ok")), "file": str(path), "alias": name, "created": created,
-            "observed_at": now.isoformat(), "spent": card["spend"], "target": card["target"],
+            "observed_at": now.isoformat(), "snapshot_as_of": updated["as_of"], "dry_run": bool(dry_run),
+            "written": written, "spent": card["spend"], "target": card["target"],
             "progress_pct": card.get("progress_pct"), "remaining_to_target": card.get("remaining_to_target"),
-            "raw_updated": raw_updated, "verification": verification}
+            "raw_updated": raw_updated if not dry_run else None, "verification": verification}
 
 
-def _apply_budget(existing: dict, *, day: str, tokens, usd, limit_tokens, limit_usd, paused) -> dict:
+def _apply_budget(existing: dict, *, day: str, tokens: Decimal, usd: Decimal, limit_tokens: Decimal,
+                  limit_usd: Decimal, paused: bool) -> dict:
+    """v25 — 모든 필드를 명시값으로 채운다(누락을 0·중지 해제로 지어내지 않는다)."""
     data = dict(existing) if isinstance(existing, dict) else {}
-    data.update({"day": day})
-    if tokens is not None:
-        data["tokens"] = _clean_number(tokens)
-    if usd is not None:
-        data["usd"] = str(usd)
-    if limit_tokens is not None:
-        data["limit_tokens"] = _clean_number(limit_tokens)
-    if limit_usd is not None:
-        data["limit_usd"] = str(limit_usd)
-    if paused is not None:
-        data["paused"] = bool(paused)
-    data.setdefault("tokens", 0)
-    data.setdefault("usd", "0")
-    data.setdefault("paused", False)
+    data.update({"day": day, "tokens": _clean_number(tokens), "usd": str(usd),
+                 "limit_tokens": _clean_number(limit_tokens), "limit_usd": str(limit_usd), "paused": bool(paused)})
     return {k: data[k] for k in snapshots.BUDGET_KEYS if k in data}
 
 
 def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str | None = None, tokens=None,
                   usd=None, limit_tokens=None, limit_usd=None, paused=None,
-                  state_path: Path | str | None = None, raw_dir: Path | str | None = None) -> dict:
-    """`budget.json` 을 오늘(KST) 기준으로 갱신 — 데몬의 `state/budget.json` 값을 읽어 채울 수 있다."""
+                  state_path: Path | str | None = None, raw_dir: Path | str | None = None,
+                  dry_run: bool = False) -> dict:
+    """`budget.json` 을 오늘(KST) 기준으로 갱신 — 사용량은 **같은 날짜의** state/budget.json 에서만 읽는다.
+
+    어제 사용량을 오늘로 옮기거나, 사용량·중지 상태 없이 한도만 적어 0·해제로 저장하지 않도록
+    tokens·usd·limit_tokens·limit_usd·paused 를 모두 명시값(인자 또는 같은 날짜 state)으로 받는다.
+    """
     now = (now or datetime.now(KST))
     now = now.replace(tzinfo=KST) if now.tzinfo is None else now.astimezone(KST)
     day_value = day or now.date().isoformat()
@@ -546,6 +605,8 @@ def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str 
     limit_tokens_d = _number(limit_tokens, "--limit-tokens", minimum=Decimal("0.01")) if limit_tokens is not None else None
     usd_d = _number(usd, "--usd") if usd is not None else None
     limit_usd_d = (_number(limit_usd, "--limit-usd", minimum=Decimal("0.0000001")) if limit_usd is not None else None)
+    if paused is not None and not isinstance(paused, bool):
+        raise QuickUpdateError("--paused: true/false(0|1) 가 필요합니다")
     out = Path(out_dir)
     path = out / "budget.json"
     if path.is_symlink():
@@ -558,13 +619,21 @@ def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str 
         except (snapshots.SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
             raise QuickUpdateError(f"기존 budget.json 이 검증을 통과하지 못해 수정하지 않았습니다: {exc}") from None
     state_values: dict = {}
+    state_note = None
     if state_path is not None and Path(state_path).is_file() and not Path(state_path).is_symlink():
         raw_state = _load_json_file(Path(state_path), "state/budget.json")
         if not isinstance(raw_state, dict):
             raise QuickUpdateError("state/budget.json: 객체가 필요합니다")
-        for key in ("tokens", "usd", "limit_tokens", "limit_usd", "paused"):
-            if key in raw_state:
-                state_values[key] = raw_state[key]
+        state_day = str(raw_state.get("day") or "")
+        if state_day == day_value:
+            if "paused" in raw_state and not isinstance(raw_state["paused"], bool):
+                raise QuickUpdateError("state/budget.json: paused 가 true/false 가 아닙니다")
+            for key in ("tokens", "usd", "limit_tokens", "limit_usd", "paused"):
+                if key in raw_state:
+                    state_values[key] = raw_state[key]
+        else:
+            state_note = (f"state/budget.json 날짜({state_day or '없음'})가 대상 날짜({day_value})와 달라 "
+                          "사용량을 옮기지 않았습니다")
     if tokens_d is None and "tokens" in state_values:
         tokens_d = _number(state_values["tokens"], "state.tokens")
     if usd_d is None and "usd" in state_values:
@@ -574,7 +643,15 @@ def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str 
     if limit_usd_d is None and "limit_usd" in state_values:
         limit_usd_d = _number(state_values["limit_usd"], "state.limit_usd", minimum=Decimal("0.0000001"))
     if paused is None and "paused" in state_values:
-        paused = bool(state_values["paused"])
+        paused = state_values["paused"]
+    missing = [flag for flag, val in (("--tokens", tokens_d), ("--usd", usd_d), ("--limit-tokens", limit_tokens_d),
+                                      ("--limit-usd", limit_usd_d)) if val is None]
+    if paused is None:
+        missing.append("--paused 0|1")
+    if missing:
+        hint = f" ({state_note})" if state_note else ""
+        raise QuickUpdateError("예산 갱신에 필요한 값이 없습니다: " + ", ".join(missing) +
+                               " — 사용량을 0 으로 지어내지 않습니다" + hint)
     updated = _apply_budget(existing, day=day_value, tokens=tokens_d, usd=usd_d, limit_tokens=limit_tokens_d,
                             limit_usd=limit_usd_d, paused=paused)
     try:
@@ -582,20 +659,25 @@ def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str 
         daily_digest.api_section(updated, None, today=now.date())
     except (snapshots.SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
         raise QuickUpdateError(f"갱신 결과가 검증을 통과하지 못했습니다: {exc}") from None
-    snapshots._write(path, updated)
+    writes: list[tuple[Path, dict]] = [(path, updated)]
     raw_updated = None
     if raw_dir is not None:
         raw_path = Path(raw_dir) / "raw-budget.json"
         if raw_path.is_file() and not raw_path.is_symlink():
-            raw_existing = _load_json_file(raw_path, "raw-budget.json")
-            raw_new = _apply_budget(raw_existing if isinstance(raw_existing, dict) else {}, day=day_value,
-                                    tokens=tokens_d, usd=usd_d, limit_tokens=limit_tokens_d,
+            _load_json_file(raw_path, "raw-budget.json")             # 쓰기 전에 읽기·검증
+            raw_new = _apply_budget({}, day=day_value, tokens=tokens_d, usd=usd_d, limit_tokens=limit_tokens_d,
                                     limit_usd=limit_usd_d, paused=paused)
-            snapshots._write(raw_path, raw_new)
+            writes.append((raw_path, raw_new))
             raw_updated = str(raw_path)
-    verification = snapshots.validate_snapshots(out, now=now)
+    written: list[str] = []
+    if dry_run:
+        verification = snapshots.validate_snapshots(out, now=now) if out.is_dir() else {"ok": True, "checked": []}
+    else:
+        written = _write_all(writes)
+        verification = snapshots.validate_snapshots(out, now=now)
     return {"ok": bool(verification.get("ok")), "file": str(path), "day": day_value,
-            "observed_at": now.isoformat(), "budget": updated, "raw_updated": raw_updated,
+            "observed_at": now.isoformat(), "dry_run": bool(dry_run), "written": written, "budget": updated,
+            "state_note": state_note, "raw_updated": raw_updated if not dry_run else None,
             "verification": verification}
 
 
@@ -611,6 +693,8 @@ def render_card_update(result: dict) -> str:
     if result.get("raw_updated"):
         lines.append(f"- 원본도 갱신: {result['raw_updated']}")
     lines.append("- 바로 검증: " + ("통과" if result.get("ok") else "실패"))
+    if result.get("dry_run"):
+        lines.append("- 드라이런 — 파일을 저장하지 않았습니다")
     return "\n".join(lines)
 
 
@@ -620,7 +704,11 @@ def render_budget_update(result: dict) -> str:
     lines.append(f"- 오늘 {budget.get('day')} KST · 토큰 {budget.get('tokens')} / {budget.get('limit_tokens')} · "
                  f"USD {budget.get('usd')} / {budget.get('limit_usd')} · 중지 {budget.get('paused')}")
     lines.append(f"- 기준 시각 {result.get('observed_at')}")
+    if result.get("state_note"):
+        lines.append(f"- ℹ {result['state_note']}")
     if result.get("raw_updated"):
         lines.append(f"- 원본도 갱신: {result['raw_updated']}")
     lines.append("- 바로 검증: " + ("통과" if result.get("ok") else "실패"))
+    if result.get("dry_run"):
+        lines.append("- 드라이런 — 파일을 저장하지 않았습니다")
     return "\n".join(lines)
