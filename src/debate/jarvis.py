@@ -156,6 +156,7 @@ class Daemon:
         self._calendar_coverage = None
         self._calendar_checked = False
         self._calendar_valid_keys = None
+        self._calendar_alive_keys = None
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
         self._proactive_valid = None
@@ -672,48 +673,100 @@ class Daemon:
         return cancelled
 
     # ── v17 — 일정(calendar:) 알림 보내기 직전 재검증 ────────────────────────────
-    def _calendar_entry_allowed(self, entry) -> bool:
-        """폴백 큐의 일정 알림이 지금 전달돼도 되는지 — 이번 틱 조회 결과로 재검증(fail-closed)."""
-        key = entry.get("key")
-        if not isinstance(key, str) or not key.startswith("calendar:"):
-            return True
-        if self.calendar is None:
-            return True                       # 캘린더 감시를 꺼 둔 설치 — 검증 대상 아님(기존 동작)
+    @staticmethod
+    def _calendar_parent_key(key) -> str | None:
+        """일정 알림 키(또는 그 파생 대응안 토론 `debate:calendar:…`)면 **부모 일정 키**를 돌려준다.
+
+        - TOKEN-LOG(`calendar:…:log:<hash>` · `debate:calendar:…:log:<hash>`) 같은 로그 키는 일정 키가 아니다(None).
+        - 일정과 무관한 키(브리핑·능동·gmail 등)도 None.
+        """
+        if not isinstance(key, str):
+            return None
+        if key.startswith("debate:calendar:"):
+            key = key[len("debate:"):]
+        elif not key.startswith("calendar:"):
+            return None
+        if ":log:" in key:
+            return None
+        return key
+
+    def _calendar_job_allowed(self, key) -> bool:
+        """일정 알림은 이번 틱 `calendar.detect` 유효 키인지, 파생 대응안 토론은 부모 일정이 아직 살아있는지(행에 있고 종료 전)."""
         if not self._calendar_checked:
-            return False                      # 이번 틱 조회 실패 → 보류(hold)
+            return False
+        if isinstance(key, str) and key.startswith("debate:calendar:"):
+            parent = self._calendar_parent_key(key)
+            return parent in (self._calendar_alive_keys or set())
         return key in (self._calendar_valid_keys or set())
 
-    def revalidate_calendar_jobs(self, now):
+    def _calendar_entry_allowed(self, entry) -> bool:
+        """폴백 큐 항목이 지금 전달돼도 되는지 — 일정 알림(과 파생 토론)은 이번 틱 조회 결과로만 내보낸다(fail-closed).
+
+        캘린더 감시를 꺼 둔 설치(WATCH_CALENDAR=0)나 조회 실패 틱은 `_calendar_checked=False` → 보류(hold).
+        """
+        key = entry.get("key")
+        if self._calendar_parent_key(key) is None:
+            return True
+        return self._calendar_job_allowed(key)
+
+    def _calendar_row_ends(self, calendar_rows) -> dict:
+        """이번 틱 캘린더 행 → {일정 알림 키(`calendar:<id>:<updated>`): 종료 시각 또는 None(취소·불량)}."""
+        ends: dict = {}
+        for row in calendar_rows or []:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id")
+            if not isinstance(rid, str) or not rid:
+                continue
+            key = f"calendar:{rid}:{row.get('updated')}"
+            if row.get("status") == "cancelled":
+                ends[key] = None
+                continue
+            try:
+                ends[key] = calendar.instant(row["end"])
+            except (KeyError, TypeError, ValueError):
+                ends[key] = None
+        return ends
+
+    def revalidate_calendar_jobs(self, now, calendar_rows=None):
         """v17 — 조회 창이 7일로 넓어져 오래된 충돌 알림이 남을 수 있다. 보내기 직전 재검증한다.
 
         - 이번 틱 캘린더 조회가 성공했으면: 지금도 `calendar.detect` 가 내는 키인지 대조해
-          취소·변경(updated)·지나간 일정의 대기 작업(state.jobs)과 폴백 큐의 queued 항목을 버린다.
-        - 조회 실패(hold): 아무것도 취소하지 않고 발송도 보류한다.
-        - 폴백 큐 ambiguous(게시 여부 불명)는 이력 대조 규칙에 맡기고 건드리지 않는다(cancel_queued 는 queued 만).
-        - 버린 키는 v5 규약대로 `done` 에도 남긴다(같은 calendar:<id>:<updated> 를 다시 알리지 않는다).
-          `calendar_cancelled` 에는 언제·무엇을 버렸는지 기록만 남긴다.
+          취소·변경(updated)·지나간 일정의 대기 작업(과 파생 대응안 토론 `debate:calendar:…`)과 폴백 큐 `queued` 항목을 버린다.
+        - **일시적인 조건 해소와 끝난 일정을 구분한다**: 충돌 근무가 잠깐 바뀌어 이유가 없어진 일정은 `calendar_cancelled` 에만
+          남기고 `done` 에는 넣지 않는다 — 나중에 같은 일정이 2시간 이내로 임박하면 같은 키로 P0 알림이 다시 나갈 수 있다.
+          취소·updated 변경·종료된 일정만 `done` 에 남긴다(다시 안 온다).
+        - 조회 실패 · 캘린더 감시 OFF(WATCH_CALENDAR=0)는 `_calendar_checked=False` → 아무것도 취소하지 않고 발송도 보류(hold).
+        - TOKEN-LOG(`:log:`) 키는 일정 재검증 대상이 아니다. 폴백 큐 `ambiguous` 는 이력 대조 규칙에 맡기고 건드리지 않는다(cancel_queued 는 queued 만).
         """
-        if self.calendar is None or not self._calendar_checked:
+        if not self._calendar_checked:
             return []
-        valid = self._calendar_valid_keys or set()
+        ends = self._calendar_row_ends(calendar_rows)
+        self._calendar_alive_keys = {k for k, end in ends.items() if end is not None and end > now}
         s = self.state
         cancelled = []
         for key, job in list(s["jobs"].items()):
-            if not key.startswith("calendar:") or job.get("sending"):
+            parent = self._calendar_parent_key(key)
+            if parent is None or job.get("sending"):
                 continue
-            if key not in valid:
-                del s["jobs"][key]
+            if self._calendar_job_allowed(key):
+                continue
+            del s["jobs"][key]
+            # 영구 폐기(취소·updated 변경·종료·사라짐)만 done — 일시적 조건 해소는 다시 알릴 수 있게 남긴다.
+            end = ends.get(parent)
+            permanent = parent not in ends or end is None or end <= now
+            if permanent:
                 s["done"].append(key)
-                log = s.setdefault("calendar_cancelled", [])
-                log.append({"key": key[:160], "at": now.isoformat()})
-                s["calendar_cancelled"] = log[-50:]
-                cancelled.append(key)
+            log = s.setdefault("calendar_cancelled", [])
+            log.append({"key": key[:160], "at": now.isoformat(), "permanent": bool(permanent)})
+            s["calendar_cancelled"] = log[-50:]
+            cancelled.append(key)
         if cancelled:
             self.save()
 
         def _queued_stale(entry) -> bool:
             key = entry.get("key")
-            return isinstance(key, str) and key.startswith("calendar:") and key not in valid
+            return self._calendar_parent_key(key) is not None and not self._calendar_job_allowed(key)
 
         cancelled += self.notifier.cancel_queued(_queued_stale, reason="calendar_stale")
         return cancelled
@@ -1020,6 +1073,7 @@ class Daemon:
         # v17 — 일정 알림 재검증 상태: 이번 틱에 캘린더를 읽었는지와 지금 유효한 일정 키
         self._calendar_checked = False
         self._calendar_valid_keys = None
+        self._calendar_alive_keys = None
         if now is None:
             now = self.call_now()
         else:
@@ -1178,7 +1232,7 @@ class Daemon:
                 errors.append(("proactive", type(exc).__name__))
         # v17 — 일정 알림(calendar:)도 발송 직전에 이번 틱 조회 결과로 재검증한다(취소·변경 폐기, 조회 실패는 보류).
         try:
-            self.revalidate_calendar_jobs(now)
+            self.revalidate_calendar_jobs(now, calendar_rows)
         except Exception as exc:  # noqa: BLE001 - 재검증 실패가 틱 전체를 막지 않게
             errors.append(("calendar_recheck", type(exc).__name__))
         if self.weekly_enabled:
@@ -1229,10 +1283,11 @@ class Daemon:
                 # hold(검증 못 함 · 캘린더 없음)는 이번 틱에 보내지 않고 다음 틱으로 미룬다.
                 if self._proactive_job_state(job.get("proactive_id")) != "send":
                     continue
-            if ts.startswith("calendar:") and self.calendar is not None and not job.get("sending"):
-                # v17 보내기 직전 재검증: 이번 틱 캘린더를 못 읽었으면 보류(hold),
-                # 지금 유효한 일정 키가 아니면(취소·변경·지나감) 보내지 않는다.
-                if not self._calendar_checked or ts not in (self._calendar_valid_keys or set()):
+            cal_parent = self._calendar_parent_key(ts)
+            if cal_parent is not None and not job.get("sending"):
+                # v17 보내기 직전 재검증: 이번 틱 캘린더를 못 읽었으면(감시 OFF 포함) 보류(hold),
+                # 지금 유효한 일정 키가 아니면(취소·변경·지나감) 보내지 않는다 — 파생 토론은 부모 일정이 아직 살아있는지로 본다.
+                if not self._calendar_job_allowed(ts):
                     continue
             try:
                 await self.process(ts, job, now)

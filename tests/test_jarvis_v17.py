@@ -516,3 +516,89 @@ async def test_calendar_fallback_queue_queued_cancelled_ambiguous_kept(tmp_path)
     assert by_id["a1"]["status"] == "cancelled" and by_id["a1"]["cancel_reason"] == "calendar_stale"
     assert by_id["a2"]["status"] == "ambiguous"             # 불명 항목은 이력 대조 규칙에 맡긴다
     assert [p for p in web.posts if "일정 알림" in (p["text"] or "")] == []
+
+
+# ── v17 리뷰 보강 2 회귀 테스트 ──────────────────────────────────────────────────
+async def test_temporarily_resolved_calendar_job_is_not_done_and_urgent_realerts(tmp_path):
+    base = datetime(2026, 12, 29, 8, 0, tzinfo=KST)             # 데이 08:00~20:00
+    meeting = _row("회의", base + timedelta(hours=2), 1, rid="ev1", updated="u1")    # 10:00~11:00
+    shift = _row("데이", base, 12, rid="sh1", updated="u1")
+
+    class SwitchCalendar:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def events(self, start, end):
+            return list(self.rows)
+
+    source = SwitchCalendar([shift, meeting])
+    web = RecordingWeb()
+    clock = Clock(base - timedelta(hours=6))                    # 02:00 조용한 시간 → P1 보류
+    app = Daemon(tmp_path, web, Demo_ledger(),
+                 _env(WATCH_SLACK="0", QUIET_START="23:00", QUIET_END="07:00"), True,
+                 calendar_source=source, clock=clock)
+    key = "calendar:ev1:u1"
+    await app.tick()
+    assert key in app.state["jobs"] and app.state["jobs"][key].get("deferred") is True
+    assert web.posts == []
+    # 근무가 잠깐 바뀌어 충돌이 해소 → 발송 전 폐기. 하지만 일정은 아직 살아있다 → done 에 넣지 않는다
+    clock.now = base - timedelta(hours=5, minutes=55)           # 02:05
+    source.rows = [meeting]
+    await app.tick()
+    assert key not in app.state["jobs"]
+    assert key not in app.state["done"]                         # 일시적 해소 — 영구 폐기 아님
+    rec = app.state["calendar_cancelled"][-1]
+    assert rec["key"] == key and rec["permanent"] is False
+    # 같은 일정이 2시간 이내로 임박(08:30 · 10:00 시작) → 같은 키로 P0 임박 알림이 다시 나간다
+    clock.now = base + timedelta(minutes=30)
+    source.rows = [shift, meeting]
+    await app.tick()
+    assert key in app.state["done"]
+    assert any("임박 일정 알림" in (p["text"] or "") and "회의" in (p["text"] or "") for p in web.posts)
+
+
+async def test_derived_debate_job_follows_parent_calendar_validity(tmp_path):
+    now = NOW
+    rows = [
+        _row("데이", now + timedelta(hours=1), 12, rid="sh1"),                 # 08:00~20:00
+        _row("미팅", now + timedelta(hours=2), 1, rid="ev1", updated="u1"),     # 09:00~10:00 → 임박+충돌
+    ]
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WATCH_SLACK="0"), True,
+                 calendar_source=RecordingCalendar(rows), clock=Clock(now))
+    parent = "calendar:ev1:u1"
+    derived = "debate:" + parent
+    app.state["jobs"][derived] = {"topic": "일정 데이 충돌 · 대응안 검토", "user": "", "thread": None,
+                                  "expires": (now + timedelta(days=1)).isoformat()}
+    app.save()
+    # 부모 일정이 유효(임박+충돌)하면 파생 작업도 유지된다(이 틱에 처리 시도 — 여기선 유효 키 확인만)
+    await app.tick()
+    assert parent in app.state["done"]
+    # 이제 일정이 사라지면 파생 토론 작업은 부모를 따라 폐기된다
+    root2 = tmp_path / "gone"
+    app2 = Daemon(root2, RecordingWeb(), Demo_ledger(), _env(WATCH_SLACK="0"), True,
+                  calendar_source=RecordingCalendar([]), clock=Clock(now))
+    app2.state["jobs"][derived] = {"topic": "일정 데이 충돌 · 대응안 검토", "user": "", "thread": None,
+                                   "expires": (now + timedelta(days=1)).isoformat()}
+    app2.save()
+    await app2.tick()
+    assert derived not in app2.state["jobs"]
+
+
+async def test_token_log_keys_are_not_revalidated_as_calendar_and_watch_off_holds(tmp_path):
+    # TOKEN-LOG 키는 일정 키가 아니다(파생 로그) — 일정 재검증에서 제외
+    assert Daemon._calendar_parent_key("calendar:ev1:u1:log:abcd1234") is None
+    assert Daemon._calendar_parent_key("debate:calendar:ev1:u1:log:abcd1234") is None
+    assert Daemon._calendar_parent_key("debate:calendar:ev1:u1") == "calendar:ev1:u1"
+    assert Daemon._calendar_parent_key("calendar:ev1:u1") == "calendar:ev1:u1"
+    assert Daemon._calendar_parent_key("briefing:2026-12-29:데이") is None
+    # TODO: WATCH_CALENDAR=0 — 캘린더 감시 OFF 면 기존 일정 알림 검증을 못 하므로 발송을 보류한다
+    web = RecordingWeb()
+    app = Daemon(tmp_path, web, Demo_ledger(), _env(WATCH_CALENDAR="0", WATCH_SLACK="0"), True,
+                 calendar_source=RecordingCalendar([]), clock=Clock(NOW))
+    key = "calendar:ev9:v1"
+    app.state["jobs"][key] = {"topic": "일정 데이 충돌 · 대응안 검토", "user": "", "thread": None,
+                              "urgent": True, "expires": (NOW + timedelta(days=2)).isoformat()}
+    app.save()
+    await app.tick()
+    assert key in app.state["jobs"] and web.posts == []         # 감시 OFF → 미검증 일정 발송 보류
