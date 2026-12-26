@@ -324,7 +324,44 @@ def test_start_here_launcher_matches_real_commands():
     assert r"data\snapshots-raw" in text and "inbox" not in text           # data/ 는 .gitignore 됨
     assert "-Remove" not in text                                            # register.ps1 에 없는 인자
     assert "Disable-ScheduledTask" in text and "Unregister-ScheduledTask" in text
+    assert "Stop-ScheduledTask" in text                                      # 실행 중인 데몬도 멈추는 법
     assert "여러 건" in text                                                # --once 가 한 건만 보낸다는 보장 없음
     assert r".\deploy\setup-windows.ps1" in text and "--replay-v11" in text
     guide = (root / "GUIDE.md").read_text(encoding="utf8")
     assert "-Mode Task -Remove" not in guide
+
+
+def test_build_checks_existing_snapshots_before_writing(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    old_calendar = json.dumps([{"summary": "나이트", "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}], ensure_ascii=False)
+    (out / "calendar.json").write_text(old_calendar, encoding="utf8")
+    (out / "cards.json").write_text('{"cards": [{"name": "C", "spend": "broken"}]}', encoding="utf8")  # 기존 파일 손상
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "raw-calendar.json").write_text(json.dumps(
+        [_event("데이", "2027-02-01T08:00:00+09:00", "2027-02-01T09:00:00+09:00")], ensure_ascii=False), encoding="utf8")
+    report = snapshots.build_snapshots(src, out, now=NOW)
+    assert report["ok"] is False and report["built"] == [] and report["partial_write"] is False
+    assert any("cards.json(기존 파일)" in e for e in report["errors"])
+    # 바뀌지 않을 기존 cards.json 이 깨져 있으면 새 캘린더도 쓰지 않는다 — 기존 파일 그대로
+    assert (out / "calendar.json").read_text(encoding="utf8") == old_calendar
+    assert "broken" in (out / "cards.json").read_text(encoding="utf8")
+
+
+def test_partial_write_on_disk_failure_is_reported(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    real_write = snapshots._write
+
+    def flaky(path, data):
+        if path.name == "cards.json":
+            raise OSError("disk full")
+        return real_write(path, data)
+
+    monkeypatch.setattr(snapshots, "_write", flaky)
+    report = snapshots.build_snapshots(RAW_EXAMPLES, out, now=NOW, limit_tokens=100000, limit_usd="1")
+    assert report["ok"] is False and report["partial_write"] is True
+    assert report["built"] == ["calendar.json"]
+    assert any("disk full" in e and "파일 단위 원자성만 보장" in e and "calendar.json" in e for e in report["errors"])
+    assert "부분 저장" in snapshots.render_report(report)

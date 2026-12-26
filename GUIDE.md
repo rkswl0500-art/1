@@ -75,7 +75,8 @@ GEMINI_API_KEY=...
 ## 7단계 — 자동 시작 등록 / 끄기
 ```powershell
 .\scripts\register.ps1 -Mode Task        # 로그인할 때 자동 시작 등록 (PM2: -Mode PM2)
-Disable-ScheduledTask -TaskName jarvis-daemon                     # 잠시 끄기
+Disable-ScheduledTask -TaskName jarvis-daemon                     # 자동 시작 멈추기
+Stop-ScheduledTask -TaskName jarvis-daemon                        # 지금 실행 중인 데몬 멈추기
 Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false  # 자동 시작 해제
 ```
 시작·종료를 직접 하려면 Windows 작업 스케줄러에서 `jarvis-daemon` 작업을 찾아 사용/사용 안 함을 바꿉니다.

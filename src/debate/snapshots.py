@@ -389,23 +389,43 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
             errors.append(f"{raw_name}: {exc}")
     built: list[str] = []
     files: dict[str, str] = {}
+    validators = {"calendar": validate_calendar, "cards": validate_cards, "budget": validate_budget}
+    # 쓰기 전에 바뀌지 않을 **기존** 스냅샷까지 포함해 최종 상태를 검증한다 —
+    # 기존 파일이 깨져 있으면 하나도 쓰지 않고 기존 파일을 그대로 둔다.
+    if not errors:
+        for name, filename in SNAPSHOT_FILES.items():
+            if name in pending:
+                continue
+            existing = out / filename
+            if not existing.is_file():
+                continue
+            try:
+                validators[name](_read(existing, filename), now=now)
+            except (SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+                errors.append(f"{filename}(기존 파일): {exc} — 쓰지 않고 기존 스냅샷을 그대로 둡니다")
     if not errors:
         try:
             archive.ensure_safe_out(out).mkdir(parents=True, exist_ok=True, mode=0o700)   # 경로 안전을 먼저 확인
         except ValueError as exc:
             errors.append(str(exc))
+    partial = False
     if not errors:
         for name, data in pending.items():
             target = out / SNAPSHOT_FILES[name]
             try:
-                _write(target, data)
+                _write(target, data)                     # 파일 하나는 원자적으로 교체된다
             except (OSError, ValueError) as exc:
-                errors.append(f"{SNAPSHOT_FILES[name]}: {type(exc).__name__}: {exc}")
+                partial = bool(built)
+                msg = f"{SNAPSHOT_FILES[name]}: {type(exc).__name__}: {exc}"
+                if partial:
+                    msg += (f" — 파일 단위 원자성만 보장(묶음 전체는 원자적이지 않음): "
+                            f"이미 새로 쓰인 파일 {', '.join(built)}")
+                errors.append(msg)
                 break
             built.append(SNAPSHOT_FILES[name])
             files[name] = str(target)
     report = {"ok": not errors, "src": str(src), "out": str(out), "built": built, "files": files,
-              "dropped_fields": dropped, "errors": errors, "validation": None}
+              "partial_write": partial, "dropped_fields": dropped, "errors": errors, "validation": None}
     if built:
         validation = validate_snapshots(out, now=now)
         report["validation"] = validation
@@ -422,6 +442,8 @@ def render_report(report: dict) -> str:
     if report.get("built") is not None:
         lines.append(f"- 원본: {report['src']} → 출력: {report['out']}")
         lines.append("- 만든 파일: " + (", ".join(report["built"]) or "없음"))
+        if report.get("partial_write"):
+            lines.append("- ⚠ 부분 저장: 디스크 쓰기 실패로 일부 파일만 갱신됐습니다(파일 단위 원자성만 보장)")
         for name, fields in (report.get("dropped_fields") or {}).items():
             lines.append(f"- 버린 필드({name}): {len(fields)}개" + (f" — {', '.join(fields[:8])}" if fields else ""))
     for err in report.get("errors") or []:

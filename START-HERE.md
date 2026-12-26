@@ -26,7 +26,7 @@ notepad .env                                        # SLACK_BOT_TOKEN · SLACK_C
 - `.env` 값: `SLACK_BOT_TOKEN` · `SLACK_CHANNEL` · `SHEET_ID` · 무료 API 키 1개(`GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY`), `EXECUTION_MODE=cloud`(PC에 Ollama가 없으면), **`JARVIS_ROLE=pc`**. `JARVIS_ROLE` 이 없으면 데몬은 운영 주체를 추측하지 않고 안내하며 멈춥니다 — 대신 `--set-owner-mode pc` 로 먼저 정해도 됩니다.
 - `.env` 는 `.gitignore` 되고 **절대 커밋하지 않습니다**.
 - 문제가 없으면 자동 시작(로그인할 때): `.\scripts\register.ps1 -Mode Task` (PM2를 쓰면 `-Mode PM2`).
-  끄기: `Disable-ScheduledTask -TaskName jarvis-daemon` · 다시 켜기: `Start-ScheduledTask -TaskName jarvis-daemon` · 완전히 빼기: `Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false`.
+  끄는 법: 자동 시작만 멈추기 `Disable-ScheduledTask -TaskName jarvis-daemon` · 지금 실행 중인 데몬 멈추기 `Stop-ScheduledTask -TaskName jarvis-daemon` · 다시 켜기 `Start-ScheduledTask -TaskName jarvis-daemon` · 완전히 빼기 `Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false`.
 
 ## 통합 출근 브리핑(선택) — 60분 전 한 통
 `.env` 에 두 줄을 더하고, 카드·고정비는 로컬 스냅샷으로 넣습니다. (기본 `DIGEST_BRIEFING=0` 은 기존 출근 브리핑 그대로)
