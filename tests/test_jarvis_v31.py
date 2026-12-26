@@ -100,6 +100,10 @@ def test_queue_decide_decisions_and_file_mode(tmp_path):
     assert summary["by_action"]["snooze_alerts"] == {"approved": 0, "rejected": 1}
     queue2 = approval_queue.list_queue(root)
     assert queue2["pending_count"] == 0 and len(queue2["decided"]) == 3
+    # 결정 일지가 단일 진실 원천 — proposals.jsonl 은 다시 쓰지 않는다(이중 쓰기 없음)
+    props_unchanged = [p["status"] for p in json.loads(
+        assistant_router.proposals_path(root).read_text(encoding="utf8"))]
+    assert props_unchanged == ["pending_approval"] * 3
     if os.name != "nt":
         assert stat.S_IMODE(approval_queue.decisions_path(root).stat().st_mode) == 0o600
         assert stat.S_IMODE(assistant_router.proposals_path(root).stat().st_mode) == 0o600
@@ -129,6 +133,7 @@ def test_dry_run_and_corrupt_state_preserved(tmp_path):
     assert res["ok"] and res["dry_run"] is True
     assert assistant_router.proposals_path(root).read_bytes() == before_props
     assert not approval_queue.decisions_path(root).exists()
+    assert not (root / "state" / "decisions.jsonl.lock").exists()      # 드라이런은 잠금 파일도 만들지 않는다
 
     # 결정 저장소 손상 → 원본 보존·중단
     dpath = approval_queue.decisions_path(root)
@@ -163,7 +168,7 @@ def test_dry_run_and_corrupt_state_preserved(tmp_path):
 
 
 def test_approval_cli_end_to_end(tmp_path):
-    root, (brief, snooze, _card) = _make_root(tmp_path)
+    root, (brief, snooze, card) = _make_root(tmp_path)
     env = {k: v for k, v in os.environ.items() if k not in ("DIGEST_SNAPSHOT_DIR", "JARVIS_MEMORY_PATH")}
     env.update({"PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
 
@@ -193,3 +198,72 @@ def test_approval_cli_end_to_end(tmp_path):
     assert run("--proposals", "--remember", "x", "--tag", "fact").returncode == 2
     assert run("--decisions", "--rollback-switches").returncode == 2
     assert run("--approve", "not-an-id").returncode == 2
+    assert run("--approve", brief, "--remember", "a", "--tag", "pref", "--recall", "b").returncode == 2
+    # 거절 결과(JSON 포함)에는 명령이 남지 않는다
+    p = run("--reject", card, "--decision-json")
+    assert p.returncode == 0, p.stdout
+    rej = json.loads(p.stdout)
+    assert rej["decision"]["argv"] is None and rej["prepared_argv"] is None
+    assert rej["proposal"]["command"] is None and rej["proposal"]["argv"] is None
+    p = run("--decisions", "--decision-json")
+    assert p.returncode == 0
+    for d in json.loads(p.stdout)["decisions"]:
+        if d["decision"] == "rejected":
+            assert d["argv"] is None
+
+
+def test_tampered_argv_is_refused_and_rejected_never_stores_command(tmp_path):
+    root, (brief, snooze, _card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    ppath = assistant_router.proposals_path(root)
+    proposals = json.loads(ppath.read_text(encoding="utf8"))
+    for p in proposals:
+        if p["proposal_id"] == brief:
+            p["argv"] = list(p["argv"]) + ["--evil", "x"]              # 변조
+    ppath.write_text(json.dumps(proposals, ensure_ascii=False, indent=1) + "\n", encoding="utf8")
+    before = approval_queue.decisions_path(root)
+    res = approval_queue.decide(root, brief, decision="approved", now=NOW, env=env)
+    assert res["ok"] is False and "명령 검증 실패" in res["error"]
+    assert not before.exists()                                        # 결정 기록 0
+
+    # 카드 갱신은 반드시 argv=None — 변조로 argv 가 붙으면 승인 거부
+    root2, (c_brief, _c_snooze, card) = _make_root(tmp_path / "r2")
+    ppath2 = assistant_router.proposals_path(root2)
+    proposals2 = json.loads(ppath2.read_text(encoding="utf8"))
+    for p in proposals2:
+        if p["proposal_id"] == card:
+            p["argv"] = ["python", "-m", "debate.jarvis", "--update-card"]
+    ppath2.write_text(json.dumps(proposals2, ensure_ascii=False, indent=1) + "\n", encoding="utf8")
+    res2 = approval_queue.decide(root2, card, decision="approved", now=NOW, env=env)
+    assert res2["ok"] is False and "preview" in res2["error"]
+
+    # 정상 거절 — 결정 일지에도 응답에도 argv 가 없다
+    ok_reject = approval_queue.decide(root2, c_brief, decision="rejected", reason="나중에", now=NOW, env=env)
+    assert ok_reject["ok"] and ok_reject["decision"]["argv"] is None and ok_reject["prepared_argv"] is None
+    assert ok_reject["proposal"]["command"] is None and ok_reject["proposal"]["argv"] is None
+
+
+def test_reason_pii_checked_before_truncation_and_denylist_on_read(tmp_path):
+    root, (brief, _snooze, _card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0", "JARVIS_PII_DENYLIST": "비밀별명"}
+    # 200자 절단 뒤에 민감 값이 오도록 — 절단 전 전체 원문을 검사해야 걸린다
+    reason = ("가" * 210) + " " + "010" + "-1234-5678"
+    res = approval_queue.decide(root, brief, decision="rejected", reason=reason, now=NOW, env=env)
+    assert res["ok"] and res["decision"]["reason"] == approval_queue.REDACTED_REASON
+    dpath = approval_queue.decisions_path(root)
+    text = dpath.read_text(encoding="utf8")
+    assert ("010" + "-1234-5678") not in text and len(json.loads(text.splitlines()[0])["reason"]) <= 200
+    # 읽을 때 현재 DENYLIST 적용 — 제목에 금지어가 있는 결정 기록은 거부
+    rec = json.loads(text.splitlines()[0])
+    rec["title"] = "비밀별명 관련 제안"
+    dpath.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root, env)
+    # 기존 결정 기록의 argv 도 허용 목록 검증
+    dpath.write_text(json.dumps({**rec, "title": "정상"}, ensure_ascii=False) + "\n", encoding="utf8")
+    good = approval_queue.load_decisions(root, env)
+    assert len(good) == 1
+    bad = {**good[0], "decision": "approved", "argv": ["rm", "-rf", "/"]}
+    dpath.write_text(json.dumps(bad, ensure_ascii=False) + "\n", encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root, env)

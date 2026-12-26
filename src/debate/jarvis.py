@@ -3036,8 +3036,8 @@ def main():
     if sum(_dec_main) == 1:
         _dec_own = {"--proposals", "--approve", "--reject", "--decisions"}
         _conflicts = [c for c in _other_action_flags(args) if c not in _dec_own]
-        if _chat_cmd or sum(_mem_main) == 1:
-            _conflicts.append("--chat/기억 명령")
+        if _chat_cmd or any(_mem_main) or _mem_aux or args.situational_brief:
+            _conflicts.append("--chat/기억/상황 명령")
         if _conflicts:
             print(f"승인 명령 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
             raise SystemExit(2)

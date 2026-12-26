@@ -43,6 +43,56 @@ class ApprovalError(Exception):
     """승인 대기함·결정 저장소 오류 — 원본을 보존하고 중단한다(값은 메시지에 넣지 않는다)."""
 
 
+_BRIEF_FLAGS = {"--digest-calendar", "--digest-cards", "--digest-budget"}
+_SNOOZE_NOTE_RE = re.compile(r"^알림 일시중지 ([0-9]{1,4})분$")
+_BASE = ["python", "-m", "debate.jarvis"]
+
+
+def _valid_iso_arg(value: str) -> bool:
+    return isinstance(value, str) and memory_store._parse_iso(value) is not None
+
+
+def _safe_arg(value) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 500 and not any(ord(c) < 32 for c in value)
+
+
+def validated_argv(action: str, argv, env: dict | None = None) -> list[str] | None:
+    """행동별 허용 목록으로 argv 를 검증한다 — 통과 못 하면 ApprovalError(변조 의심, 출력·기록 금지)."""
+    if argv is None:
+        return None
+    if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+        raise ApprovalError("제안 명령 형식이 올바르지 않습니다 — 승인할 수 없습니다")
+    if action == "card_update":
+        raise ApprovalError("카드 갱신 제안은 확인용(preview)이라 실행 명령을 가질 수 없습니다")
+    if action == "briefing_preview":
+        if argv[:6] != _BASE + ["--digest", "--dry-run", "--digest-now"] or len(argv) < 7 \
+                or not _valid_iso_arg(argv[6]):
+            raise ApprovalError("브리핑 미리보기 명령이 허용 목록과 달라 승인할 수 없습니다")
+        rest = argv[7:]
+        if len(rest) % 2:
+            raise ApprovalError("브리핑 미리보기 명령 인자가 짝이 맞지 않습니다")
+        for flag, path in zip(rest[::2], rest[1::2]):
+            if flag not in _BRIEF_FLAGS or not _safe_arg(path):
+                raise ApprovalError("브리핑 미리보기 명령에 허용되지 않은 인자가 있습니다")
+    elif action == "snooze_alerts":
+        ok = (len(argv) == 11 and argv[:4] == _BASE + ["--remember"] and argv[5:7] == ["--tag", "shift"]
+              and argv[7] == "--ttl-hours" and argv[9] == "--memory-now")
+        if not ok or not _SNOOZE_NOTE_RE.fullmatch(argv[4] or "") or not _valid_iso_arg(argv[10]):
+            raise ApprovalError("일시중지 명령이 허용 목록과 달라 승인할 수 없습니다")
+        m = _SNOOZE_NOTE_RE.fullmatch(argv[4])
+        try:
+            ttl = float(argv[8])
+        except ValueError:
+            raise ApprovalError("일시중지 TTL 형식이 올바르지 않습니다") from None
+        if not (1 <= int(m.group(1)) <= 1440) or not (0 < ttl <= 24):
+            raise ApprovalError("일시중지 시간·TTL 범위가 올바르지 않습니다")
+    else:
+        raise ApprovalError("이 행동은 실행 명령을 가질 수 없습니다")
+    if memory_store.sensitive_kinds(json.dumps(argv, ensure_ascii=False), env):
+        raise ApprovalError("명령에 민감한 값이 있어 승인할 수 없습니다")
+    return [str(a) for a in argv]
+
+
 def _kst(now: datetime | None) -> datetime:
     now = now or datetime.now(KST)
     if now.tzinfo is None:
@@ -71,7 +121,7 @@ def _lock_for(path: Path) -> FileLock:
     return FileLock(str(path.with_name(path.name + ".lock")), timeout=LOCK_TIMEOUT_S)
 
 
-def _validate_decision(rec, lineno: int) -> dict:
+def _validate_decision(rec, lineno: int, env: dict | None = None) -> dict:
     if not isinstance(rec, dict):
         raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 객체가 아닙니다 — 원본을 보존하고 중단합니다")
     if set(rec) != set(DECISION_KEYS):
@@ -84,17 +134,26 @@ def _validate_decision(rec, lineno: int) -> dict:
         raise ApprovalError(f"결정 저장소 {lineno}번째 줄: decision 값 오류 — 원본을 보존하고 중단합니다")
     if not isinstance(rec["reason"], str) or len(rec["reason"]) > MAX_REASON_CHARS:
         raise ApprovalError(f"결정 저장소 {lineno}번째 줄: reason 형식 오류 — 원본을 보존하고 중단합니다")
-    if memory_store.sensitive_kinds(rec["reason"], {}) or memory_store.sensitive_kinds(str(rec.get("title") or ""), {}):
-        raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 민감 값 검사 실패 — 원본을 보존하고 중단합니다")
+    if not isinstance(rec["title"], str) or not isinstance(rec["action"], str):
+        raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 필드 형식 오류 — 원본을 보존하고 중단합니다")
     if not isinstance(rec["decided_at"], str) or memory_store._parse_iso(rec["decided_at"]) is None:
         raise ApprovalError(f"결정 저장소 {lineno}번째 줄: decided_at 형식 오류 — 원본을 보존하고 중단합니다")
-    if rec["argv"] is not None and (not isinstance(rec["argv"], list) or not all(isinstance(a, str) for a in rec["argv"])):
-        raise ApprovalError(f"결정 저장소 {lineno}번째 줄: argv 형식 오류 — 원본을 보존하고 중단합니다")
+    # 출력 대상 필드 전체(제목·사유·명령)를 현재 DENYLIST 포함 정책으로 검사
+    if memory_store.sensitive_kinds(json.dumps(
+            [rec["title"], rec["reason"], rec["action"], rec["argv"]], ensure_ascii=False), env):
+        raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 민감 값 검사 실패 — 원본을 보존하고 중단합니다")
+    if rec["argv"] is not None:
+        if rec["decision"] != "approved":
+            raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 거절 기록에 명령이 남아 있습니다 — 중단합니다")
+        try:
+            validated_argv(rec["action"], rec["argv"], env)
+        except ApprovalError:
+            raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 허용 목록을 통과하지 못한 명령 — 중단합니다") from None
     return rec
 
 
-def load_decisions(root: Path | str) -> list[dict]:
-    """결정 일지 엄격 읽기 — 없으면 [], 손상·스키마 오류는 ApprovalError(원본 보존)."""
+def load_decisions(root: Path | str, env: dict | None = None) -> list[dict]:
+    """결정 일지 엄격 읽기 — 없으면 [], 손상·스키마·PII·허용목록 위반은 ApprovalError(원본 보존)."""
     path = decisions_path(root)
     _check_state_path(path)
     if not path.exists():
@@ -112,7 +171,7 @@ def load_decisions(root: Path | str) -> list[dict]:
             rec = json.loads(line)
         except ValueError:
             raise ApprovalError(f"결정 저장소 {lineno}번째 줄: JSON 손상 — 원본을 보존하고 중단합니다") from None
-        _validate_decision(rec, lineno)
+        _validate_decision(rec, lineno, env)
         if rec["decision_id"] in seen:
             raise ApprovalError(f"결정 저장소 {lineno}번째 줄: 중복 decision_id — 원본을 보존하고 중단합니다")
         seen.add(rec["decision_id"])
@@ -134,14 +193,12 @@ def _save_proposals(root: Path | str, proposals: list[dict]) -> None:
 
 
 def _clean_reason(reason: str | None, env: dict | None) -> str:
-    text = re.sub(r"\s+", " ", str(reason or "").strip())
-    if not text:
+    full = re.sub(r"\s+", " ", str(reason or "").strip())
+    if not full:
         return ""
-    if len(text) > MAX_REASON_CHARS:
-        text = text[:MAX_REASON_CHARS]
-    if memory_store.sensitive_kinds(text, env):
+    if memory_store.sensitive_kinds(full, env):        # **절단 전 전체 원문**을 먼저 검사
         return REDACTED_REASON
-    return text
+    return full[:MAX_REASON_CHARS]
 
 
 def summarize_decisions(records: list[dict]) -> dict:
@@ -155,17 +212,39 @@ def summarize_decisions(records: list[dict]) -> dict:
             "rejected": sum(1 for r in records if r.get("decision") == "rejected")}
 
 
-def list_queue(root: Path | str) -> dict:
-    """승인 대기함 — 제안 목록과 상태별 건수(읽기 전용 · 엄격 로드)."""
+def _proposal_fields_ok(p: dict, env: dict | None) -> bool:
+    shown = {k: p.get(k) for k in ("proposal_id", "action", "title", "impact", "command", "argv", "status")}
+    return not memory_store.sensitive_kinds(json.dumps(shown, ensure_ascii=False), env)
+
+
+def list_queue(root: Path | str, env: dict | None = None) -> dict:
+    """승인 대기함 — 결정 일지(단일 진실 원천)로 상태를 정한다 · 출력 필드 PII 검사 · 읽기 전용."""
     proposals = assistant_router.load_proposals(root)
-    pending = [p for p in proposals if p.get("status") == "pending_approval"]
-    decided = [p for p in proposals if p.get("status") != "pending_approval"]
+    decisions = load_decisions(root, env)
+    by_proposal = {d["proposal_id"]: d for d in decisions}
+    pending, decided = [], []
+    for p in proposals:
+        if not _proposal_fields_ok(p, env):
+            raise ApprovalError("제안에 민감한 값이 있어 표시할 수 없습니다 — 원본을 보존하고 중단합니다")
+        d = by_proposal.get(p.get("proposal_id"))
+        if d is None and p.get("status") == "pending_approval":
+            pending.append(p)
+        else:
+            q = dict(p)
+            q["status"] = d["decision"] if d else "already_decided"
+            q["decision_id"] = d["decision_id"] if d else None
+            decided.append(q)
     return {"pending": pending, "decided": decided, "pending_count": len(pending), "total": len(proposals)}
 
 
 def decide(root: Path | str, proposal_id: str, *, decision: str, reason: str | None = None,
            now: datetime | None = None, env: dict | None = None, dry_run: bool = False) -> dict:
-    """제안 하나를 승인/거절하고 결정 일지에 남긴다. **실행하지 않는다** — 준비된 argv 를 돌려줄 뿐."""
+    """제안 하나를 승인/거절하고 결정 일지에 남긴다. **실행하지 않는다** — 검증된 argv 를 돌려줄 뿐.
+
+    - 결정 일지(state/decisions.jsonl)가 **단일 진실 원천** — 제안 파일은 다시 쓰지 않는다(이중 쓰기 없음).
+    - v28 제안 생성과 같은 공통 잠금(state/proposals.jsonl.lock)을 써서 신규 제안 유실을 막는다.
+    - dry_run 이면 잠금 파일·폴더·파일을 하나도 만들지 않는다.
+    """
     now = _kst(now)
     if decision not in ("approved", "rejected"):
         raise ApprovalError("결정 값이 올바르지 않습니다")
@@ -173,16 +252,28 @@ def decide(root: Path | str, proposal_id: str, *, decision: str, reason: str | N
         return {"ok": False, "error": "제안 ID 형식이 올바르지 않습니다 (prop-xxxxxxxx)"}
     _check_state_path(decisions_path(root))
     _check_state_path(assistant_router.proposals_path(root))
-    with _lock_for(decisions_path(root)):
+    lock_path = assistant_router.proposals_path(root)            # v28 과 같은 잠금 파일
+    lock = None if dry_run else _lock_for(lock_path)
+    if lock is not None:
+        lock.acquire()
+    try:
         proposals = assistant_router.load_proposals(root)          # 손상이면 여기서 중단
-        decisions = load_decisions(root)                           # 손상이면 여기서 중단
+        decisions = load_decisions(root, env)                      # 손상이면 여기서 중단
         hit = next((p for p in proposals if p.get("proposal_id") == proposal_id), None)
         if hit is None:
             return {"ok": False, "error": f"제안 {proposal_id} 을(를) 찾지 못했습니다"}
-        if hit.get("status") != "pending_approval":
-            return {"ok": False, "error": f"제안 {proposal_id} 은(는) 이미 결정됐습니다 ({hit.get('status')})"}
-        if any(d.get("proposal_id") == proposal_id for d in decisions):
-            return {"ok": False, "error": f"제안 {proposal_id} 에 대한 결정이 이미 일지에 있습니다"}
+        if not _proposal_fields_ok(hit, env):
+            return {"ok": False, "error": "제안에 민감한 값이 있어 결정할 수 없습니다 — 상태 저장소를 확인하세요"}
+        if any(d.get("proposal_id") == proposal_id for d in decisions) or hit.get("status") != "pending_approval":
+            current = next((d["decision"] for d in decisions if d.get("proposal_id") == proposal_id), None)
+            return {"ok": False, "error": f"제안 {proposal_id} 은(는) 이미 결정됐습니다 ({current or hit.get('status')})"}
+        # 승인 시에만, 행동별 허용 목록을 통과한 명령만 준비한다 — 변조됐으면 승인 거부
+        prepared: list[str] | None = None
+        if decision == "approved":
+            try:
+                prepared = validated_argv(str(hit.get("action")), hit.get("argv"), env)
+            except ApprovalError as exc:
+                return {"ok": False, "error": f"명령 검증 실패 — {exc}"}
         existing_ids = {d["decision_id"] for d in decisions}
         dec_id = "dec-" + secrets.token_hex(4)
         while dec_id in existing_ids:
@@ -191,20 +282,24 @@ def decide(root: Path | str, proposal_id: str, *, decision: str, reason: str | N
             "decision_id": dec_id, "proposal_id": proposal_id, "action": str(hit.get("action")),
             "title": str(hit.get("title")), "decision": decision,
             "reason": _clean_reason(reason, env), "decided_at": _iso(now),
-            "argv": hit.get("argv") if isinstance(hit.get("argv"), list) else None,
+            "argv": prepared if decision == "approved" else None,   # 거절 기록에는 명령을 남기지 않는다
             "status_after": decision,
         }
-        updated = [dict(p) for p in proposals]
-        for p in updated:
-            if p.get("proposal_id") == proposal_id:
-                p["status"] = decision
-                p["decided_at"] = _iso(now)
-                p["decision_id"] = dec_id
         if not dry_run:
             _save_decisions(root, decisions + [record])
-            _save_proposals(root, updated)
-        return {"ok": True, "decision": record, "proposal": next(p for p in updated if p["proposal_id"] == proposal_id),
-                "prepared_argv": record["argv"], "executed": False, "dry_run": bool(dry_run)}
+        shown = dict(hit)
+        shown["status"] = decision
+        shown["decided_at"] = _iso(now)
+        shown["decision_id"] = dec_id
+        if decision == "rejected":                                   # 거절 응답에는 실행 명령을 싣지 않는다
+            shown["command"] = None
+            shown["argv"] = None
+        return {"ok": True, "decision": dict(record), "proposal": shown,
+                "prepared_argv": (prepared if decision == "approved" else None),
+                "executed": False, "dry_run": bool(dry_run)}
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -255,7 +350,7 @@ def cli(args, *, root: Path | str | None = None, env: dict | None = None) -> int
     try:
         now = _parse_now(getattr(args, "decision_now", None))
         if getattr(args, "approval_proposals", False):
-            queue = list_queue(root)
+            queue = list_queue(root, env)
             if as_json:
                 print(json.dumps({"pending_count": queue["pending_count"], "total": queue["total"],
                                   "pending": [{k: p.get(k) for k in ("proposal_id", "action", "title", "status",
@@ -265,7 +360,7 @@ def cli(args, *, root: Path | str | None = None, env: dict | None = None) -> int
                 print(render_queue(queue))
             return 0
         if args.decisions:
-            records = load_decisions(root)
+            records = load_decisions(root, env)
             if as_json:
                 print(json.dumps({"summary": summarize_decisions(records), "decisions": records},
                                  ensure_ascii=False))
