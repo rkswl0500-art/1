@@ -107,7 +107,7 @@ DEFAULT_WATCH_KEYWORDS = (
 )
 DEFAULT_ASSET_SYMBOLS = ("SOX", "GOLD")
 
-PARTIAL_KEYS = ("sources", "fallback_items")
+PARTIAL_KEYS = ("sources", "fallback_items", "dropped_sources")
 RECORD_KEYS = (
     "id", "category", "label", "value", "unit", "direction", "threshold", "level", "severity",
     "delta", "delta_pct", "title", "url", "source", "published_at", "observed_at",
@@ -821,6 +821,20 @@ def spread_warning(rec: dict, *, env=None, denylist=None) -> str | None:
         return (f"ℹ {rec.get('label')} 오래된 출처 {len(stale)}곳{shown}은 값 비교에서 제외 — "
                 f"신선한 출처 {spread.get('sources')}곳만 범위 계산")
     return None
+
+
+def partial_warning(partial: dict) -> str:
+    """v23 — 부분 갱신 한 줄(복구 못 한 출처도 정직하게)."""
+    sources = partial.get("sources") or []
+    fb = int(partial.get("fallback_items") or 0)
+    dropped = partial.get("dropped_sources") or []
+    if fb and not dropped:
+        return f"시그널 부분 갱신 — 실패한 출처 {len(sources)}곳은 직전 신선 데이터 {fb}건으로 유지 (값이 다소 오래될 수 있음)"
+    if fb and dropped:
+        return (f"시그널 부분 갱신 — 실패한 출처 {len(sources)}곳 중 {fb}건은 직전 신선 데이터로 유지, "
+                f"복구 불가 {len(dropped)}곳은 이번 브리핑에서 빠졌습니다")
+    return (f"시그널 부분 갱신 — 실패한 출처 {len(dropped)}곳은 신선한 직전 데이터가 없어 "
+            "이번 브리핑에서 빠졌습니다")
 
 
 def collect_payloads(payloads, *, now: datetime | None = None, env=None, previous=None,
@@ -1758,17 +1772,25 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
     warnings: list[str] = []
     partial = data.get("partial")
     if partial is not None:
-        if not isinstance(partial, dict) or set(partial) != set(PARTIAL_KEYS):
-            raise SignalError("signals.partial: sources·fallback_items 만 있어야 합니다")
+        if (not isinstance(partial, dict) or not {"sources", "fallback_items"} <= set(partial)
+                or not set(partial) <= set(PARTIAL_KEYS)):
+            raise SignalError("signals.partial: sources·fallback_items·dropped_sources 만 있어야 합니다")
         p_sources = partial["sources"]
         if (not isinstance(p_sources, list) or not 1 <= len(p_sources) <= MAX_ITEMS
                 or any(not isinstance(x, str) or not x.strip() or len(x) > MAX_SOURCE for x in p_sources)
                 or len(set(p_sources)) != len(p_sources)):
             raise SignalError("signals.partial.sources: 출처 이름 목록(중복 없음)이 필요합니다")
         fb = partial["fallback_items"]
-        if isinstance(fb, bool) or not isinstance(fb, int) or not 1 <= fb <= MAX_ITEMS * 4:
-            raise SignalError("signals.partial.fallback_items: 1 이상의 정수가 필요합니다")
-        warnings.append(f"시그널 부분 갱신 — 실패한 출처 {len(p_sources)}곳은 직전 신선 데이터 {fb}건을 유지")
+        if isinstance(fb, bool) or not isinstance(fb, int) or not 0 <= fb <= MAX_ITEMS * 4:
+            raise SignalError("signals.partial.fallback_items: 0 이상의 정수가 필요합니다")
+        dropped = partial.get("dropped_sources", [])
+        if (not isinstance(dropped, list) or len(dropped) > MAX_ITEMS
+                or any(not isinstance(x, str) or not x.strip() or len(x) > MAX_SOURCE for x in dropped)
+                or len(set(dropped)) != len(dropped) or not set(dropped) <= set(p_sources)):
+            raise SignalError("signals.partial.dropped_sources: sources 의 부분집합(중복 없음)이어야 합니다")
+        if fb == 0 and not dropped:
+            raise SignalError("signals.partial: 복구 건수 0 이면 dropped_sources 가 있어야 합니다")
+        warnings.append(partial_warning(partial))
     if stale:
         warnings.append(f"시그널 스냅샷에 오래된 항목 {stale}건이 있습니다 — 쓰지 마세요(다시 수집)")
     if future:
