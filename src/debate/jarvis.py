@@ -772,14 +772,19 @@ class Daemon:
                 finally:
                     if rows:
                         job["log"] = report(rows)
+                        # 회차 식별자 — 호출마다 고유한 call_id 목록(모델·토큰·비용이 같아 본문이 같아도 다른 회차를 구분)
+                        job["log_ids"] = [str(r.get("call_id") or "") for r in rows]
                     self.save()
                     await self.alert()
         if job.get("log"):
             # [TOKEN-LOG] 는 같은 작업이 다음 틱에 다시 돌면 내용이 달라진다(실패 추정 청구 → 폴백 호출 기록).
-            # 같은 키(ts:log)를 다른 본문에 쓰면 메시지 ID 가 겹춘다 → 조각 내용 해시를 키에 붙여 회차를 나눈다.
-            log_tag = hashlib.sha256(job["log"].encode()).hexdigest()[:8]
+            # 같은 키(ts:log)를 다른 회차에 쓰면 메시지 ID 가 겹친다 → 그 회차의 call_id 목록으로 키를 나눈다.
+            ids = [i for i in (job.get("log_ids") or []) if i]
+            tag_src = "|".join(ids) if ids else job["log"]
+            log_tag = hashlib.sha256(tag_src.encode()).hexdigest()[:8]
             await self.post(self.channel, job["log"], thread_ts=job["thread"], key=f"{ts}:log:{log_tag}")
             del job["log"]
+            job.pop("log_ids", None)
             self.save()
         if "body" not in job:
             return
@@ -1117,9 +1122,12 @@ class Daemon:
                 while s["filter_logs"]:
                     chunk = s["filter_logs"][:25]
                     body = report(chunk)
-                    # 같은 커서에서 나뉘어 나가는 [TOKEN-LOG] 조각마다 다른 메시지 ID — 조각 내용 해시를 키에 붙인다
-                    # (같은 키를 다른 본문에 재사용하면 Slack 이 같은 client_msg_id 로 보고 두 번째를 중복으로 버린다)
-                    chunk_tag = hashlib.sha256(body.encode()).hexdigest()[:8]
+                    # 같은 커서에서 나뉘어 나가는 [TOKEN-LOG] 조각마다 다른 메시지 ID — 그 조각 호출들의 call_id 로 회차를 구분한다
+                    # (본문 해시만 쓰면 모델·토큰·비용이 같은 다른 호출과 겹칠 수 있다)
+                    ids = [str(r.get("call_id") or "") for r in chunk if isinstance(r, dict)]
+                    ids = [i for i in ids if i]
+                    tag_src = "|".join(ids) if ids else json.dumps(chunk, ensure_ascii=False, sort_keys=True, default=str)
+                    chunk_tag = hashlib.sha256(tag_src.encode()).hexdigest()[:8]
                     await self.post(self.channel, body, key=f"filter-logs:{s['cursors'].get('slack', '0')}:{chunk_tag}")
                     del s["filter_logs"][:25]
                     self.save()
@@ -1476,7 +1484,10 @@ async def replay_week_cli(args):
     """v16 7일(168시간) 3교대 카오스 & 풀스택 리플레이 — 실제 Daemon.tick 경로 · 외부 요청 0."""
     from . import replay_week
 
-    report = await replay_week.run_replay_week(Path(args.out) if args.out else None)
+    try:
+        report = await replay_week.run_replay_week(Path(args.out) if args.out else None)
+    except ValueError as exc:
+        raise SystemExit(f"--replay-week 출력 경로 오류: {exc}") from None
     print(replay_week.render_markdown(report))
     print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
     if not report["result"]["ok"]:

@@ -7,7 +7,7 @@
 
 포함 사건
   ① Slack 503 장애(화 07:00~07:30) → 통합 브리핑이 폴백 큐에 보관 → 복구 뒤 같은 메시지 ID 로 1건 전달
-  ② 게시 응답 유실(ambiguous · 수 10:00) → 재시작 → 채널 이력 대조로 재전송 없이 delivered
+  ② 게시 응답 유실(ambiguous · 수 10:00) → 재시작 → 채널 이력 대조로 재전송 없이 그 항목 자체가 delivered
   ③ 제공자 429 폭풍(수 13:00) → 회로 차단기 열림 → 다음 틱 gemini-free 폴백으로 토론 완료
   ④ 깨진 state/processed.json → .bak 복구 → hold(아무것도 게시·원장 쓰기 없음) → 운영자 해제 → 정상 재개
   ⑤ 중복 웹훅(같은 ts 를 두 번 수신) → 한 번만 처리(중복 게시 0)
@@ -16,19 +16,22 @@
   ⑧ 일요일 21:00 주간 브리핑 1회(blocks + 평문) — 다시 틱해도 중복 0
   ⑨ 나이트 08:00 로깅 → 실제 20:00~익일 08:00 보정(목 19:00 출근 브리핑, 07:00 에는 없음)
 
-엄격 판정: 외부 요청 시도 0 · 중복 게시 0 · 알림 유실 0 · 예상 밖 예외 0 — 하나라도 있으면 FAIL.
+엄격 판정(모두 실측): 외부 HTTP 차단 횟수 0 · 유료 호출 0(사용 로그 USD 합계 0) · 원장 호출 0 ·
+중복 게시 0 · 알림 유실 0 · 예상 밖 예외 0 — 하나라도 있으면 FAIL.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import shutil
-from datetime import datetime, timedelta
+import secrets
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
-from .jarvis import Daemon, Demo
+from . import archive
+from .jarvis import Daemon
 from .provider import FakeBehavior, FakeProvider, RateLimitError
 from .watchers.calendar import KST
 
@@ -39,7 +42,6 @@ TICKS = int(7 * 24 * 60 / STEP_MIN)                               # 672
 DAILY_TOKENS = 500000
 CARD_NAME = "예시카드A"
 CARD_DEADLINE = "2026-12-31"
-BUDGET_MODEL = "gemini-free/gemini-3.6-flash"
 WEEKLY_KEY = "weekly:2027-01-03"
 BRIEFING_KEYS = ("briefing:2026-12-28:데이", "briefing:2026-12-29:데이",
                  "briefing:2026-12-31:나이트", "briefing:2027-01-02:데이")
@@ -64,8 +66,21 @@ class WeekClock:
         return self.now
 
 
+class LedgerSpy:
+    """원장(Google 시트) 스텁 — sync 호출 횟수만 센다(실제 쓰기 0)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def sync(self, channel, job):
+        self.calls += 1
+
+
 class WeekWeb:
-    """인메모리 Slack. fail=503, timeout=응답 유실(게시는 됨), history_fail=이력 조회 불가."""
+    """인메모리 Slack. fail=503, timeout=응답 유실(게시는 됨), history_fail=이력 조회 불가(notifier 대조만).
+
+    ts 는 **가상 시계의 epoch 기반** — notifier 의 이력 대조(`oldest=실패 시각`)가 실제로 찾을 수 있는 형식이어야 한다.
+    """
 
     def __init__(self, clock: WeekClock):
         self.clock = clock
@@ -75,7 +90,7 @@ class WeekWeb:
         self.fail = False
         self.timeout = False
         self.history_fail = False
-        self._n = 5000
+        self._n = 0
 
     def say(self, when: datetime, text: str, user: str = "U1", ts: str | None = None,
             thread_ts: str | None = None) -> str:
@@ -102,7 +117,8 @@ class WeekWeb:
         if self.fail:
             raise RuntimeError("Slack 503 service unavailable")
         self._n += 1
-        ts = f"{self._n}.000100"
+        # epoch 기반 ts (+1ms 씩) — 이력 대조의 oldest(실패 시각 epoch)보다 크거나 같아야 찾힌다
+        ts = f"{self.clock.now.timestamp() + self._n * 0.001:.6f}"
         rec = {"ts": ts, "channel": channel, "text": text, "thread_ts": thread_ts,
                "client_msg_id": client_msg_id, "metadata": metadata, "blocks": blocks,
                "at": self.clock.now.isoformat()}
@@ -198,17 +214,58 @@ def _env() -> dict:
     }
 
 
-def _fresh(path: Path) -> Path:
-    if path.exists():
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def _new_state_root(report_dir: Path) -> Path:
+    """실행마다 **새** 작업 폴더를 만든다 — 기존 폴더·사용자 파일은 절대 지우지 않는다."""
+    for _ in range(50):
+        candidate = report_dir / f"state-root-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+        if not candidate.exists():
+            candidate.mkdir(parents=True)
+            return candidate
+    raise RuntimeError("state-root 폴더 이름을 만들지 못했습니다")
 
 
 def _sync_cards(root: Path, when: datetime, *, spend: int = 412000) -> None:
     snap = root / "state" / "snapshots"
     snap.mkdir(parents=True, exist_ok=True)
     (snap / "cards.json").write_text(json.dumps(_cards(when, spend=spend), ensure_ascii=False), encoding="utf8")
+
+
+def _usage_path(root: Path) -> Path:
+    return root / "logs" / "token_usage.jsonl"
+
+
+def _usage_line_count(root: Path) -> int:
+    path = _usage_path(root)
+    if not path.is_file():
+        return 0
+    return sum(1 for line in path.read_text(encoding="utf8").splitlines() if line.strip())
+
+
+def _retime_usage_rows(root: Path, when: datetime, before_count: int) -> int:
+    """이번 틱에 새로 쓰인 사용 로그 행의 `at` 을 가상 시계 시각으로 맞춘다.
+
+    Budget.reserve() 는 실제 벽시계(now)로 `at` 을 적는다 — 그대로 두면 주간 브리핑의 '지난 7일' 집계가
+    리플레이 기간 밖으로 빠진다. 로그 내용(모델·토큰·비용·call_id)은 그대로, 시각만 가상 시계로 옮긴다.
+    """
+    path = _usage_path(root)
+    if not path.is_file():
+        return 0
+    lines = [line for line in path.read_text(encoding="utf8").splitlines() if line.strip()]
+    if len(lines) <= before_count:
+        return 0
+    changed = 0
+    for i in range(before_count, len(lines)):
+        try:
+            row = json.loads(lines[i])
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        row["at"] = when.astimezone(timezone.utc).isoformat()
+        lines[i] = json.dumps(row, ensure_ascii=False)
+        changed += 1
+    path.write_text("\n".join(lines) + "\n", encoding="utf8")
+    return changed
 
 
 def _charge_to(app: Daemon, when: datetime, target_tokens: int) -> int:
@@ -227,6 +284,21 @@ def _charge_to(app: Daemon, when: datetime, target_tokens: int) -> int:
     return delta
 
 
+def _usage_summary(root: Path) -> dict:
+    rows = []
+    path = _usage_path(root)
+    if path.is_file():
+        for line in path.read_text(encoding="utf8").splitlines():
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    paid = [r for r in rows if isinstance(r, dict) and Decimal(str(r.get("usd") or "0")) > 0]
+    usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows if isinstance(r, dict)), Decimal(0))
+    return {"rows": len(rows), "paid_rows": len(paid), "usd": str(usd)}
+
+
 def _post_key(rec: dict) -> str:
     meta = rec.get("metadata") or {}
     payload = meta.get("event_payload") or {}
@@ -237,17 +309,43 @@ def _texts(posts: list[dict], needle: str) -> list[dict]:
     return [p for p in posts if needle in (p.get("text") or "")]
 
 
-def _is_duplicate_key_post(rec: dict) -> bool:
+def _key_id(key: str) -> str:
+    return hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12]
+
+
+def _has_key_id(rec: dict) -> bool:
     return bool((rec.get("metadata") or {}).get("event_payload", {}).get("id") or rec.get("client_msg_id"))
 
 
 # ── 본편 ─────────────────────────────────────────────────────────────────────
 async def run_replay_week(out_dir: Path | str | None = None) -> dict:
+    """외부 HTTP 를 차단한 채 168시간 리플레이를 돌린다 — 차단 횟수를 실측해 리포트에 싣는다."""
+    import httpx
+
+    net = {"blocked": 0}
+    original_send = httpx.AsyncClient.send
+
+    async def blocked_send(self, request, *args, **kwargs):
+        net["blocked"] += 1
+        raise RuntimeError(f"external network call blocked in replay-week: {request.method} {request.url}")
+
+    httpx.AsyncClient.send = blocked_send
+    try:
+        return await _run_week(out_dir, net)
+    finally:
+        httpx.AsyncClient.send = original_send
+
+
+async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C901 - 주간 카오스 시나리오 한 곳에
     out = Path(out_dir) if out_dir is not None else Path("reports") / f"replay-week-{WEEK_END:%Y-%m-%d}"
-    root = _fresh(out / "state-root")
+    out.mkdir(parents=True, exist_ok=True)
+    archive.ensure_safe_out(out)                      # Git 저장소 안이면 무시된 경로에만(실데이터 리포트 보호)
+    root = _new_state_root(out)                       # 실행마다 새 폴더 — 기존 폴더·파일 삭제 없음
+
     clock = WeekClock(WEEK_START)
     web = WeekWeb(clock)
     cal = WeekCalendar(_week_calendar_rows())
+    ledger = LedgerSpy()
     storm = {"calls": 0, "active": False}
 
     def factory(slot):
@@ -257,21 +355,23 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
 
     env = _env()
     _sync_cards(root, WEEK_START)
-    app = Daemon(root, web, Demo(), env, False, calendar_source=cal, provider_factory=factory, clock=clock)
+    app = Daemon(root, web, ledger, env, False, calendar_source=cal, provider_factory=factory, clock=clock)
 
     unexpected_errors: list[dict] = []
     expected_errors: list[dict] = []
     budget_mon: dict = {}
     budget_tue: dict = {}
-    events: dict[str, dict] = {}
-    agenda_ts: dict[str, str] = {}
+    amb_ctx: dict = {}
+    storm_ctx: dict = {}
     hold_ctx: dict = {}
+    agenda_ts: dict[str, str] = {}
+    real_now = datetime.now().astimezone()
 
     def _new_app() -> Daemon:
-        return Daemon(root, web, Demo(), env, False, calendar_source=cal, provider_factory=factory, clock=clock)
+        return Daemon(root, web, ledger, env, False, calendar_source=cal, provider_factory=factory, clock=clock)
 
     # 스크립트 — 시각별 사건
-    def script(now: datetime):                        # noqa: C901 - 주간 시나리오 한 곳에
+    def script(now: datetime):
         nonlocal app
         # 매일 06:30 PC 스냅샷 동기화(카드 스냅샷 신선도 유지)
         if now.hour == 6 and now.minute == 30:
@@ -280,7 +380,6 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
         # 화 07:00~07:30 Slack 503 장애 → 07:45 복구
         if now == at(1, 7, 0):
             web.fail = True
-            events["outage_started_at"] = now.isoformat()
         if now == at(1, 7, 45):
             web.fail = False
         # 수 10:00 게시 응답 유실(ambiguous) — 예산 50% 경고 → 10:15 재시작 후 이력 대조
@@ -308,13 +407,14 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
         # 금 06:00 processed.json 손상(.bak 살아 있음) → 재시작 → hold → 06:30 운영자 해제
         if now == at(4, 6, 0):
             hold_ctx["posts_before"] = len(web.posts)
-            hold_ctx["bad_text"] = "{broken json"
-            (root / "state" / "processed.json").write_text(hold_ctx["bad_text"], encoding="utf8")
+            hold_ctx["ledger_before"] = ledger.calls
+            (root / "state" / "processed.json").write_text("{broken json", encoding="utf8")
             app = _new_app()
             hold_ctx["recovered"] = bool(app.recovered)
             hold_ctx["hold"] = app.state.get("hold")
         if now == at(4, 6, 30):
             hold_ctx["posts_during_hold"] = len(web.posts) - hold_ctx["posts_before"]
+            hold_ctx["ledger_during_hold"] = ledger.calls - hold_ctx["ledger_before"]
             app.state["hold"] = None
             app.save()
             hold_ctx["cleared"] = True
@@ -322,6 +422,7 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
     for step in range(TICKS):
         now = WEEK_START + timedelta(minutes=step * STEP_MIN)
         clock.now = now
+        rows_before = _usage_line_count(root)
         script(now)
         try:
             await app.tick()
@@ -329,18 +430,35 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
             msg = str(exc)
             if msg.startswith("hold:"):
                 expected_errors.append({"at": now.isoformat(), "kind": "hold"})
-            elif now == at(2, 13, 0) or now == at(2, 13, 15) or now == at(2, 13, 30):
+            elif (now == at(2, 13, 0) and "RuntimeError" in msg and agenda_ts.get("dup", "\0") in msg):
+                # 429 폭풍 틱: 제공자 호출 실패로 그 작업(ts)만 오류로 남는 것이 예상 범위다
                 expected_errors.append({"at": now.isoformat(), "kind": "storm", "msg": msg[:160]})
             else:
                 unexpected_errors.append({"at": now.isoformat(), "msg": msg[:200]})
+        _retime_usage_rows(root, now, rows_before)       # 새 사용 로그의 at 을 가상 시계로
         if now == at(0, 14, 0):
             budget_mon.update(app.budget.data)
         if now == at(1, 0, 0):
             budget_tue.update(app.budget.data)
+        if now == at(2, 9, 45):
+            amb_ctx["at_timeout"] = [e.get("status") for e in app.notifier.entries]
+        if now == at(2, 10, 0):
+            amb_ctx["after_restart"] = [(e.get("status"), e.get("delivered_at")) for e in app.notifier.entries]
+        if now == at(2, 13, 0):
+            storm_ctx["breaker_open"] = app.breaker.is_open("groq-free", now)
+            storm_ctx["failures"] = (app.breaker.data.get("providers", {}).get("groq-free", {}) or {}).get("failures")
+            storm_ctx["calls_at_trip"] = storm["calls"]
+        if now == at(2, 13, 15):
+            storm_ctx["specs"] = [s.provider for s in app.specs]
+            storm_ctx["fallback_note"] = app.fallback
+        if now == at(2, 13, 30):
+            storm_ctx["done_posts"] = len(_texts(web.posts, "[DOPI-DONE]"))
+            storm_ctx["ts_done"] = bool(agenda_ts.get("dup") and agenda_ts["dup"] in app.state["done"])
 
     posts = web.posts
     done = app.state["done"]
     jobs = app.state["jobs"]
+    usage = _usage_summary(root)
 
     # ── 판정 ────────────────────────────────────────────────────────────────
     assertions: list[dict] = []
@@ -396,44 +514,59 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
         and tue_posts[0]["at"].startswith("2026-12-29T07:45"),
         f"화 브리핑 게시 {len(tue_posts)}건({tue_posts[0]['at'][:16] if tue_posts else '-'}) · 복구 안내 {len(recovered_posts)}건")
 
-    # 6. ambiguous 응답 유실 → 이력 대조 재전송 0
-    amb = [e for e in app.notifier.entries if e.get("status") == "delivered"]
+    # 6. ambiguous 응답 유실 → 이력 대조 재전송 0 · 그 항목 자체가 delivered
+    wed_alert_key = "budget:2026-12-30:50"
+    amb_entries = [e for e in app.notifier.entries if e.get("key") == wed_alert_key]
+    amb_entry = amb_entries[0] if amb_entries else {}
     amb_alerts = [p for p in posts if "50%" in (p.get("text") or "") and "예산" in (p.get("text") or "")
                   and p["at"].startswith("2026-12-30")]
     amb_attempts = [a for a in web.attempts if "50%" in (a.get("text") or "") and "예산" in (a.get("text") or "")
                     and a["at"].startswith("2026-12-30")]
-    add("응답 유실(수 10:00 ambiguous) → 재시작 → 이력 대조로 재전송 0 · delivered 1",
-        len(amb_alerts) == 1 and len(amb_attempts) == 1 and any(e.get("delivered_at") for e in amb),
-        f"수 50% 경고 게시 {len(amb_alerts)}건 · 시도 {len(amb_attempts)}회 · 폴백 엔트리 delivered {len(amb)}건")
+    add("응답 유실(수 10:00 ambiguous) → 재시작 → 이력 대조로 재전송 0 · 그 항목 자체가 delivered",
+        "ambiguous" in (amb_ctx.get("at_timeout") or []) and len(amb_alerts) == 1 and len(amb_attempts) == 1
+        and amb_entry.get("status") == "delivered" and str(amb_entry.get("delivered_at") or "").startswith("2026-12-30T10:00")
+        and str(amb_entry.get("id")) == _key_id(wed_alert_key),
+        f"유실 직후 큐 상태 {amb_ctx.get('at_timeout')} → 재시작 뒤 항목 {amb_entry.get('status')} "
+        f"(delivered_at {str(amb_entry.get('delivered_at'))[:16]} · 키 일치 {str(amb_entry.get('id')) == _key_id(wed_alert_key)}) · "
+        f"Wed 50% 게시 {len(amb_alerts)}건 · 시도 {len(amb_attempts)}회")
 
     # 7. 429 폭풍 → 회로 차단 → 폴백 토론 완료
     done_posts = _texts(posts, "[DOPI-DONE]")
     dup_ts = agenda_ts.get("dup")
     dup_done = done.count(dup_ts) if dup_ts else 0
-    add("429 폭풍(수 13:00) → 회로 차단(호출 2회) → 13:15 gemini-free 폴백으로 토론 완료",
-        storm["calls"] == 2 and len(done_posts) >= 1 and dup_done == 1
-        and any(e["kind"] == "storm" for e in expected_errors),
-        f"폭풍 호출 {storm['calls']}회 · DOPI-DONE {len(done_posts)}건 · 차단기 열림 틱 {sum(1 for e in expected_errors if e['kind'] == 'storm')}회")
+    storm_ok = (
+        storm_ctx.get("calls_at_trip") == 2 and storm_ctx.get("breaker_open") is True
+        and storm_ctx.get("failures") == 2
+        and set(storm_ctx.get("specs") or []) == {"gemini-free"}
+        and "groq-free 회로 열림" in str(storm_ctx.get("fallback_note") or "")
+        and storm_ctx.get("done_posts") == 1 and storm_ctx.get("ts_done") is True
+        and any(e["kind"] == "storm" and "RuntimeError" in (e.get("msg") or "") for e in expected_errors)
+    )
+    add("429 폭풍(수 13:00) → 회로 차단(호출 2·실패 2) → 13:15 gemini-free 폴백 토론 완료",
+        storm_ok,
+        f"호출 {storm_ctx.get('calls_at_trip')}회 · 회로 열림 {storm_ctx.get('breaker_open')} · 실패 {storm_ctx.get('failures')}회 · "
+        f"13:15 경로 {storm_ctx.get('specs')} ({storm_ctx.get('fallback_note')}) · "
+        f"13:30 DOPI-DONE {storm_ctx.get('done_posts')}건 · 완료 키 {storm_ctx.get('ts_done')}")
     add("중복 웹훅(같은 ts 두 번 수신) → 한 번만 처리(중복 완료 글 0)",
         dup_done == 1 and len(done_posts) == 1,
         f"ts {dup_ts} done 횟수 {dup_done} · [DOPI-DONE] 글 {len(done_posts)}건")
 
     # 8. .bak 복구 → hold → 해제
-    add("깨진 processed.json → .bak 복구 → hold(게시 0) → 운영자 해제 뒤 정상 재개",
+    add("깨진 processed.json → .bak 복구 → hold(게시 0 · 원장 0) → 운영자 해제 뒤 정상 재개",
         hold_ctx.get("recovered") is True and hold_ctx.get("hold") == "recovered_from_bak"
-        and hold_ctx.get("posts_during_hold") == 0 and hold_ctx.get("cleared") is True
-        and any(e["kind"] == "hold" for e in expected_errors),
-        f"복구 {hold_ctx.get('recovered')} · hold {hold_ctx.get('hold')} · hold 중 게시 {hold_ctx.get('posts_during_hold')}건")
+        and hold_ctx.get("posts_during_hold") == 0 and hold_ctx.get("ledger_during_hold") == 0
+        and hold_ctx.get("cleared") is True and any(e["kind"] == "hold" for e in expected_errors),
+        f"복구 {hold_ctx.get('recovered')} · hold {hold_ctx.get('hold')} · hold 중 게시 {hold_ctx.get('posts_during_hold')}건 · "
+        f"원장 {hold_ctx.get('ledger_during_hold')}회")
 
     # 9. 카드 D-3(월) · D-1(수) 능동 말걸기 — 조용한 시간 보류 → 해제 뒤 발송
     d3_key = f"proactive:card:{CARD_NAME}:{CARD_DEADLINE}:3#"
     d1_key = f"proactive:card:{CARD_NAME}:{CARD_DEADLINE}:1#"
     d3_posts = [p for p in posts if f"{CARD_NAME} 실적 마감 D-3" in (p.get("text") or "")]
     d1_posts = [p for p in posts if f"{CARD_NAME} 실적 마감 D-1" in (p.get("text") or "")]
-    from datetime import datetime as _dt
 
     def _gap_ok(ps: list[dict]) -> bool:
-        times = sorted(_dt.fromisoformat(p["at"]) for p in ps)
+        times = sorted(datetime.fromisoformat(p["at"]) for p in ps)
         return all((b - a) >= timedelta(hours=12) for a, b in zip(times, times[1:]))
 
     add("카드 마감 D-3(월) · D-1(수) 능동 말걸기 — 07:00 조용한 시간 보류 → 07:30 발송 · D-1 은 12h 쿨다운",
@@ -443,15 +576,20 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
         f"D-3 {len(d3_posts)}건({d3_posts[0]['at'][:16] if d3_posts else '-'}) · "
         f"D-1 {len(d1_posts)}건([{', '.join(p['at'][5:16] for p in d1_posts)}] · 간격 ≥ 12h {_gap_ok(d1_posts)})")
 
-    # 10. 일요일 21:00 주간 브리핑 1회
+    # 10. 일요일 21:00 주간 브리핑 1회 + 지난 7일 사용량이 실제 리플레이 기간에서 집계됨
     w_posts = [p for p in posts if "주간 브리핑" in (p.get("text") or "")]
-    add("일요일 21:00 주간 브리핑 1건(blocks + 평문) · 재틱에도 중복 0",
+    w_blocks_text = "\n".join(b.get("text", {}).get("text", "") for b in (w_posts[0].get("blocks") or [])) if w_posts else ""
+    add("일요일 21:00 주간 브리핑 1건(blocks + 평문) · 재틱에도 중복 0 · 지난 7일 사용 로그 집계",
         len(w_posts) == 1 and WEEKLY_KEY in done and w_posts[0]["at"].startswith("2027-01-03T21:00")
-        and bool(w_posts[0].get("blocks")),
-        f"주간 브리핑 {len(w_posts)}건({w_posts[0]['at'][:16] if w_posts else '-'}) · blocks {len(w_posts[0]['blocks']) if w_posts and w_posts[0].get('blocks') else 0}개")
+        and bool(w_posts[0].get("blocks"))
+        and "토큰 사용 로그" in w_blocks_text and "토큰 사용 로그 0회" not in w_blocks_text
+        and "실제(비모의) 호출 기록 없음" not in w_blocks_text,
+        f"주간 브리핑 {len(w_posts)}건({w_posts[0]['at'][:16] if w_posts else '-'}) · "
+        f"blocks {len(w_posts[0]['blocks']) if w_posts and w_posts[0].get('blocks') else 0}개 · "
+        f"사용 로그 행 {usage['rows']}개")
 
     # 11. 중복 게시 0 (키 있는 글은 모두 1회)
-    keyed = [p for p in posts if _is_duplicate_key_post(p)]
+    keyed = [p for p in posts if _has_key_id(p)]
     counts: dict[str, int] = {}
     for p in keyed:
         counts[_post_key(p)] = counts.get(_post_key(p), 0) + 1
@@ -472,9 +610,11 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
     # 13. 종료 시 미처리 작업 없음
     add("종료(월 00:00 KST) 시 미처리 작업 없음", not jobs, f"남은 jobs {len(jobs)}건" + (f" {list(jobs)[:3]}" if jobs else ""))
 
-    # 14. 외부 요청 0 — 모든 외부 접점이 스텁
-    add("외부 요청 0 · 유료 호출 0 — Slack=WeekWeb 스텁 · 제공자=FakeProvider/429 스텁 · 캘린더=WeekCalendar",
-        True, "실제 HTTP 클라이언트 미생성(provider_factory 주입) · USD 0")
+    # 14. 외부 요청·유료 호출 0 · 실제 원장 쓰기 0 — 실측
+    add("외부 요청 0 · 유료 호출 0 — 실측(외부 HTTP 차단 0회 · 사용 로그 유료 0행 · USD 0 · 실제 시트 쓰기 0)",
+        net["blocked"] == 0 and usage["paid_rows"] == 0 and Decimal(usage["usd"]) == 0 and usage["rows"] > 0,
+        f"차단된 외부 HTTP {net['blocked']}회 · 사용 로그 {usage['rows']}행(유료 {usage['paid_rows']}행 · USD {usage['usd']}) · "
+        f"원장 sync 스텁 호출 {ledger.calls}회(LedgerSpy 카운터만 — 실제 Google 시트 쓰기 0)")
 
     result = {"ok": all(a["ok"] for a in assertions), "passed": sum(1 for a in assertions if a["ok"]),
               "total": len(assertions)}
@@ -484,6 +624,9 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
         "window": {"start": WEEK_START.isoformat(), "end": WEEK_END.isoformat(), "hours": 168,
                    "step_minutes": STEP_MIN, "ticks": TICKS},
         "result": result, "assertions": assertions,
+        "external_requests_blocked": net["blocked"],
+        "paid_model_calls": usage["paid_rows"], "total_usd": usage["usd"], "usage_log_rows": usage["rows"],
+        "ledger_calls": ledger.calls,
         "counts": {"posts": len(posts), "attempts": len(web.attempts), "done_keys": len(done),
                    "fallback_entries": len(app.notifier.entries), "storm_provider_calls": storm["calls"]},
         "expected_errors": expected_errors, "unexpected_errors": unexpected_errors,
@@ -494,18 +637,13 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
                    "pid": _post_key(p), "head": (p.get("text") or "").splitlines()[0][:80],
                    "blocks": bool(p.get("blocks"))}
                   for p in posts],
-        "state_root": str(root),
+        "state_root": str(root), "ran_at_real": real_now.isoformat(),
     }
-    out.mkdir(parents=True, exist_ok=True)
     md_path, js_path = out / "replay-week-report.md", out / "replay-week-report.json"
     report["files"] = {"markdown": str(md_path), "json": str(js_path)}
     js_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     md_path.write_text(render_markdown(report), encoding="utf8")
     return report
-
-
-def _key_id(key: str) -> str:
-    return hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12]
 
 
 def render_markdown(report: dict) -> str:
@@ -518,7 +656,10 @@ def render_markdown(report: dict) -> str:
         f"- 결과: **{'PASS' if r['ok'] else 'FAIL'}** — {r['passed']} / {r['total']} 항목 통과",
         f"- 게시 {report['counts']['posts']}건 · 시도 {report['counts']['attempts']}회 · 완료 키 {report['counts']['done_keys']}개 · "
         f"폴백 엔트리 {report['counts']['fallback_entries']}건",
-        "- 외부 요청 0 · 유료 호출 0 (Slack=인메모리 스텁 · 제공자=FakeProvider/429 스텁 · 캘린더=스크립트) · USD 0",
+        f"- 외부 HTTP 차단 {report.get('external_requests_blocked', 0)}회 · 유료 호출 {report.get('paid_model_calls', 0)}회 · "
+        f"USD {report.get('total_usd', '0')} · 원장 sync {report.get('ledger_calls', 0)}회 · "
+        f"사용 로그 {report.get('usage_log_rows', 0)}행",
+        f"- 작업 폴더: `{report.get('state_root', '')}`",
         "",
         "## 판정표",
         "",
