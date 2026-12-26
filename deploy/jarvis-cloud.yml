@@ -114,12 +114,25 @@ jobs:
           PASS: ${{ secrets.STATE_PASSWORD }}
         run: |
           mkdir -p state logs
-          files=""
-          for f in state/processed.json state/budget.json state/breaker.json state/fallback.json state/lease.json state/owner-mode.json logs/token_usage.jsonl state/*.bak logs/fallback/*; do
-            [ -f "$f" ] && files="$files $f"
+          # state(실행 상태·개인 기억·대화 세션·제안·스냅샷·결정 일지)는 암호화한 state.gpg 안에만
+          # 넣는다 — 평문을 커밋하거나 암호화 없이 아티팩트로 올리지 않는다. 없는 항목은 건너뛴다.
+          present=()
+          add_if_present() {
+            if [ -e "$1" ]; then present+=("$1"); fi
+          }
+          for f in \
+            state/processed.json state/budget.json state/breaker.json state/fallback.json \
+            state/lease.json state/owner-mode.json \
+            state/memory.jsonl state/proposals.jsonl state/decisions.jsonl \
+            state/chat_sessions state/snapshots \
+            logs/token_usage.jsonl; do
+            add_if_present "$f"
           done
-          test -n "$files" || exit 0
-          tar cf checkpoint.tar $files
+          for f in state/*.bak logs/fallback/*; do
+            add_if_present "$f"
+          done
+          if [ "${#present[@]}" -eq 0 ]; then exit 0; fi
+          tar cf checkpoint.tar -- "${present[@]}"
           printf '%s\n' "$PASS" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o state.gpg checkpoint.tar
       - uses: actions/cache/save@v4
         if: always() && steps.save.outcome == 'success'

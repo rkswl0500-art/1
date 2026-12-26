@@ -530,3 +530,154 @@ def test_channel_mode_reads_history_with_the_token(tmp_path, capsys, monkeypatch
     assert calls == ["/api/conversations.history"]
     assert "채널에서 읽은 안건" in out
     assert "처리 1건" in out
+
+
+# ── Slack Web API 전송 형식 ──────────────────────────────────────────────────
+# 2026-12-27 실측: `conversations.replies` 를 JSON POST 로 보내면 Slack 이
+# invalid_arguments 로 거절해 dobi-briefing 스레드 답글이 누락됐다. GET + 쿼리
+# 파라미터로 보내면 같은 인자(channel·ts·cursor·limit)가 그대로 통했다.
+
+
+def test_slackweb_replies_uses_get_query_params_and_preserves_arguments():
+    import asyncio
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"ok": True, "messages": [
+            {"ts": "1796644574.860229", "thread_ts": "1796644574.860229", "text": "부모"},
+            {"ts": "1796644574.860230", "thread_ts": "1796644574.860229", "text": "답글"},
+        ]})
+
+    async def run():
+        web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), sleep=lambda _s: None)
+        try:
+            return await web._call("conversations.replies", {
+                "channel": CHANNEL, "ts": "1796644574.860229", "limit": 200, "cursor": "dXNlcjpVMEc=",
+            })
+        finally:
+            await web.aclose()
+
+    body = asyncio.run(run())
+    assert body["ok"] is True and len(body["messages"]) == 2
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.method == "GET"
+    assert request.url.path == "/api/conversations.replies"
+    assert request.content == b""                              # 본문 없는 GET — JSON POST 가 아니다
+    assert dict(request.url.params) == {
+        "channel": CHANNEL, "ts": "1796644574.860229", "limit": "200", "cursor": "dXNlcjpVMEc=",
+    }
+    assert request.headers["authorization"] == "Bearer xoxb-test"
+
+
+def test_slackweb_query_params_drop_none_and_encode_booleans():
+    assert slack_bridge._query_params({
+        "channel": CHANNEL, "ts": "1.1", "limit": 50, "cursor": None, "include_all_metadata": True,
+    }) == {"channel": CHANNEL, "ts": "1.1", "limit": "50", "include_all_metadata": "true"}
+
+
+def test_slackweb_keeps_json_post_for_history_and_post_message():
+    """실제 워크스페이스에서 JSON POST 로 정상 동작이 확인된 메서드는 그대로 둔다."""
+    import asyncio
+
+    seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.content))
+        if request.url.path.endswith("/conversations.history"):
+            return httpx.Response(200, json={"ok": True, "messages": [{"ts": "1.1", "text": "hi"}]})
+        return httpx.Response(200, json={"ok": True, "ts": "1.2"})
+
+    async def run():
+        web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), sleep=lambda _s: None)
+        try:
+            await web.history(CHANNEL, limit=10, oldest="1.0")
+            await web.post(CHANNEL, "hi")
+        finally:
+            await web.aclose()
+
+    asyncio.run(run())
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/api/conversations.history"), ("POST", "/api/chat.postMessage"),
+    ]
+    assert json.loads(seen[0][2])["channel"] == CHANNEL and json.loads(seen[0][2])["limit"] == 10
+    assert json.loads(seen[1][2])["text"] == "hi"
+
+
+def test_slackweb_replies_get_retries_429_and_ratelimited_with_same_params():
+    import asyncio
+
+    sleeps: list[float] = []
+    requests_seen: list[httpx.Request] = []
+    responses = [
+        httpx.Response(429, headers={"retry-after": "0.5"}, json={"ok": False, "error": "ratelimited"}),
+        httpx.Response(200, json={"ok": False, "error": "ratelimited", "retry_after": 2}),
+        httpx.Response(200, json={"ok": True, "messages": [{"ts": "1.2", "text": "답글"}]}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        return responses.pop(0)
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def run():
+        web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), sleep=fake_sleep)
+        try:
+            return await web._call("conversations.replies", {
+                "channel": CHANNEL, "ts": "1.1", "limit": 200, "cursor": "c2",
+            })
+        finally:
+            await web.aclose()
+
+    body = asyncio.run(run())
+    assert body["ok"] is True and sleeps == [0.5, 2.0]
+    assert len(requests_seen) == 3
+    assert all(r.method == "GET" and r.url.path == "/api/conversations.replies" for r in requests_seen)
+    assert [dict(r.url.params) for r in requests_seen] == [
+        {"channel": CHANNEL, "ts": "1.1", "limit": "200", "cursor": "c2"},
+    ] * 3
+    assert all(r.content == b"" for r in requests_seen)
+
+
+def test_slackweb_replies_retry_after_over_cap_defers_without_resending():
+    import asyncio
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429, headers={"retry-after": "60"}, json={"ok": False, "error": "ratelimited"})
+
+    async def fake_sleep(seconds):
+        raise AssertionError("상한을 넘은 대기는 하지 않는다")
+
+    async def run():
+        web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), max_retry_after_s=30, sleep=fake_sleep)
+        try:
+            await web._call("conversations.replies", {"channel": CHANNEL, "ts": "1.1", "limit": 200})
+        finally:
+            await web.aclose()
+
+    with pytest.raises(SlackError, match="상한"):
+        asyncio.run(run())
+    assert attempts == 1
+
+
+def test_slackweb_invalid_arguments_hint_mentions_transport_format():
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": False, "error": "invalid_arguments"})
+
+    web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(SlackError) as exc:
+            asyncio.run(web._call("conversations.replies", {"channel": CHANNEL, "ts": "1.1"}))
+    finally:
+        asyncio.run(web.aclose())
+    assert "invalid_arguments" in str(exc.value) and "GET/POST" in str(exc.value)

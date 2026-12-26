@@ -13,8 +13,15 @@
   - 한 state 는 한 번에 한 주체만 쓴다. 처음 실행이 모드를 고정하고, 반대 주체는 명시적으로
     `jarvis-daemon --set-owner-mode cloud|pc` 로 바뀐 뒤에만 실행된다(로컬↔클라우드 중복 게시 방지).
 
-이 임대는 같은 state 폴더를 공유할 때만 유효하다 — 로컬 PC 와 클라우드가 서로 다른 state 를 쓰면
-서로를 보지 못한다. 그래서 owner-mode 와 CLOUD.md 의 "둘 중 하나만 켜라" 안내를 함께 쓴다.
+적용 범위(중요):
+  이 임대·운영 주체 모드는 **같은 state 폴더를 쓰는 실행끼리만** 유효하다. 로컬 PC 와 클라우드가
+  서로 다른 state 를 쓰면 상대의 임대도 운영 주체 모드도 보이지 않으므로, 조용히 둘 다 돌면 같은 글이
+  두 번 게시된다(split-brain). 그래서 24시간 클라우드 단독 운영을 기본으로 한다:
+    - 클라우드(VM·compose·Actions)만 `JARVIS_ROLE=cloud` 로 켜고, PC 데몬·자동 시작 작업·스케줄러는 끈다.
+    - 클라우드로 옮길 때는 PC 데몬을 먼저 멈추고(state/ 복사, 살아 있는 lease.json 은 지우거나 ttl 경과)
+      `jarvis-daemon --set-owner-mode cloud` 로 운영 주체를 명시적으로 바꾼 뒤 켠다.
+    - PC 로 되돌릴 때도 반대 순서로: 클라우드 정지 → `--set-owner-mode pc`.
+  이 규칙은 `SINGLE_WRITER_SCOPE` 로 노출하고, 역할이 어긋난 실행을 거부할 때 메시지에 붙인다.
 """
 
 from __future__ import annotations
@@ -34,6 +41,13 @@ NAME = "lease.json"
 LOCK_NAME = "lease.lock"
 MODE_NAME = "owner-mode.json"
 MODES = ("pc", "cloud")
+
+#: 임대·운영 주체 모드의 적용 범위. state 폴더를 함께 쓰는 실행끼리만 서로 보인다.
+#: PC 와 클라우드가 각자의 state 를 쓰면 split-brain 을 막지 못하므로 클라우드 단독이면 PC 는 끈다.
+SINGLE_WRITER_SCOPE = (
+    "임대·운영 주체 모드는 같은 state 폴더를 쓰는 실행끼리만 유효합니다 — PC 와 클라우드는 한쪽만 켜세요 "
+    "(24시간 클라우드 단독이면 VM·compose 를 JARVIS_ROLE=cloud 로 돌리고 PC 데몬·자동 시작 작업은 끔)."
+)
 
 
 def default_owner() -> str:
@@ -194,7 +208,7 @@ def ensure_mode(root: Path | str, role: str, *, now: datetime | None = None) -> 
         f"이 state 는 '{current}' 운영 주체로 고정돼 있어 '{role}' 실행을 거부합니다 — "
         f"한 state 를 두 주체가 동시에 쓰면 같은 글이 두 번 게시됩니다. 정말 옮기려면 먼저 "
         f"`jarvis-daemon --set-owner-mode {role}` 로 전환하고, 다른 쪽(PC 또는 클라우드) 스케줄을 끄세요. "
-        f"(state/{MODE_NAME})"
+        f"(state/{MODE_NAME}) {SINGLE_WRITER_SCOPE}"
     )
 
 
