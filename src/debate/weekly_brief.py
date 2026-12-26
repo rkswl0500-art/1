@@ -202,17 +202,18 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         sections.append({"id": "signals", "title": "환율·반도체·정책 시그널 (투자 브리핑)", "lines": sig_lines})
         warnings += list(sig_block["warnings"])
 
-    # ③-c Slack 무료 플랜 상태 줄 (v22)
+    # ③-c Slack 무료 플랜 상태 줄 (v22 · v24: 아카이브 검증 X/Y · 앱 수 안내 포함 요약)
     if free_plan is not None:
-        fp_lines: list[str] = []
-        if free_plan.get("transitioned"):
-            fp_lines.append(f"이미 무료 플랜으로 전환됨 · 전환일 {str(free_plan.get('transition'))[:10]} · "
-                            f"90일 경계 {str(free_plan.get('boundary'))[:10]}")
+        if free_plan.get("lines"):
+            fp_lines: list[str] = list(free_plan["lines"])          # v24 free_plan_summary — D-day + 아카이브 X/Y + 앱 수
+        elif free_plan.get("transitioned"):
+            fp_lines = [f"이미 무료 플랜으로 전환됨 · 전환일 {str(free_plan.get('transition'))[:10]} · "
+                        f"90일 경계 {str(free_plan.get('boundary'))[:10]}"]
         elif free_plan.get("days_left") is not None:
-            fp_lines.append(f"D-{free_plan['days_left']} · 전환 {str(free_plan.get('transition'))[:10]} 00:00 KST · "
-                            f"90일 경계 {str(free_plan.get('boundary'))[:10]} (그 전 메시지는 로컬 아카이브에만)")
+            fp_lines = [f"D-{free_plan['days_left']} · 전환 {str(free_plan.get('transition'))[:10]} 00:00 KST · "
+                        f"90일 경계 {str(free_plan.get('boundary'))[:10]} (그 전 메시지는 로컬 아카이브에만)"]
         else:
-            fp_lines.append("무료 플랜 전환일 미지정 (SLACK_FREE_PLAN_DATE)")
+            fp_lines = ["무료 플랜 전환일 미지정 (SLACK_FREE_PLAN_DATE)"]
         for warning in (free_plan.get("warnings") or [])[:2]:
             fp_lines.append(f"⚠ {warning}")
         sections.append({"id": "free_plan", "title": "Slack 무료 플랜", "lines": fp_lines})

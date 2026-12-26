@@ -498,11 +498,14 @@ class Daemon:
         return result
 
     def _free_plan_status(self, now):
-        """v22 — 주간 브리핑의 무료 플랜 상태 줄(실패하면 None)."""
+        """v24 — 주간 브리핑의 무료 플랜 요약(D-day + 아카이브 검증 X/Y + 연동 앱 수 안내). 실패하면 None."""
         from . import status_page
         transition = (self._env.get("SLACK_FREE_PLAN_DATE") or "").strip() or status_page.DEFAULT_FREE_PLAN_DATE
+        base = Path((self._env.get("ARCHIVE_DIR") or "archive/slack").strip() or "archive/slack")
+        if not base.is_absolute():
+            base = self.root / base
         try:
-            return archive.free_plan_report(now, transition=transition)
+            return archive.free_plan_summary(now, env=self._env, out_root=base, transition=transition)
         except ValueError:
             return None
 
@@ -1685,6 +1688,70 @@ def verify_archive_cli(args):
         raise SystemExit(2)
 
 
+async def archive_all_cli(args):
+    """v24 — --archive-all: SLACK_TARGET_CHANNELS 전 채널을 차례로 아카이브(읽기 전용 · 유료 0).
+
+    실운영은 `ARCHIVE_ALL_ENABLED=1` 이 있어야 한다(기본 OFF). `--dry-run` 은 모의 Slack 으로만 검증한다.
+    """
+    from . import archive
+
+    if args.dry_run:
+        with tempfile.TemporaryDirectory() as d:
+            now = datetime(2026, 12, 26, 2, 30, tzinfo=calendar.KST)
+            web = archive.DemoWeb()
+            result = await archive.export_all(web, ["CDEMO", "CDEMO2"], out_root=Path(d), team="TDEMO", now=now,
+                                              force=True, sleep=lambda _s: None)
+            if not result["ok"] or len(result["completed"]) != 2 or not result["root_verified"]:
+                raise RuntimeError("archive-all dry-run failed")
+            if sorted(archive.verified_channels(Path(d))) != ["CDEMO", "CDEMO2"]:
+                raise RuntimeError("archive-all dry-run channels failed")
+            rerun = await archive.export_all(web, ["CDEMO", "CDEMO2"], out_root=Path(d), team="TDEMO",
+                                             now=now + timedelta(minutes=5), sleep=lambda _s: None)
+            if rerun["skipped"] != ["CDEMO", "CDEMO2"] or rerun["completed"]:
+                raise RuntimeError("archive-all resume skip failed")
+            print(archive.render_archive_all(result))
+            print("PASS — 다채널 아카이브 dry-run: 2개 채널 완료 · 루트 무결성 통과 · "
+                  "재실행은 건너뜀(resume) · 메시지 변경 0 · 유료 0")
+        return
+    load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    if (env.get("ARCHIVE_ALL_ENABLED") or "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        raise SystemExit("ARCHIVE_ALL_ENABLED=1 이 필요합니다 — 다채널 아카이브는 기본 꺼짐입니다 (.env 확인)")
+    token = (env.get("SLACK_BOT_TOKEN") or "").strip()
+    if not token:
+        raise SystemExit("SLACK_BOT_TOKEN 이 필요합니다 (.env 확인)")
+    try:
+        channels = archive.parse_target_channels(env.get("SLACK_TARGET_CHANNELS") or "")
+    except ValueError as exc:
+        raise SystemExit(f"아카이브 중단: {exc}") from exc
+    if not channels:
+        raise SystemExit("아카이브 중단: SLACK_TARGET_CHANNELS 에 대상 채널 ID 를 쉼표로 적으세요")
+    out = Path(args.out or env.get("ARCHIVE_DIR") or "archive/slack")
+    free_plan = (env.get("SLACK_FREE_PLAN") or "0").strip().lower() in {"1", "true", "yes"}
+    web = SlackWeb(token)
+    try:
+        try:
+            team = _resolve_archive_team((env.get("SLACK_TEAM_ID") or "").strip(), await archive.team_id(web))
+        except ValueError as exc:
+            raise SystemExit(f"아카이브 중단: {exc}") from exc
+        result = await archive.export_all(web, channels, out_root=out, team=team, free_plan=free_plan,
+                                          force=bool(args.archive_all_force), incremental=False, oldest=None)
+    finally:
+        await web.aclose()
+    print(archive.render_archive_all(result))
+    if result["root_verified"]:
+        try:
+            status = archive.backup_status(out, now=datetime.now(calendar.KST), targets=channels, team=team)
+            passing = [ch for ch, info in status["channels"].items() if info.get("ok")]
+            report = _checklist_from_env(env, out, archived_channels=passing)
+            checklist = archive.write_checklist(out, report)
+            print(f"무료 플랜 점검표: {checklist} (경고 {len(report['warnings'])}건)")
+        except ValueError as exc:
+            print(f"무료 플랜 점검표 기록 오류: {exc}")
+    if not result["ok"]:
+        raise SystemExit(archive.archive_all_exit_code(result))
+
+
 def free_plan_checklist_cli(args):
     """--free-plan-checklist: 지금 설정으로 무료 플랜 전환 점검표를 출력만 한다."""
     if (Path.cwd() / ".env").exists():
@@ -2526,6 +2593,10 @@ def main():
     parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--archive", action="store_true", help="Slack 채널 로컬 아카이브(읽기 전용, 유료 호출 없음)")
+    parser.add_argument("--archive-all", action="store_true",
+                        help="v24 — SLACK_TARGET_CHANNELS 전 채널 아카이브(읽기 전용 · 부분 실패 시 이어서 · ARCHIVE_ALL_ENABLED=1 필요)")
+    parser.add_argument("--archive-all-force", action="store_true",
+                        help="--archive-all 에서 이미 최신 검증 백업이 있는 채널도 건너뛰지 않고 다시 받음(증분)")
     parser.add_argument("--out", default=None, help="아카이브 출력 폴더 (기본 ARCHIVE_DIR 또는 archive/slack)")
     parser.add_argument("--doctor", action="store_true", help="한국어 체크리스트 진단 (유료 모델 호출 0회)")
     parser.add_argument("--online", action="store_true", help="--doctor 에서 Slack auth.test·Ollama 도 확인")
@@ -2753,6 +2824,8 @@ def main():
         free_plan_prep_cli(args)
     elif args.rollback_switches:
         rollback_switches_cli(args)
+    elif args.archive_all:
+        asyncio.run(archive_all_cli(args))
     elif args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:

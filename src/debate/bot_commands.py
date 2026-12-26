@@ -215,10 +215,15 @@ def _breaker_summary(root: Path, now: datetime) -> dict:
     return {"open": opened, "known": len(raw["providers"]), "note": None}
 
 
-def _archive_summary(root: Path, env: dict) -> dict:
-    base = Path((env.get("ARCHIVE_DIR") or "archive/slack").strip())
+def _archive_base(root: Path, env: dict) -> Path:
+    base = Path((env.get("ARCHIVE_DIR") or "archive/slack").strip() or "archive/slack")
     if not base.is_absolute():
         base = root / base
+    return base
+
+
+def _archive_summary(root: Path, env: dict) -> dict:
+    base = _archive_base(root, env)
     count = 0
     newest = None
     root_ok = False
@@ -359,7 +364,9 @@ def load_context(root: Path | str, env: dict | None = None, now: datetime | None
     ctx["archive"] = _archive_summary(root, env)
     transition = (env.get("SLACK_FREE_PLAN_DATE") or "").strip() or status_page.DEFAULT_FREE_PLAN_DATE
     try:
-        ctx["free_plan"] = archive.free_plan_report(now, transition=transition)
+        # v24 — D-day + 아카이브 검증 X/Y + 연동 앱 수 안내(free_plan_summary, weekly_brief 와 같은 요약)
+        ctx["free_plan"] = archive.free_plan_summary(now, env=env, out_root=_archive_base(root, env),
+                                                     transition=transition)
     except ValueError:
         ctx["free_plan"] = None
         notes.append("무료 플랜 전환일 형식 오류")
@@ -587,6 +594,9 @@ def _free_plan_lines(ctx: dict) -> list[str]:
     report = ctx.get("free_plan")
     if not report:
         lines.append("- 전환일을 계산하지 못했어요 (SLACK_FREE_PLAN_DATE 확인).")
+    elif report.get("lines"):
+        # v24 — D-day · 아카이브 검증 X/Y(최신·무결성·조회 범위) · 연동 앱 수(미지정 안내 포함)
+        lines += [f"- {line}" for line in report["lines"][:5]]
     elif report.get("transitioned"):
         lines.append(f"- 이미 전환됨 — 전환일 {str(report.get('transition'))[:10]} · 90일 경계 {str(report.get('boundary'))[:10]}")
     else:
