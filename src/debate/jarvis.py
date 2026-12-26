@@ -1232,19 +1232,48 @@ async def replay_v11_cli(args):
         raise SystemExit(1)
 
 
+def _digest_now(raw):
+    """--digest-now / --snapshots-now 공통: ISO 시각(없으면 지금 KST). 잘못된 값은 SystemExit."""
+    now = datetime.now(calendar.KST)
+    if not raw:
+        return now
+    try:
+        now = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit(f"--digest-now/--snapshots-now: ISO 시각이 아닙니다 ({raw})") from None
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=calendar.KST)
+    return now.astimezone(calendar.KST)
+
+
+def snapshots_cli(args):
+    """--build-snapshots SRC_DIR | --validate-snapshots DIR: 스냅샷 생성·검증(읽기 전용 · 외부 호출 0)."""
+    from . import snapshots
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.snapshots_now)
+    try:
+        if args.build_snapshots:
+            out = Path(args.snapshots_out or os.environ.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
+            report = snapshots.build_snapshots(
+                args.build_snapshots, out, now=now,
+                limit_tokens=args.budget_limit_tokens, limit_usd=args.budget_limit_usd,
+            )
+        else:
+            report = snapshots.validate_snapshots(args.validate_snapshots, now=now)
+    except snapshots.SnapshotError as exc:
+        raise SystemExit(f"스냅샷 오류: {exc}") from exc
+    print(snapshots.render_report(report))
+    if not report["ok"]:
+        raise SystemExit(2)
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
 
-    now = datetime.now(calendar.KST)
-    if args.digest_now:
-        try:
-            now = datetime.fromisoformat(args.digest_now.strip().replace("Z", "+00:00"))
-        except ValueError:
-            raise SystemExit("--digest-now: ISO 시각이 아닙니다 (예: 2026-12-28T07:00:00+09:00)") from None
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=calendar.KST)
-        now = now.astimezone(calendar.KST)
+    now = _digest_now(getattr(args, "digest_now", None))
     if (Path.cwd() / ".env").exists():
         load_dotenv(".env", encoding="utf-8-sig")
     paid_allowed = (os.environ.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
@@ -1322,7 +1351,22 @@ def main():
                         help="--digest 예산 스냅샷 JSON (없으면 샘플)")
     parser.add_argument("--digest-now", default=None, metavar="ISO",
                         help="--digest 기준 시각을 지정 (예: 2026-12-28T07:00:00+09:00, 리허설·미리보기용)")
+    parser.add_argument("--validate-snapshots", metavar="DIR", default=None,
+                        help="통합 브리핑 입력 스냅샷(calendar/cards/budget.json)을 검증 (외부 호출 0)")
+    parser.add_argument("--build-snapshots", metavar="SRC_DIR", default=None,
+                        help="SRC_DIR 의 raw-*.json 을 화이트리스트로 정제해 스냅샷 JSON 생성 (외부 호출 0)")
+    parser.add_argument("--snapshots-out", metavar="DIR", default=None,
+                        help="--build-snapshots 출력 폴더 (기본 DIGEST_SNAPSHOT_DIR 또는 state/snapshots)")
+    parser.add_argument("--snapshots-now", default=None, metavar="ISO",
+                        help="스냅샷 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--budget-limit-tokens", type=int, default=None,
+                        help="raw-budget.json 에 limit_tokens 가 없을 때 채울 데일리 토큰 한도 (DAILY_TOKENS)")
+    parser.add_argument("--budget-limit-usd", default=None,
+                        help="raw-budget.json 에 limit_usd 가 없을 때 채울 데일리 USD 한도 (DAILY_USD)")
     args = parser.parse_args()
+    if args.build_snapshots or args.validate_snapshots:
+        snapshots_cli(args)
+        return
     if args.digest:
         digest_cli(args)
         return

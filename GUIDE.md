@@ -1,5 +1,7 @@
 # Jarvis 처음 설치·실행 안내 (초보자용)
 
+> 한 장짜리 빠른 시작(PC 3줄 · 클라우드)은 `START-HERE.md` 를 보세요.
+
 이 문서는 Windows PC에서 `jarvis-daemon`을 처음 켜 보는 사람을 위한 순서입니다.
 명령은 모두 **PowerShell**에서 프로젝트 폴더 안에서 실행합니다.
 
@@ -93,6 +95,9 @@ GEMINI_API_KEY=...
 | 모의 실행(로컬) | `python -m debate.jarvis --dry-run` |
 | 모의 실행(클라우드) | `python -m debate.jarvis --dry-run --cloud` |
 | 하루 시뮬레이션 | `python -m debate.jarvis --replay` |
+| 통합 리허설(v11) | `python -m debate.jarvis --replay-v11` |
+| 통합 브리핑 미리보기 | `python -m debate.jarvis --digest --dry-run` |
+| 스냅샷 만들기·검증 | `python -m debate.jarvis --build-snapshots SRC_DIR` · `--validate-snapshots DIR` |
 | Slack 아카이브(모의) | `python -m debate.jarvis --archive --dry-run` |
 | 정말 실행 | `python -m debate.jarvis --once` |
 | 무한 실행 | `python -m debate.jarvis` |

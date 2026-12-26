@@ -1,0 +1,11 @@
+{
+  "as_of": "2027-02-01T07:00:00+09:00",
+  "cards": [
+    {"name": "예시카드A", "spend": 182000, "target": 300000, "rate": 0.1, "cap": 30000, "cashback_so_far": 5000},
+    {"name": "예시카드B", "spend": 420000, "target": 400000, "rate": 0.05, "cap": 20000}
+  ],
+  "fixed_costs": [
+    {"name": "예시 통신요금", "amount": 55000, "due": "2027-02-02", "autopay": true},
+    {"name": "예시 관리비", "amount": 120000, "due": "2027-02-05", "autopay": false}
+  ]
+}

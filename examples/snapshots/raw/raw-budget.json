@@ -1,0 +1,8 @@
+{
+  "day": "2027-02-01",
+  "tokens": 1200,
+  "usd": "0",
+  "paused": false,
+  "warned": false,
+  "note": "state/budget.json 과 같은 모양 — limit_tokens·limit_usd 는 --budget-limit-tokens/--budget-limit-usd 또는 DAILY_TOKENS/DAILY_USD 로 채웁니다"
+}
