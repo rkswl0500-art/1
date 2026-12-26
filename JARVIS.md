@@ -493,3 +493,7 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
   ② **부분 갱신 정교화**: ① fx_json 은 200 이어도 환율 필드가 없으면 실패(`rate_missing`), 항목 0개(`no_items`)·정규화 통과 레코드 0개(`no_accepted:…`)도 어댑터 실패로 판정. ② 실패한 어댑터는 **직전 성공 항목**(캐시 → 없으면 어댑터 설정과 같은 종류·통화쌍의 이전 레코드)을 원본 항목으로 되돌려 다시 `collect_payloads` — 같은 통화쌍의 다른 출처 값과 스프레드가 그대로 재계산된다. ③ 스냅샷에 선택 필드 `partial`(`sources`·`fallback_items`, 검증기 화이트리스트)을 남기고 `validate_signals` 경고·`daily_digest.signal_lines`·`weekly_brief` 가 "⚠ 부분 갱신 — 실패한 출처 N곳은 직전 신선 데이터 M건으로 유지" 를 표시.
   ③ **개인정보 보호**: ① 304 재사용 때도 지금 `JARVIS_PII_DENYLIST` 로 캐시 항목을 다시 걸러 저장하고, 모두 걸리면 캐시에서 지운다. ② `spread_warning()` 은 오래된 출처 이름을 PII 검사한 것만 보여 주고 걸리면 `(이름 숨김)` 으로 대체(모든 호출부가 denylist 전달).
   `tests/test_jarvis_v23.py` 54건.
+- **v23 리뷰 3 보강 (아스트라 2건)** —
+  ① **오래된 캐시는 복구로 세지 않는다**: 장애 복구는 어댑터 캐시에서 `collect_payloads` 신선도·검증을 통과한 항목만 건수에 넣는다. 304 응답도 지금 신선도 검증을 못 넘으면 어댑터 실패(`not_modified_stale`)로 처리하고 그 캐시는 버린다. 복구 불가능한 실패 출처는 스냅샷 `partial.dropped_sources` 와 "실패한 출처 N곳은 … 이번 브리핑에서 빠졌습니다" 로 명시.
+  ② **설정 변경 뒤 이전 출처 복구 금지**: 어댑터 지문(`adapter_fingerprint`)이 URL·허용 도메인까지 포함하도록 넓히고, 직전 스냅샷 레코드를 무조건 되살리던 `_previous_items` 경로를 없앴다(같은 지문의 캐시가 있을 때만 복구). URL·도메인을 바꾼 뒤 수집이 실패하면 이전 도메인 데이터를 다시 저장하지 않고 `dropped_sources` 로 남긴다.
+  `tests/test_jarvis_v23.py` 56건.
