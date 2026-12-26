@@ -602,3 +602,53 @@ async def test_token_log_keys_are_not_revalidated_as_calendar_and_watch_off_hold
     app.save()
     await app.tick()
     assert key in app.state["jobs"] and web.posts == []         # 감시 OFF → 미검증 일정 발송 보류
+
+
+async def test_fallback_queued_imminent_alert_resurfaces_after_temporary_resolution(tmp_path):
+    """Slack 503 → 큐 보관 → 충돌 해소(일시적) → 일정 임박 → P0 임박 알림 1회 전달."""
+    base = datetime(2026, 12, 29, 8, 0, tzinfo=KST)             # 데이 08:00~20:00
+    shift = _row("데이", base, 12, rid="sh1", updated="u1")
+    meeting = _row("회의", base + timedelta(hours=2, minutes=30), 1, rid="ev1", updated="u1")   # 10:30~11:30
+
+    class SwitchCalendar:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def events(self, start, end):
+            return list(self.rows)
+
+    class FlakyWeb(RecordingWeb):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def post(self, channel, text, **kwargs):
+            if self.fail:
+                self.attempts.append({"text": text})
+                raise RuntimeError("Slack 503 service unavailable")
+            return await super().post(channel, text, **kwargs)
+
+    key = "calendar:ev1:u1"
+    web = FlakyWeb()
+    source = SwitchCalendar([shift, meeting])
+    clock = Clock(base)                                          # 08:00 — 10:30 일정은 아직 임박 아님(P1 충돌)
+    app = Daemon(tmp_path, web, Demo_ledger(),
+                 _env(WATCH_SLACK="0", FALLBACK_AFTER="2", FALLBACK_COOLDOWN_S="300"), True,
+                 calendar_source=source, clock=clock)
+    await app.tick()
+    assert key in app.state["done"] and key not in app.state["jobs"]       # P1 을 폴백 큐에 보관하고 키를 done 에
+    entry = next(e for e in app.notifier.entries if e.get("key") == key)
+    assert entry["status"] == "queued" and web.posts == []
+    # 근무가 잠깐 바뀌어 충돌이 해소 → 큐 항목은 취소되지만 일정은 살아있으므로 done 에서도 빼야 한다
+    clock.now = base + timedelta(minutes=5)
+    source.rows = [meeting]
+    await app.tick()
+    assert entry["status"] == "cancelled"
+    assert key not in app.state["done"]
+    # 일정이 임박하면 같은 키로 P0 임박 알림이 실제로 나간다(Slack 복구)
+    web.fail = False
+    clock.now = base + timedelta(minutes=45)                     # 08:45 — 10:30 은 1시간 45분 뒤
+    source.rows = [shift, meeting]
+    await app.tick()
+    urgent_posts = [p for p in web.posts if "임박 일정 알림" in (p["text"] or "") and "회의" in (p["text"] or "")]
+    assert len(urgent_posts) == 1

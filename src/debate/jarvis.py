@@ -768,7 +768,29 @@ class Daemon:
             key = entry.get("key")
             return self._calendar_parent_key(key) is not None and not self._calendar_job_allowed(key)
 
+        # 폴백 큐 취소도 일시적 해소와 영구 폐기를 구분한다 — Slack 장애로 폴백 큐에 보관된 P1 알림은
+        # process() 가 이미 그 키를 done 에 넣은 상태다. 일시적 해소로 큐 항목을 취소할 때 done 에서 그 키를
+        # 빼지 않으면, 나중에 같은 일정이 임박해도 done 때문에 P0 임박 알림이 막혀 유실된다.
+        # cancel_queued 는 queued 만 건드리므로 이미 전달됐거나 ambiguous 인 항목은 재활성화하지 않는다.
+        stale_entries = [e for e in self.notifier.entries if e.get("status") == "queued" and _queued_stale(e)]
         cancelled += self.notifier.cancel_queued(_queued_stale, reason="calendar_stale")
+        done_now = s.get("done") or []
+        released = []
+        for entry in stale_entries:
+            key = entry.get("key")
+            parent = self._calendar_parent_key(key)
+            end = ends.get(parent)
+            if parent is None or end is None or end <= now:
+                continue                              # 영구 폐기 — done 에 둔다(다시 안 온다)
+            for k in {key, parent}:
+                while k in done_now:
+                    done_now.remove(k)
+            released.append(parent)
+            log = s.setdefault("calendar_cancelled", [])
+            log.append({"key": str(key)[:160], "at": now.isoformat(), "permanent": False})
+            s["calendar_cancelled"] = log[-50:]
+        if released:
+            self.save()
         return cancelled
 
     def queue_weekly(self, now, calendar_rows):
