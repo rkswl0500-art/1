@@ -123,7 +123,7 @@ SPREAD_WARN_PCT_DEFAULT = 0.3
 SPREAD_WARN_PCT_MAX = 50.0
 QUARANTINE_KEYS = ("index", "id", "reason")
 TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log",
-            "partial")
+            "partial", "adapters")
 STAT_KEYS = ("received", "accepted", "quarantined", "deduped", "filtered", "superseded")
 FETCH_LOG_KEYS = ("url", "ok", "error", "items", "attempts")
 ALLOWED_CONTENT_TYPES = (
@@ -1769,6 +1769,16 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
             stale += 1
         else:
             fresh += 1
+    adapters_map = data.get("adapters")
+    if adapters_map is not None:
+        if not isinstance(adapters_map, dict) or not 1 <= len(adapters_map) <= MAX_ITEMS:
+            raise SignalError("signals.adapters: 어댑터 id → 설정 지문 객체가 필요합니다")
+        for key, value in adapters_map.items():
+            if (not isinstance(key, str) or not 1 <= len(key) <= 40
+                    or not all(ch.isalnum() or ch in "_-." for ch in key)):
+                raise SignalError("signals.adapters: 어댑터 id 가 올바르지 않습니다")
+            if not isinstance(value, str) or not 8 <= len(value) <= 64 or any(c not in "0123456789abcdef" for c in value):
+                raise SignalError("signals.adapters: 설정 지문(소문자 hex)이 필요합니다")
     warnings: list[str] = []
     partial = data.get("partial")
     if partial is not None:
