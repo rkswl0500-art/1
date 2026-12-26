@@ -1906,6 +1906,43 @@ def signals_cli(args):
     print(f"저장: {path}")
 
 
+def bot_cli(args):
+    """v21 — 대화형 봇 명령 한 번 실행(--ask) 또는 Slack 이벤트 페이로드 드라이런(--bot-dry-run)."""
+    from . import bot_commands
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    now = _digest_now(args.ask_now)
+    try:
+        router = bot_commands.BotRouter(Path.cwd(), env, now_fn=lambda: now)
+    except ValueError as exc:
+        _fail2(f"봇 설정 오류: {exc}")
+    if args.bot_dry_run:
+        path = Path(args.bot_dry_run)
+        if not path.is_file():
+            _fail2(f"--bot-dry-run: 이벤트 파일이 없습니다 ({path})")
+        try:
+            payload = json.loads(path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            _fail2("--bot-dry-run: JSON 이 아닙니다")
+        result = bot_commands.dry_run_event(payload, router=router, now=now)
+        if args.ask_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result.get("reply") or f"(응답 없음 — {result.get('status')} · {result.get('reason')})")
+        return
+    user = args.ask_user if args.ask_user is not None else "local-cli"
+    channel = args.ask_channel if args.ask_channel is not None else "local-cli"
+    result = router.ask(args.ask, user=user, channel=channel, now=now)
+    if args.ask_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("reply"):
+        print(result["reply"])
+    else:
+        print(f"(차단됨 — {result.get('status')} · {result.get('reason')})")
+
+
 def connectors_cli(args):
     """--connectors: 읽기 전용 입력 커넥터의 출처·갱신 시각·유효기간을 보여준다(외부 호출 0)."""
     if (Path.cwd() / ".env").exists():
@@ -2349,6 +2386,14 @@ def main():
                         help="--collect-signals 결과를 출력만 하고 저장하지 않음")
     parser.add_argument("--validate-signals", default=None, metavar="PATH",
                         help="signals.json(또는 그 폴더) 검증 — 구조·화이트리스트·신선도 (외부 호출 0)")
+    parser.add_argument("--ask", default=None, metavar="TEXT",
+                        help="v21 — 대화형 봇 명령 한 번 로컬 실행: 상태·근무·카드·시그널·브리핑·주간·무료전환·도움말 (읽기 전용 · 외부 호출 0)")
+    parser.add_argument("--ask-user", default=None, metavar="ID", help="--ask 발신자 ID (BOT_ALLOWED_USERS 대조 · 기본 local-cli)")
+    parser.add_argument("--ask-channel", default=None, metavar="ID", help="--ask 채널 ID (BOT_ALLOWED_CHANNELS 대조 · 기본 local-cli)")
+    parser.add_argument("--ask-now", default=None, metavar="ISO", help="--ask/--bot-dry-run 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--ask-json", action="store_true", help="--ask/--bot-dry-run 결과를 JSON 으로 출력")
+    parser.add_argument("--bot-dry-run", default=None, metavar="FILE",
+                        help="v21 — Slack 이벤트 페이로드 JSON 한 건을 드라이런(게시 0 · BOT_COMMANDS_ENABLED=1 필요)")
     parser.add_argument("--connectors", action="store_true",
                         help="읽기 전용 입력 커넥터 상태(출처·갱신 시각·유효기간) 출력 (외부 호출 0)")
     parser.add_argument("--connectors-dir", default=None, metavar="DIR",
@@ -2447,6 +2492,9 @@ def main():
         return
     if args.validate_signals is not None or args.collect_signals:
         signals_cli(args)
+        return
+    if args.ask is not None or args.bot_dry_run:
+        bot_cli(args)
         return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)
