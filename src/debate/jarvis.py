@@ -2948,13 +2948,25 @@ def main():
     parser.add_argument("--pipeline-export", action="store_true",
                         help="--pipeline-dry-run 첫 단계로 gog --readonly 캘린더 export 실행(읽기 전용)")
     args = parser.parse_args()
+    # v27 — 기억 명령의 모든 검증을 다른 어떤 작업보다 **먼저** 끝낸다(다른 명령으로 진입 금지).
     _mem_main = [args.remember is not None, args.recall is not None, args.forget is not None,
                  bool(args.context_summary)]
+    _mem_aux = any((args.tag is not None, args.ttl_hours is not None, args.memory_now is not None,
+                    args.memory_path is not None, args.memory_source is not None, args.memory_json))
+    if sum(_mem_main) > 1:
+        print("기억 명령은 한 번에 하나만: --remember | --recall | --forget | --context-summary")
+        raise SystemExit(2)
+    if sum(_mem_main) == 0 and _mem_aux:
+        print("보조 기억 인자(--tag/--ttl-hours/--memory-now/--memory-path/--memory-source/--memory-json)는 "
+              "--remember/--recall/--forget/--context-summary 와 함께만 쓰세요")
+        raise SystemExit(2)
     if sum(_mem_main) == 1:
         _conflicts = _other_action_flags(args)
         if _conflicts:
             print(f"기억 명령 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
             raise SystemExit(2)
+        memory_cli(args)
+        return
     if args.pii_scan is not None:
         pii_cli(args)
         return
@@ -2964,20 +2976,6 @@ def main():
     if args.init_env_check:
         init_env_check_cli(args)
         return
-    mem_main = [args.remember is not None, args.recall is not None, args.forget is not None,
-                bool(args.context_summary)]
-    mem_aux = any((args.tag is not None, args.ttl_hours is not None, args.memory_now is not None,
-                   args.memory_path is not None, args.memory_source is not None, args.memory_json))
-    if sum(mem_main) > 1:
-        print("기억 명령은 한 번에 하나만: --remember | --recall | --forget | --context-summary")
-        raise SystemExit(2)
-    if sum(mem_main) == 1:
-        memory_cli(args)
-        return
-    if mem_aux:
-        print("보조 기억 인자(--tag/--ttl-hours/--memory-now/--memory-path/--memory-source/--memory-json)는 "
-              "--remember/--recall/--forget/--context-summary 와 함께만 쓰세요")
-        raise SystemExit(2)
     if args.update_card:
         update_card_cli(args)
         return

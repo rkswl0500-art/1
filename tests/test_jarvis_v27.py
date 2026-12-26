@@ -236,6 +236,13 @@ def test_memory_cli_end_to_end_and_guards(tmp_path):
     assert run("--remember", "태그 없음").returncode == 2
     assert run("--remember", "a", "--tag", "pref", "--rollback-switches").returncode == 2
     assert run("--remember", "a", "--tag", "pref", "--archive").returncode == 2
+    # 다른 작업 명령이 먼저 실행되지 않는다 — 기억 검증이 항상 먼저(종료 코드 2 · 파일 변경 0)
+    p = run("--remember", "a", "--recall", "a", "--write-env-template")
+    assert p.returncode == 2 and not (tmp_path / ".env").exists()
+    p = run("--memory-path", "x.jsonl", "--write-env-template")
+    assert p.returncode == 2 and not (tmp_path / ".env").exists() and not (tmp_path / "x.jsonl").exists()
+    p = run("--remember", "a", "--tag", "pref", "--pii-scan")
+    assert p.returncode == 2
     # 잘못된 --forget 인자는 형식부터 검증하고 입력값을 출력하지 않는다
     p = run("--forget", "카드 " + CARD)
     assert p.returncode == 2 and "4111" not in p.stdout and "형식" in p.stdout
