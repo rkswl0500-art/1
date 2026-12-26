@@ -497,6 +497,11 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
   ① **오래된 캐시는 복구로 세지 않는다**: 장애 복구는 어댑터 캐시에서 `collect_payloads` 신선도·검증을 통과한 항목만 건수에 넣는다. 304 응답도 지금 신선도 검증을 못 넘으면 어댑터 실패(`not_modified_stale`)로 처리하고 그 캐시는 버린다. 복구 불가능한 실패 출처는 스냅샷 `partial.dropped_sources` 와 "실패한 출처 N곳은 … 이번 브리핑에서 빠졌습니다" 로 명시.
   ② **설정 변경 뒤 이전 출처 복구 금지**: 어댑터 지문(`adapter_fingerprint`)이 URL·허용 도메인까지 포함하도록 넓히고, 직전 스냅샷 레코드를 무조건 되살리던 `_previous_items` 경로를 없앴다(같은 지문의 캐시가 있을 때만 복구). URL·도메인을 바꾼 뒤 수집이 실패하면 이전 도메인 데이터를 다시 저장하지 않고 `dropped_sources` 로 남긴다.
   `tests/test_jarvis_v23.py` 56건.
+- **v23 리뷰 4 보강 (아스트라 2건)** —
+  ① **설정 변경 뒤 옛 스냅샷 사용 금지**: 스냅샷에 선택 필드 `adapters`(어댑터 id → 설정 지문, 검증기 화이트리스트)를 남기고, `config_mismatch(snapshot, registry)` 로 현재 레지스트리와 비교한다. 어댑터 URL·허용 도메인·파싱 설정이 하나라도 바뀌면 기존 `signals.json` 은 **파일만 보존**하고 `refresh_before_brief`(existing_used=False · usable 0 · "어댑터 설정이 바뀌어 … 쓰지 않습니다") · `briefing_signals` · 데몬 `_digest_signals_state`(브리핑·능동 알림 `signal_feed`)가 쓰지 않는다.
+  ② **복구 건수 = 최종 통합 결과 기준**: `_attribute_recovery` 가 최종 스냅샷에서 살아남은 레코드(레코드 `source` 또는 `spread.min/max_source`)만 복구로 세고, 개별 검증을 통과했어도 최종 모순 격리로 사라지면 `fallback_items=0` · `dropped_sources` 로 정직하게 기록한다.
+  `tests/test_jarvis_v23.py` 59건.
+
 
 
 

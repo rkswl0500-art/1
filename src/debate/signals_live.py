@@ -487,6 +487,24 @@ def _item_passes_pii(item: dict, denylist) -> bool:
     return not pii_guard.scan_text(blob, denylist=denylist, source="signal-fallback")
 
 
+def _attribute_recovery(records, fallback_sources) -> tuple[set, dict]:
+    """최종 스냅샷에서 실제로 살아남은 복구(source 이름 또는 spread.min/max_source 로 등장)를 센다."""
+    wanted = set(fallback_sources)
+    counts: dict[str, int] = {}
+    for rec in records:
+        hit: set[str] = set()
+        if rec.get("source") in wanted:
+            hit.add(rec["source"])
+        spread = rec.get("spread")
+        if isinstance(spread, dict):
+            for key in ("min_source", "max_source"):
+                if spread.get(key) in wanted:
+                    hit.add(spread[key])
+        for name in hit:
+            counts[name] = counts.get(name, 0) + 1
+    return set(counts), counts
+
+
 def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | None = None, env=None,
                      fixture_dir: Path | str | None = None, fetcher=None, write: bool = True,
                      allow_network: bool = True) -> dict:
@@ -661,7 +679,6 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
     #   dropped_sources 로 "복구 불가"를 명시한다.
     failed_sources: set[str] = set()
     recovered_sources: set[str] = set()
-    fallback_items = 0
     for adapter, st in zip(registry["adapters"], statuses):
         if st["ok"]:
             continue
@@ -681,10 +698,14 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
         if probe_fb is None or not probe_fb["signals"]:
             continue                                   # 오래된 캐시는 복구 건수에 넣지 않는다
         payloads.append((source, chosen))
-        recovered_sources.add(source)
-        fallback_items += len(probe_fb["signals"])
+        recovered_sources.add(source)                  # 후보 — 최종 통합 결과에서 살아남은 것만 아래에서 확정
     snapshot = signals.collect_payloads(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
     clean = {k: v for k, v in snapshot.items() if not k.startswith("_")}
+    # v23 리뷰 — 복구 건수는 **최종 통합 결과** 기준: 개별 검증을 통과했어도 최종 스냅샷에서 모순 등으로
+    #   격리됐으면 복구된 레코드(source 또는 spread 의 min/max_source 로 등장)만 센다.
+    recovered_sources, recovery_counts = _attribute_recovery(clean.get("signals") or [], recovered_sources)
+    fallback_items = sum(recovery_counts.values())
+    clean["adapters"] = {a["id"]: adapter_fingerprint(a) for a in registry["adapters"]}
     warnings = list(snapshot.get("_warnings") or [])
     failed_list = sorted(failed_sources)
     dropped_list = sorted(failed_sources - recovered_sources)
@@ -719,16 +740,40 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
 
 
 # ── 브리핑 직전 재수집 훅 ─────────────────────────────────────────────────────
-def _existing_view(out_dir: Path, now: datetime, env) -> dict:
-    """기존 signals.json 의 브리핑 사용 가능 여부(없음·손상·오래됨·신선을 구분)."""
+def config_mismatch(snapshot, registry) -> str | None:
+    """v23 — 스냅샷의 어댑터 설정 지문이 현재 레지스트리와 다르면 사유(한국어). 같거나 레지스트리 스냅샷이 아니면 None.
+
+    레지스트리 스냅샷(`adapters` 기록 있음)은 어댑터 URL·허용 도메인·파싱 설정이 하나라도 바뀌면
+    기존 파일을 보존하되 브리핑·능동 알림에 쓰지 않는다.
+    """
+    if not isinstance(snapshot, dict) or "adapters" not in snapshot:
+        return None
+    recorded = snapshot.get("adapters")
+    if not isinstance(recorded, dict):
+        return "시그널 스냅샷의 어댑터 기록이 손상되었습니다 — 다시 수집이 필요해요"
+    current = {a["id"]: adapter_fingerprint(a) for a in (registry or {}).get("adapters") or []}
+    if recorded == current:
+        return None
+    changed = sorted(k for k in set(recorded) | set(current) if recorded.get(k) != current.get(k))
+    return (f"시그널 어댑터 설정이 바뀌어 기존 스냅샷을 쓰지 않습니다 — 다시 수집이 필요해요 "
+            f"(변경: {', '.join(changed[:5])})")
+
+
+def _existing_view(out_dir: Path, now: datetime, env, registry=None) -> dict:
+    """기존 signals.json 의 브리핑 사용 가능 여부(없음·손상·설정 불일치·오래됨·신선을 구분)."""
     path = out_dir / "signals.json"
     view = {"exists": path.is_file() and not path.is_symlink(), "valid": False, "usable": 0, "stale": 0,
-            "error": None, "snapshot": None}
+            "error": None, "snapshot": None, "mismatch": None}
     if not view["exists"]:
         return view
     try:
         data = signals.read_snapshot(path)
         summary = signals.validate_signals(data, now=now, env=env)
+        mismatch = config_mismatch(data, registry) if registry is not None else None
+        if mismatch:
+            view["error"] = "config_mismatch"
+            view["mismatch"] = mismatch
+            return view
         view.update({"valid": True, "snapshot": data, "stale": summary["stale"], "usable": summary["fresh"]})
     except signals.SignalError as exc:
         view["error"] = str(exc)[:120]
@@ -818,7 +863,7 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
 
     if dry_run:
         # 드라이런은 아무것도 저장하지 않았다 — 기존 파일 상태만 정직하게 덧붙인다.
-        view = _existing_view(out_dir, now, env)
+        view = _existing_view(out_dir, now, env, registry=registry)
         if view["valid"] and view["usable"] > 0:
             notices.append(f"기존 운영 스냅샷은 그대로입니다 — 신선 {view['usable']}건 (변경 0)")
         elif view["exists"]:
@@ -828,7 +873,7 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
         if check_briefing:
             result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env)
         return result
-    view = _existing_view(out_dir, now, env)
+    view = _existing_view(out_dir, now, env, registry=registry)
     if result["written"]:
         try:
             result["usable"] = len(signals.usable_signals(result["snapshot"], now=now, env=env))
@@ -844,22 +889,26 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
                        f"(갱신 시각 {str(view['snapshot'].get('generated_at'))[:16].replace('T', ' ')})")
     elif view["valid"]:
         notices.append(f"시그널이 오래됐거나 없어요 — 신선 0건(오래됨 {view['stale']}건). 브리핑은 '오래됨' 안내와 함께 계속합니다")
+    elif view.get("mismatch"):
+        notices.append(f"{view['mismatch']} — 기존 파일은 보존하고 브리핑에는 쓰지 않습니다")
     elif view["exists"]:
         notices.append(f"기존 시그널 스냅샷이 검증을 통과하지 못했어요 — 쓰지 않고 브리핑을 계속합니다 ({view['error']})")
     else:
         notices.append("시그널 미수집 — 스냅샷이 없어 브리핑에서 시그널 절을 비웁니다")
     if check_briefing:
-        result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env)
+        result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env, registry=registry)
     return result
 
 
-def briefing_signals(refresh: dict, *, out_dir: Path | str, now: datetime, env) -> dict:
+def briefing_signals(refresh: dict, *, out_dir: Path | str, now: datetime, env, registry=None) -> dict:
     """refresh_before_brief 결과 → 브리핑(build_digest/build_weekly)에 넘길 (signals, signals_error, notice).
 
     신선한 스냅샷이 있으면 그것을, 없으면 None + 솔직한 안내 문구를 돌려준다(숫자를 지어내지 않는다).
     """
     env = dict(os.environ) if env is None else dict(env)
-    view = _existing_view(Path(out_dir), now, env)
+    view = _existing_view(Path(out_dir), now, env, registry=registry)
+    if view.get("mismatch"):
+        return {"signals": None, "signals_error": view["mismatch"], "notice": None, "usable": 0}
     if view["valid"] and view["usable"] > 0:
         return {"signals": view["snapshot"], "signals_error": None, "notice": None, "usable": view["usable"]}
     if view["valid"]:
