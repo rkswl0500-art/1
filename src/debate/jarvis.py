@@ -2987,6 +2987,17 @@ def main():
                     args.memory_path is not None, args.memory_source is not None, args.memory_json))
     _chat_cmd = args.chat is not None
     _chat_aux = any((args.chat_session is not None, args.chat_now is not None, args.chat_json))
+    # v29 — 상황 브리핑 보조 인자(--now·--situational-json)는 어떤 다른 작업보다 먼저 검증한다
+    if args.now is not None or args.situational_json:
+        if not args.situational_brief or _chat_cmd or sum(_mem_main) == 1:
+            print("--now/--situational-json 은 --situational-brief 와 함께만 쓰세요")
+            raise SystemExit(2)
+        if args.now is not None:
+            try:
+                _digest_now(args.now)
+            except SystemExit:
+                print("--now 가 ISO 시각이 아닙니다")
+                raise SystemExit(2) from None
     if _chat_cmd and (sum(_mem_main) or _mem_aux):
         print("--chat 은 기억 명령(--remember/--recall/--forget/--context-summary)과 함께 쓸 수 없습니다")
         raise SystemExit(2)

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -44,6 +45,7 @@ MODE_TONES = {
 PRE_WINDOW = timedelta(hours=3)
 POST_WINDOW = timedelta(hours=3)
 SNOOZE_PREFIX = "알림 일시중지"
+SNOOZE_RE = re.compile(r"^알림 일시중지 ([0-9]{1,3})분$")
 PROMPT_HINT = '자연어로 물어보세요: python -m debate.jarvis --chat "이번 주 출근 언제야?"'
 
 
@@ -100,8 +102,45 @@ def detect_mode(plan: dict | None, now: datetime) -> dict:
             reason = "임박한 근무 없음(쉬는 날 낮·평일 비근무 시간)"
     if not provided:
         reason = "캘린더 스냅샷 없음 — 시간대만으로 판단: " + reason
+    coverage_unknown = bool(provided and not plan.get("coverage"))
+    if coverage_unknown:
+        reason += " · 캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않아요"
     return {"mode": mode, "label": MODE_LABELS[mode], "tone": MODE_TONES[mode], "reason": reason,
-            "calendar_provided": provided}
+            "calendar_provided": provided, "coverage_unknown": coverage_unknown}
+
+
+def is_snooze(rec: dict, now: datetime) -> bool:
+    """일시중지 메모 판정 — 정확한 제어 문구('알림 일시중지 N분') · tag=shift · 미래 만료 시각을 모두 만족해야 한다."""
+    return _match_snooze(rec, now) is not None
+
+
+def _match_snooze(rec: dict, now: datetime) -> dict | None:
+    note = str((rec or {}).get("note") or "")
+    if not SNOOZE_RE.fullmatch(note):
+        return None
+    if rec.get("tag") != "shift":
+        return None
+    exp = rec.get("expires_at")
+    if not exp:
+        return None
+    try:
+        exp_dt = datetime.fromisoformat(str(exp))
+    except ValueError:
+        return None
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=KST)
+    if exp_dt <= _kst(now):
+        return None
+    return {"note": note, "expires_at": str(exp), "id": rec.get("id")}
+
+
+def memory_counts_summary(items: list[dict]) -> str:
+    """대시보드 기본 표시용 — 기억 원문 없이 건수·분류만."""
+    if not items:
+        return "기억 — 저장된 기억 없음"
+    by_tag = {t: sum(1 for r in items if r.get("tag") == t) for t in memory_store.TAGS}
+    parts = [f"{memory_store.TAG_LABELS[t]} {by_tag[t]}" for t in memory_store.TAGS if by_tag[t]]
+    return f"기억 {len(items)}개 (" + " · ".join(parts) + ")"
 
 
 # ── 알림 항목 ────────────────────────────────────────────────────────────────
@@ -127,6 +166,11 @@ def collect_items(now: datetime, plan: dict, cards_summary: dict | None, free_pl
                            f"출근까지 {shifts._when(starts_in_min)}", "calendar"))
     if isinstance(cards_summary, dict) and cards_summary.get("provided"):
         for c in cards_summary.get("cards") or []:
+            if c.get("observed_stale"):
+                # 오래된 관측 — 금액·마감을 사실처럼 써서 긴급(P0/P1)으로 승격하지 않는다. 갱신 안내(P2)만.
+                items.append(_item("data", "P2", f"{c['name']} 카드 관측이 오래됨 — 갱신이 필요해요",
+                                   str(c.get("stale_reason") or "관측 시각이 오래됐어요"), "cards"))
+                continue
             remaining = c.get("remaining_to_target")
             deadline = c.get("deadline")
             if remaining and deadline:
@@ -141,13 +185,21 @@ def collect_items(now: datetime, plan: dict, cards_summary: dict | None, free_pl
                     prio, due = "P2", f"마감 D-{days_left}"
                 items.append(_item("card", prio, f"{c['name']} · {due} · 남은 실적 {int(remaining):,}원",
                                    "실적을 채우면 캐시백 조건을 지킵니다", "cards"))
-            if c.get("observed_stale"):
-                items.append(_item("data", "P2", f"{c['name']} 카드 관측이 오래됨 — 갱신이 필요해요",
-                                   str(c.get("stale_reason") or ""), "cards"))
+        stale_fixed: set[str] = set()
         for f in cards_summary.get("overdue_fixed_costs") or []:
+            if f.get("observed_stale"):
+                stale_fixed.add(str(f.get("name")))
+                items.append(_item("data", "P2", f"{f['name']} 고정비 관측이 오래됨 — 갱신이 필요해요",
+                                   "관측 시각이 오래돼 납부 판단을 보류했어요", "cards"))
+                continue
             items.append(_item("fixed", "P1", f"미납 {f['name']} {int(f['amount']):,}원",
                                "납부일이 지났어요", "cards"))
         for f in cards_summary.get("fixed_costs") or []:
+            if f.get("observed_stale"):
+                if str(f.get("name")) not in stale_fixed:
+                    items.append(_item("data", "P2", f"{f['name']} 고정비 관측이 오래됨 — 갱신이 필요해요",
+                                       "관측 시각이 오래돼 납부 판단을 보류했어요", "cards"))
+                continue
             if f.get("soon") and not f.get("autopay"):
                 items.append(_item("fixed", "P1", f"수동 납부 {f['name']} {int(f['amount']):,}원",
                                    f"납부일 {f['due'].month}/{f['due'].day} 임박", "cards"))
@@ -162,10 +214,12 @@ def collect_items(now: datetime, plan: dict, cards_summary: dict | None, free_pl
         items.append(_item("signals", "P2", f"시그널 한 줄: {signal_line}", "", "signals"))
     snooze = None
     for rec in memory_items or []:
-        note = str(rec.get("note") or "")
-        if note.startswith(SNOOZE_PREFIX):
-            snooze = {"note": note, "expires_at": rec.get("expires_at"), "id": rec.get("id")}
+        matched = _match_snooze(rec, now)
+        if matched is not None:
+            if snooze is None:
+                snooze = matched
             continue
+        note = str(rec.get("note") or "")
         exp = rec.get("expires_at")
         if exp:
             try:
@@ -219,13 +273,18 @@ def build(now: datetime, *, plan: dict | None, cards_summary: dict | None = None
         next_window = "지금"
 
     headline = _headline(mode, now, plan, snooze, items, passed, deferred)
+    notes_out = list(notes or [])
+    if mode_info.get("coverage_unknown"):
+        notes_out.append("캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않았어요")
     result = {
         "now": now.isoformat(), "mode": mode, "mode_label": mode_info["label"], "tone": mode_info["tone"],
         "reason": mode_info["reason"], "calendar_provided": mode_info["calendar_provided"],
+        "coverage_unknown": bool(mode_info.get("coverage_unknown")),
         "headline": headline, "passed": passed, "deferred": deferred, "deferred_count": len(deferred),
         "open_choices": open_choices, "snooze": snooze, "next_window": next_window,
         "memory_summary": memory_summary, "memory_count": len(memory_items or []),
-        "prompt_hint": PROMPT_HINT, "notes": list(notes or []), "external_calls": 0,
+        "prompt_hint": PROMPT_HINT, "notes": notes_out, "external_calls": 0,
+        "delivery": "preview_only",
     }
     result["text"] = render_text(result, plan=plan, now=now)
     return result
@@ -292,17 +351,23 @@ def render_text(result: dict, *, plan: dict | None = None, now: datetime | None 
     lines.append(f"· 지금 보여 드리는 것 ({len(result['passed'])}건)")
     lines += ["  " + _item_line(it) for it in result["passed"]] or ["  · 지금 급한 항목 없음"]
     if result["deferred"]:
-        if mode == "weekend_relaxed":
+        hide_titles = mode in ("on_shift", "night_quiet", "post_shift") or bool(result["snooze"])
+        if hide_titles:
+            # P0 만 보여 주는 모드 — 보류 항목 본문은 지금 화면에 쓰지 않는다(건수만)
+            lines.append(f"· 보류 {len(result['deferred'])}건 — {result['next_window']}에 모아서 (지금은 본문을 표시하지 않아요)")
+        elif mode == "weekend_relaxed":
             lines.append(f"· 열린 선택지 ({len(result['deferred'])}건) — 하고 싶은 것만 골라요")
+            lines += ["  " + _item_line(it) for it in result["deferred"][:6]]
         else:
-            lines.append(f"· 보류 ({len(result['deferred'])}건) — {result['next_window']}에 모아서")
-        lines += ["  " + _item_line(it) for it in result["deferred"][:6]]
-        if len(result["deferred"]) > 6:
-            lines.append(f"  · 외 {len(result['deferred']) - 6}건")
+            lines.append(f"· 보류 ({len(result['deferred'])}건) — 참고용(미리보기)")
+            lines += ["  " + _item_line(it) for it in result["deferred"][:6]]
+            if len(result["deferred"]) > 6:
+                lines.append(f"  · 외 {len(result['deferred']) - 6}건")
     if result.get("memory_summary") and "저장된 기억 없음" not in result["memory_summary"]:
         lines.append("· " + result["memory_summary"].replace("\n", "\n· "))
     for note in result.get("notes") or []:
         lines.append(f"· 참고: {note}")
+    lines.append("· 이 브리핑은 미리보기예요 — 알림 예약·발송을 제어하지 않아요")
     lines.append(f"· {result['prompt_hint']}")
     lines.append("· 외부 호출 0회 · 유료 0")
     return "\n".join(lines)

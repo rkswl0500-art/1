@@ -189,9 +189,98 @@ def test_status_page_shows_jarvis_mode_badge_memory_and_escapes(tmp_path):
     assert sit["mode"] == "pre_day" and "출근 준비" in sit["mode_label"]
     html_text = status_page.render_html(model)
     assert "자비스 모드" in html_text and "출근 준비" in html_text
-    assert "선호: 기억 &lt;b&gt;강조&lt;/b&gt; 표시" in html_text and "기억 요약" in html_text
-    assert "<b>강조</b>" not in html_text
+    # 기본(show_texts=False): 기억 원문은 HTML에 넣지 않고 건수·분류만
+    assert "선호: 기억" not in html_text and "강조" not in html_text
+    assert "기억 1개 (선호 1)" in html_text
     assert "--chat" in html_text
+    # 명시적 허용(show_texts=True)일 때만 원문 — 그래도 _esc 로 이스케이프
+    model2 = status_page.collect_status(mon, root, env, doctor_checks=None, show_texts=True)
+    html2 = status_page.render_html(model2)
+    assert "선호: 기억 &lt;b&gt;강조&lt;/b&gt; 표시" in html2 and "<b>강조</b>" not in html2
     cleaned = html_text.replace("http://www.w3.org/2000/svg", "")       # 인라인 SVG 네임스페이스만 예외
     assert "http://" not in cleaned and "https://" not in cleaned and "<script" not in html_text.lower()
     assert status_page.pii_check_html(html_text, env) == []
+
+
+def test_stale_card_and_fixed_cost_are_not_promoted_to_urgent():
+    mon = datetime(2026, 12, 28, 6, 0, tzinfo=KST)
+    rows = [_row("데이", mon.replace(hour=8), 12)]
+    cards = {"provided": True, "as_of": mon, "cards": [{
+        "name": "신한 B.Big", "spend": 247990, "target": 270000, "rate": 0.05, "cap": 30000,
+        "deadline": (mon.date() + timedelta(days=0)).isoformat(), "remaining_to_target": 22010,
+        "observed_stale": True, "stale_reason": "관측 오래됨"}],
+        "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": mon.date(), "autopay": False,
+                         "soon": True, "overdue": True, "observed_stale": True}],
+        "overdue_fixed_costs": [{"name": "통신요금", "amount": 55000, "due": mon.date(),
+                                 "observed_stale": True}], "warnings": [], "totals": {}}
+    res = situational.build(mon, plan=_plan(rows, mon), cards_summary=cards)
+    # 오래된 카드·고정비는 마감 D-0 여도 P0/P1 로 승격하지 않는다 — 갱신 필요 P2 만
+    assert not any(i["kind"] in ("card", "fixed") for i in res["passed"])
+    assert not any(i["priority"] in ("P0", "P1") and i["kind"] in ("card", "fixed") for i in res["deferred"])
+    data_items = [i for i in res["deferred"] if i["kind"] == "data"]
+    assert data_items and all(i["priority"] == "P2" for i in data_items)
+    assert any("카드 관측이 오래됨" in i["title"] for i in data_items)
+    assert any("고정비 관측이 오래됨" in i["title"] for i in data_items)
+    assert "남은 실적" not in res["text"]                     # 오래된 금액을 사실처럼 표시하지 않음
+
+
+def test_snooze_requires_exact_phrase_shift_tag_and_future_expiry():
+    mon = datetime(2026, 12, 28, 6, 0, tzinfo=KST)
+    rows = [_row("데이", mon.replace(hour=8), 12)]
+    cards = _cards_summary(mon, deadline_days=2)
+    future = _iso(mon + timedelta(minutes=30))
+    past = _iso(mon - timedelta(minutes=30))
+    base = {"id": "mem-aaaaaaaa", "tag": "shift", "note": "알림 일시중지 60분", "expires_at": future}
+    ok = situational.build(mon, plan=_plan(rows, mon), cards_summary=cards, memory_items=[base])
+    assert ok["snooze"] is not None and ok["deferred_count"] >= 1
+    negatives = [
+        {**base, "note": "알림 일시중지 필요 없음"},            # 정확 문구 아님
+        {**base, "note": "알림 일시중지 60분 그리고 장보기"},     # fullmatch 아님
+        {**base, "tag": "pref"},                               # 태그 불일치
+        {**base, "expires_at": None},                          # TTL 없음
+        {**base, "expires_at": past},                          # 이미 만료
+        {**base, "expires_at": "not-a-date"},                  # 형식 오류
+    ]
+    for rec in negatives:
+        res = situational.build(mon, plan=_plan(rows, mon), cards_summary=cards, memory_items=[rec])
+        assert res["snooze"] is None, rec
+
+
+def test_shift_modes_hide_deferred_titles_and_mark_preview_and_coverage():
+    mon = datetime(2026, 12, 28, tzinfo=KST)
+    rows = [_row("데이", mon.replace(hour=8), 12), _row("데이", mon.replace(hour=8) + timedelta(days=1), 12)]
+    now = mon.replace(hour=14)
+    res = situational.build(now, plan=_plan(rows, now), cards_summary=_cards_summary(now, deadline_days=2),
+                            signal_line="USD/KRW 1462.5")
+    assert res["mode"] == "on_shift" and res["deferred_count"] >= 1
+    assert "USD/KRW 1462.5" not in res["text"]                  # 보류 본문은 지금 표시하지 않음
+    assert f"보류 {res['deferred_count']}건" in res["text"]
+    assert "미리보기" in res["text"] and res["delivery"] == "preview_only"
+    # 조회 범위(coverage) 미확인 → 휴무로 단정하지 않는다는 표시
+    sat = datetime(2026, 12, 26, 17, 0, tzinfo=KST)
+    wk = [_row("데이", mon.replace(hour=8), 12)]
+    res2 = situational.build(sat, plan=_plan(wk, sat))
+    assert res2["mode"] == "weekend_relaxed" and res2["coverage_unknown"] is True
+    assert any("조회 범위 미확인" in n for n in res2["notes"]) and "조회 범위 미확인" in res2["text"]
+    assert res2["delivery"] == "preview_only"
+
+
+def test_cli_rejects_situational_aux_with_other_commands_before_saving(tmp_path):
+    root = tmp_path / "root"
+    snap = root / "state" / "snapshots"
+    snap.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("DIGEST_SNAPSHOT_DIR", "JARVIS_MEMORY_PATH")}
+    env.update({"PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-m", "debate.jarvis", *args], cwd=root,
+                              capture_output=True, text=True, timeout=60, env=env)
+
+    p = run("--remember", "메모", "--tag", "fact", "--now", "bad-date")
+    assert p.returncode == 2 and not (root / "state" / "memory.jsonl").exists()
+    p = run("--remember", "메모", "--tag", "fact", "--now", _iso(datetime(2026, 12, 28, 6, 0, tzinfo=KST)))
+    assert p.returncode == 2 and not (root / "state" / "memory.jsonl").exists()
+    p = run("--chat", "상태", "--situational-json")
+    assert p.returncode == 2
+    p = run("--situational-brief", "--now", "bad-date")
+    assert p.returncode == 2

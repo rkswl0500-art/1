@@ -353,11 +353,18 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
     try:
         from . import situational as situational_mod
         memory_items: list[dict] = []
-        mem_summary = "기억 요약 — 저장된 기억 없음"
+        mem_summary = "기억 — 저장된 기억 없음"
         try:
             mem_store = situational_mod.memory_store.MemoryStore(root, env)
-            memory_items = mem_store.active(now)
-            mem_summary = mem_store.summary(now=now, max_chars=240)
+            active_mem = mem_store.active(now)
+            if show_texts:
+                memory_items = active_mem
+                mem_summary = mem_store.summary(now=now, max_chars=240)
+            else:
+                # 기본(show_texts=False): 기억 **원문은 HTML에 넣지 않는다** — 건수·분류만.
+                # 일시중지 판정에 쓰려고 정확한 제어 문구('알림 일시중지 N분') 항목만 넘긴다(개인 메모 아님).
+                memory_items = [dict(r) for r in active_mem if situational_mod.is_snooze(r, now)]
+                mem_summary = situational_mod.memory_counts_summary(active_mem)
         except situational_mod.memory_store.MemoryStoreError:
             mem_summary = "기억 저장소를 읽지 못했어요 — 원본 보존 중"
         sig_line = None
@@ -495,7 +502,7 @@ def render_html(model: dict) -> str:
             f"<li><b>{_esc(it.get('priority'))}</b> · {_esc(it.get('title'))}</li>"
             for it in (sit.get("passed") or [])[:6])
         mem = sit.get("memory_summary") or ""
-        mem_html = (f"<p class='note'>기억 요약: {_esc(mem.replace(chr(10), ' · '))}</p>"
+        mem_html = (f"<p class='note'>기억: {_esc(mem.replace(chr(10), ' · '))}</p>"
                     if mem and "저장된 기억 없음" not in mem else "")
         parts.append(
             "<section><h2>자비스 모드</h2><div class='grid'>"
