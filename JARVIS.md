@@ -447,7 +447,7 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **Daemon 배선** — `DIGEST_SNAPSHOT_DIR/signals.json` 을 검증해 통합 브리핑·주간 브리핑·능동 평가(`signal_feed`)에 넘긴다. 검증 실패·없음이면 시그널 절 없음 · 시그널 트리거 0(fail-closed). `SLACK_FREE_PLAN_DATE` 로 무료 플랜 상태 줄 계산.
 - **봇 (v21 보강)** — `브리핑`/`주간` 응답이 시그널·무료 플랜 절을 포함하고, `시그널` 응답 끝에 "형식·신선도 검증만 통과 — 사실 검증은 아님" 문구를 붙인다.
 - **`replay_v22.py` (`--replay-v22`)** — 78개 단언: 신선/오래됨/형식오류/모순 피드 · 중복 시그널·중복 Slack 이벤트 · 허용목록(팀·사용자·채널) 밖 차단·일반 대화 무응답 · 429/타임아웃 회로 차단기(기존 스냅샷 보존) · 조용한 시간 P0 통과/P1 보류 · 쿨다운·멱등·발송 전 재검증 · `ALLOW_PAID_API=0`·실제 외부 HTTP 0 · 파이프라인 통합 · HTML·응답 XSS/PII 검사. 실행 중 `signals._default_http_get`/`_default_resolver` 를 차단 함수로 바꿔 실제 외부 호출 시도를 실측(0회)한다.
-- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 28건.
+- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 30건.
 
 - **v22 리뷰 보강 (아스트라 5건)** —
   ① **외부 시그널 P0 승인제**: `PROACTIVE_SIGNAL_P0`(기본 0) — 켜지 않으면 피드가 `severity="alert"` 라 적어도 시그널 트리거는 전부 P1(조용한 시간 보류). 켜면 alert 만 P0. 트리거 본문에 "자동 형식·신선도 검증만 통과(사실 미검증)" 문구. 외부 피드 텍스트에 개인정보(전화번호 등)가 있으면 수집 단계에서 `pii` 로 격리 + 표시 직전 `safe_signal_line`·트리거 생성 시 PII 검사(방어 이중화).
@@ -463,4 +463,9 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
   ③ **개인정보 금지어**: `JARVIS_PII_DENYLIST` 를 시그널 수집(`load_config.denylist`)·표시(`safe_signal_line(env)`)·능동 트리거(`signal_feed_triggers` denylist) 모두에 전달.
   ④ **입력 유형 재해석 금지 강화**: `is_snapshot_shaped` 는 `schema`·`generated_at`·`quarantined`·`stats` 키가 하나라도 있으면 구조가 망가졌어도(예: `signals` 가 객체) 스냅샷으로만 판정.
   ⑤ **리플레이 정직성**: 리플레이 동안 `httpx.AsyncClient.send`·`httpx.Client.send` 도 차단·계측하고, 유료 호출은 `and True`/고정 0 대신 실제 `token_usage.jsonl`·`*.jsonl` 사용 로그, 데몬 예산 잔량(tokens 0·usd 0), 파이프라인 보고서(`paid_allowed=False`·`paid_api_calls=0`)로 확인. 폴백 보관 중 값 변경→취소·얹제 해제·새 회차→복구 전달 시나리오 추가.
-  `replay_v22` 78개 단언 · `tests/test_jarvis_v22.py` 28건.
+  `replay_v22` 78개 단언 · `tests/test_jarvis_v22.py` 30건.
+
+- **v22 리뷰 보강 3 (아스트라 회차 키·임계치 만료 2건)** —
+  ① **같은 분 취소·재등록 회차 키 충돌 방지**: `queue_triggers` 가 새 작업 키가 이미 jobs·done·alert_keys 에 있으면 `#r<n>` 회차 접미사로 고유 키를 확정하고 `msg_key` 를 그 키로 고정한다(Slack 메시지 ID 와 폴백 큐 ID 불일치·`-2` 접미사 방지).
+  ② **기존 임계치 트리거 만료 고정**: `threshold_triggers` 의 `expires` 를 `now+24h` → `as_of+24h` 로 — 같은 신호면 매 틱 지문이 같아 불필요한 취소·재등록이 없다.
+  `tests/test_jarvis_v22.py` 30건 · `replay_v22` 78 단언.

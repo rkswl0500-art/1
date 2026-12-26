@@ -290,7 +290,7 @@ def threshold_triggers(signals: list[dict] | None, now: datetime) -> list[dict]:
             message += f" {sig['note']}"
         out.append(_trigger(
             f"signal:{sig['id']}", "threshold", score, f"기준선 {verb} ({sig['label']})", message,
-            expires=now + timedelta(hours=24), source="signals",
+            expires=as_of + timedelta(hours=24), source="signals",      # 지금+24h 가 아니라 관측 시각 기준 고정
         ))
     return out
 
@@ -545,8 +545,17 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
         if not ok:
             continue
         key = job_key(trigger, now)
+        if key in existing:
+            # 같은 분 안에 취소·재등록되면 Minute 키가 겹친다 — 회차 접미사로 고유한 메시지 ID 확정
+            prefix = job_prefix(trigger)
+            rounds = proactive.setdefault("rounds", {})
+            n = int(rounds.get(prefix, 1) or 1) + 1
+            while f"{key}#r{n}" in existing:
+                n += 1
+            rounds[prefix] = n
+            key = f"{key}#r{n}"
         state["jobs"][key] = {
-            "notice": "proactive", "thread": None, "body": trigger["message"],
+            "notice": "proactive", "thread": None, "body": trigger["message"], "msg_key": key,
             "proactive_id": trigger["id"], "proactive_type": trigger["type"],
             "score": trigger["score"], "priority": trigger.get("priority", "P1"),
             "expires": trigger.get("expires"),

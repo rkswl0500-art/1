@@ -691,3 +691,38 @@ async def test_daemon_priority_digest_expires_mismatch_cancels(tmp_path):
                                          "proactive_digest": digest}) is True
     # 지문 일치해도 만료가 달라지면 취소
     assert app._proactive_job_state(trigger["id"], digest, trigger["message"], "P0", "2099-01-01T00:00:00+09:00") == "cancel"
+
+
+# ── v22 리뷰 보강 3 (아스트라 회차 키·임계치 만료 2건) ──────────────────────────
+def test_same_minute_reregistration_gets_unique_round_key():
+    env_p0 = {**ENV, "PROACTIVE_SIGNAL_P0": "1"}
+    snap = _snap(_feed(news=False))               # USD alert l2
+    t = datetime(2026, 12, 28, 0, 35, tzinfo=KST)
+    trigger_a = proactive.signal_feed_triggers(snap, t, env=env_p0)[0]
+    state = {"jobs": {}, "proactive": {"records": {}}, "done": [], "alert_keys": {}}
+    first = proactive.queue_triggers([trigger_a], state=state, now=t)
+    assert len(first) == 1 and first[0]["id"] == trigger_a["id"]
+    key1 = next(iter(state["jobs"]))
+    assert state["jobs"][key1]["msg_key"] == key1
+    # 같은 분 안에 취소되고 내용이 바뀐 트리거가 다시 등록된다
+    state["done"].append(key1)
+    state["jobs"].clear()
+    state["proactive"]["records"][trigger_a["id"]].pop("last_attempt", None)
+    trigger_b = {**trigger_a, "message": trigger_a["message"].replace("1462.5", "1466")}
+    second = proactive.queue_triggers([trigger_b], state=state, now=t)
+    assert len(second) == 1
+    key2 = next(iter(state["jobs"]))
+    assert key2 != key1 and key2.startswith(key1 + "#r") and state["jobs"][key2]["msg_key"] == key2
+    # 메시지 ID(키) 가 달라야 Slack ID 와 폴백 큐 ID 가 어긋나지 않는다
+    assert not key2.endswith("-2")
+
+
+def test_threshold_trigger_expires_is_pinned_to_as_of():
+    as_of = NOW - timedelta(hours=2)
+    signals_list = [{"id": "fx-usd", "label": "USD/KRW", "value": 1462.5, "threshold": 1450,
+                     "direction": "above", "as_of": as_of.isoformat()}]
+    early = proactive.threshold_triggers(signals_list, NOW)[0]
+    later = proactive.threshold_triggers(signals_list, NOW + timedelta(hours=1))[0]
+    assert early["expires"] == later["expires"]
+    assert proactive.trigger_digest(early) == proactive.trigger_digest(later)
+    assert datetime.fromisoformat(early["expires"]) == as_of + timedelta(hours=24)
