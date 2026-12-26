@@ -188,6 +188,10 @@ class FallbackNotifier:
         expires = _parse_iso(entry.get("expires"))
         return expires is not None and expires <= now
 
+    def _expired_key(self, key_id: str | None) -> bool:
+        """이미 만료 처리된 같은 업무 키가 있는지 — 재호출로 되살리지 않는다."""
+        return bool(key_id) and any(e.get("id") == key_id and e.get("status") == "expired" for e in self.entries)
+
     # ── 상태·큐 파일 ─────────────────────────────────────────────────────────
     def _now(self) -> datetime:
         now = self._clock()
@@ -643,6 +647,16 @@ class FallbackNotifier:
                     return {"ts": None, "fallback": True, "queued_id": prior["id"],
                             "fallback_file": prior.get("payload_file"), "ambiguous": True, "skipped": True}
                 # found → 위에서 처리. 그 밖의 결과는 없으므로 여기 도달하지 않는다.
+            if prior is not None and self._is_expired(prior, now):
+                # 대기 중인 같은 키라도 기한이 지났으면 보내지 않는다(post() 직접 재전송 경로 포함).
+                prior["status"] = "expired"
+                prior["expired_at"] = now.isoformat()
+                self._save_queue()
+                return {"ts": None, "fallback": True, "queued_id": prior["id"],
+                        "fallback_file": prior.get("payload_file"), "skipped": True}
+            if prior is None and self._expired_key(key_id):
+                # 이미 expired 처리된 같은 업무 키는 재호출로 부활하지 않는다.
+                return {"ts": None, "fallback": True, "queued_id": key_id, "fallback_file": None, "skipped": True}
             if prior is not None and self._policy is not None and not self._policy(prior):
                 # 대기 중인 같은 키라도 지금 정책(조용한 시간 등)으로 보낼 수 없으면 재전송하지 않는다.
                 return {"ts": None, "fallback": True, "queued_id": prior["id"],
@@ -684,6 +698,9 @@ class FallbackNotifier:
                 await self._flush(channel, now)
             return reply if isinstance(reply, dict) else {"ok": True, "ts": None}
         # 폴백 모드이고 아직 시도할 때가 아니다 — Slack 을 부르지 않고 로컬에 쌓는다
+        blocked_key = hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12] if key else None
+        if self._expired_key(blocked_key):
+            return {"ts": None, "fallback": True, "queued_id": blocked_key, "fallback_file": None, "skipped": True}
         entry = self._queue(channel, text, thread_ts, now, key=key, blocks=blocks, fallback_text=fallback_text,
                             priority=priority, expires=expires)
         return {"ts": None, "fallback": True, "queued_id": entry["id"],

@@ -668,3 +668,42 @@ async def test_quiet_policy_applies_before_tick_alert_and_on_post_resend(tmp_pat
     clock.now = datetime(2026, 12, 28, 7, 31, tzinfo=KST)
     await app.tick()
     assert "P1 예산 경고" in [p["text"] for p in web.posts] and app.notifier.status()["queued"] == 0
+
+
+# ── v11 리뷰 3라운드 지적 회귀 테스트 ─────────────────────────────────────────
+async def test_direct_repost_of_expired_queued_entry_is_not_sent_and_does_not_revive(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    expires = datetime(2026, 12, 27, 19, 0, 30, tzinfo=KST).isoformat()
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await notifier.post("C1", "브리핑", key="briefing:2026-12-27:나이트", expires=expires, priority="P0")
+    assert notifier.status()["queued"] == 1 and len(web.attempts) == 1
+    # 기한이 지난 뒤 같은 키로 직접 다시 불러도 전송하지 않고, queued 항목은 expired 로 내린다
+    web.fail = False
+    clock.now = datetime(2026, 12, 27, 19, 31, tzinfo=KST)
+    r = await notifier.post("C1", "브리핑", key="briefing:2026-12-27:나이트", expires=expires, priority="P0")
+    assert r.get("skipped") is True and web.posts == [] and len(web.attempts) == 1
+    assert notifier.entries[0]["status"] == "expired" and notifier.status()["queued"] == 0
+    # 이미 expired 된 같은 업무 키는 재호출로 부활하지 않는다(새 큐 항목도 만들지 않는다)
+    r2 = await notifier.post("C1", "브리핑", key="briefing:2026-12-27:나이트", expires=expires, priority="P0")
+    assert r2.get("skipped") is True and web.posts == [] and len(notifier.entries) == 1
+    assert notifier.status()["expired"] == 1
+
+
+async def test_blocked_fallback_branch_does_not_revive_expired_key(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    expires = datetime(2026, 12, 27, 19, 0, 30, tzinfo=KST).isoformat()
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "1", "FALLBACK_COOLDOWN_S": "600"}, clock=clock)
+    await notifier.post("C1", "브리핑", key="k-exp", expires=expires)
+    web.fail = False
+    clock.now = datetime(2026, 12, 27, 19, 31, tzinfo=KST)
+    await notifier.post("C1", "브리핑", key="k-exp", expires=expires)       # → expired
+    assert notifier.entries[0]["status"] == "expired"
+    # 폴백 모드(쿨다운 중) 라서 blocked 분기로 가는 상황에서도 이미 expired 된 키는 되살아나지 않는다
+    notifier.state["fallback_active"] = True
+    notifier.state["next_probe_at"] = (clock.now + timedelta(seconds=600)).isoformat()
+    notifier._save_state()
+    r = await notifier.post("C1", "브리핑", key="k-exp", expires=expires)
+    assert r.get("skipped") is True and len(notifier.entries) == 1 and web.posts == []
+    assert notifier.entries[0]["status"] == "expired"
