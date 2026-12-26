@@ -285,13 +285,19 @@ def test_sanitize_calendar_window_covers_past_7_days():
     now = NOW
     raw = [
         _row("데이", now - timedelta(days=3), 12),
-        _row("데이", now - timedelta(days=8), 12),
+        _row("데이", now - timedelta(days=8), 12),          # 7일 경계 밖이지만 ±24h 여유가 걸쳐 있음(v18)
+        _row("데이", now - timedelta(days=9), 12),          # 여유 밖 → 버림
         _row("데이", now + timedelta(days=7), 12),
     ]
     rows, _dropped = snapshots.sanitize_calendar(raw, now=now)
-    assert len(rows) == 2
-    rows_strict, _ = snapshots.sanitize_calendar(raw, now=now, past_hours=24)
+    assert len(rows) == 3                                       # 과거 7일 + 경계 여유 24h
+    starts = sorted(r["start"]["dateTime"][:10] for r in rows)
+    assert (now - timedelta(days=9)).date().isoformat() not in starts
+    rows_strict, _ = snapshots.sanitize_calendar(raw, now=now, past_hours=24, margin_hours=0)
     assert len(rows_strict) == 1
+    rows_no_margin, _ = snapshots.sanitize_calendar(raw, now=now, margin_hours=0)
+    assert len(rows_no_margin) == 2
+    assert snapshots.CALENDAR_QUERY_MARGIN_HOURS == 24
 
 
 # ── 데몬·대시보드·능동 트리거 연결 ─────────────────────────────────────────────

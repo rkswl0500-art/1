@@ -14,13 +14,11 @@ def schedule(rows):
             duration = end - start
             start = start.replace(hour=20 if shift == "나이트" else 8, minute=0, second=0, microsecond=0)
             end = start + duration
-            # v17 — 종일(날짜만) 근무 기록은 원본이 24시간이라 그대로 두면 24시간 교대로 계산된다.
-            # 나이트처럼 최대 12시간으로 묶는다(데이·오피스 08:00~20:00, 나이트 20:00~익일 08:00).
-            date_only = "dateTime" not in (row.get("start") or {}) and "date" in (row.get("start") or {})
-            if shift == "나이트" or date_only:
-                # 로깅용으로 길게 잡아도 실제 나이트 근무는 20:00~익일 08:00(12시간)을 넘지 않는다.
-                # 브리핑·일정 충돌·조용한 시간이 모두 이 하나의 정규화를 쓴다.
-                end = min(end, start + timedelta(hours=12))
+            # v18 — 교대 근무는 교대 이름과 무관하게 **최대 12시간**이다(명시적 근무시간 규칙):
+            #   오피스·데이 : 08:00 출근 → 20:00 (최대 12시간), 나이트 : 20:00 출근 → 익일 08:00 (최대 12시간).
+            # 실제 카렌더의 '데이' 기록이 08:00~익일 09:00(25시간)·여러 날에 걸쳐 잡혀 있어도 그대로 합산하지 않는다.
+            # 브리핑·주간 합계·일정 움직임·조용한 시간이 모두 이 하나의 정규화를 쓴다.
+            end = min(end, start + timedelta(hours=12))
         events.append((start, end, title, shift, row))
     return sorted(events, key=lambda item: item[0])
 
