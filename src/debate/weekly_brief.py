@@ -108,6 +108,8 @@ def _shift_line(s: dict) -> str:
     line = f"{s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M} KST ({s['hours']:.1f}시간)"
     if s["corrected"]:
         line += f" — 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 {s['start']:%m/%d %H:%M} 보정"
+    if s.get("capped"):
+        line += f" — 로그 종료 {s['logged_end']:%m/%d %H:%M} → 최대 12시간 보정"
     return line
 
 

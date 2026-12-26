@@ -57,21 +57,25 @@ def normalize(rows) -> list[dict]:
     if not isinstance(rows, list):
         raise ValueError("calendar: 이벤트 목록(list)이 필요합니다")
     raw_by_row = {}
-    for start, _end, _title, shift, row in entries(rows):
+    for start, end, _title, shift, row in entries(rows):
         if shift:
-            raw_by_row[id(row)] = start
+            raw_by_row[id(row)] = (start, end)
     out: list[dict] = []
     last_key = None
     for start, end, _title, shift, row in briefing.schedule(rows):
         if not shift or end <= start:
             continue
-        raw = raw_by_row.get(id(row)) or start
+        raw, raw_end = raw_by_row.get(id(row)) or (start, start)
+        # v18 — 기록 길이를 출근 기준 시각에 그대로 붙인 '보정 전 종료'. 12시간을 넘으면 최대 12시간으로 잘린다.
+        logged_end = start + (raw_end - raw)
+        capped = bool(end < logged_end and shift != "나이트")
         key = (shift, start, end)
         if key == last_key:                      # 같은 근무가 두 번 들어온 경우(중복 행)는 한 번만
             continue
         last_key = key
         out.append({
             "kind": shift, "start": start, "end": end, "logged_start": raw,
+            "logged_end": logged_end, "capped": capped,
             "corrected": raw != _normalized_start(raw, shift),
             "hours": round((end - start).total_seconds() / 3600, 2),
         })
@@ -304,6 +308,8 @@ def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_
     fat = fatigue(rows, now, coverage=coverage)
     warnings = [f"{s['kind']} 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 출근 {s['start']:%m/%d %H:%M} KST 로 보정"
                 for s in upcoming if s["corrected"]]
+    warnings += [f"{s['kind']} 기록 종료 {s['logged_end']:%m/%d %H:%M} → 최대 12시간({s['start']:%H:%M}~{s['end']:%H:%M})으로 보정"
+                 for s in upcoming if s.get("capped")]
     return {
         "provided": True, "now": now, "lead_minutes": lead_minutes, "shifts": shifts,
         "current": current, "next": nxt,
@@ -331,6 +337,8 @@ def _shift_line(s: dict) -> str:
     line = f"{s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M} KST ({s['hours']:.1f}시간)"
     if s["corrected"]:
         line += f" · 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 {s['start']:%m/%d %H:%M} 보정"
+    if s.get("capped"):
+        line += f" · 로그 종료 {s['logged_end']:%m/%d %H:%M} → 최대 12시간 보정"
     return line
 
 

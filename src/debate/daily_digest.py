@@ -104,17 +104,20 @@ def shift_plan(calendar_rows, now: datetime, *, lead_minutes: int = SHIFT_LEAD_M
         raise DigestInputError("calendar: 이벤트 목록(list)이 필요합니다")
     normalized = briefing.schedule(calendar_rows)            # (start, end, title, shift, row)
     raw_by_row = {}
-    for start, _end, _title, shift, row in entries(calendar_rows):
+    for start, end, _title, shift, row in entries(calendar_rows):
         if shift:
-            raw_by_row[id(row)] = start
+            raw_by_row[id(row)] = (start, end)
     shifts = []
     for start, end, title, shift, row in normalized:
         if not shift or end <= now:
             continue
-        raw = raw_by_row.get(id(row)) or start
+        raw, raw_end = raw_by_row.get(id(row)) or (start, start)
+        logged_end = start + (raw_end - raw)
         shifts.append({
             "kind": shift, "title": title, "start": start, "end": end,
-            "logged_start": raw, "corrected": raw != _normalized_start(raw, shift),
+            "logged_start": raw, "logged_end": logged_end,
+            "corrected": raw != _normalized_start(raw, shift),
+            "capped": bool(end < logged_end and shift != "나이트"),
             "hours": round((end - start).total_seconds() / 3600, 1),
         })
     shifts.sort(key=lambda item: item["start"])
@@ -129,6 +132,10 @@ def shift_plan(calendar_rows, now: datetime, *, lead_minutes: int = SHIFT_LEAD_M
         if s["corrected"]:
             warnings.append(
                 f"{s['kind']} 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 출근 {s['start']:%m/%d %H:%M} KST 로 보정"
+            )
+        if s.get("capped"):
+            warnings.append(
+                f"{s['kind']} 기록 종료 {s['logged_end']:%m/%d %H:%M} → 최대 12시간({s['start']:%H:%M}~{s['end']:%H:%M})으로 보정"
             )
     return {
         "provided": True, "due": due, "now": now, "lead_minutes": lead_minutes,
@@ -171,6 +178,8 @@ def _shift_lines(plan: dict, *, horizon_hours: int = SHIFT_HORIZON_HOURS) -> lis
         line = f"다음 근무: {s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M} KST · 출근까지 {when}"
         if s["corrected"]:
             line += f" (로깅 {s['logged_start']:%H:%M} → 실제 {s['start']:%H:%M} 보정)"
+        if s.get("capped"):
+            line += f" (로그 종료 {s['logged_end']:%m/%d %H:%M} → 최대 12시간 보정)"
         if plan.get("due"):
             line += " · ⏰ 출근 60분 전 브리핑 시점"
         lines.append(line)

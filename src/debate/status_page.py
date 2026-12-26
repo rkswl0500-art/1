@@ -441,7 +441,8 @@ def render_html(model: dict) -> str:
         week_lines = "".join(
             f"<li><span class='dot' style='background:{SHIFT_COLORS.get(s['kind'], '#64748b')}'></span>"
             f"{_esc(s['kind'])} {_esc(s['start'].strftime('%m/%d %H:%M'))}~{_esc(s['end'].strftime('%m/%d %H:%M'))} "
-            f"({s['hours']:.1f}h)" + (" · 나이트 보정" if s.get("corrected") else "") + "</li>"
+            f"({s['hours']:.1f}h)" + (" · 나이트 보정" if s.get("corrected") else "")
+            + (" · 12시간 보정" if s.get("capped") else "") + "</li>"
             for s in week) or "<li>이번 주 예정된 근무 없음</li>"
         sleep = plan.get("sleep") or {}
         fat = plan.get("fatigue") or {}

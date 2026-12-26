@@ -2,9 +2,11 @@
 
 외부 게시·시트 쓰기·유료 API 호출 0 을 지키면서
 (선택) export → 스냅샷 → 주간/통합/능동/대시보드 → 보고서 가 한 번에 이어지는지,
-단계 오류 격리·오래된 스냅샷 fail-closed·개인정보 비노출·원자적 쓰기를 검증한다.
+단계 오류 격리 · 오래된/불신 입력 fail-closed · export-meta(해시·조회 시각) 검증 ·
+근무시간 12시간 규칙 · 개인정보 비노출 · 원자적 쓰기 · write=False 무저장 · 실행별 독립 폴더를 검증한다.
 """
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -14,14 +16,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from debate import archive, pipeline
+from debate import archive, briefing, pipeline, snapshots
 from debate.pipeline import coverage_range, run_pipeline
 from debate.watchers import calendar
 
 KST = ZoneInfo("Asia/Seoul")
-REPO = Path(__file__).resolve().parent.parent
 SUNDAY = datetime(2026, 12, 27, 21, 0, tzinfo=KST)          # 일요일 21:00 주간 브리핑 창
 COVERAGE = coverage_range(SUNDAY, 168)                       # [12/20 21:00, 1/3 21:00]
+QUERY = calendar.query_range(SUNDAY, 168)                     # export 요청 범위(±24h 여유)
 PERSONAL = "수민이 치과 예약"
 
 
@@ -33,10 +35,20 @@ def _event(summary, start, end, *, eid=None, updated="u1", status=None):
     return row
 
 
-def _make_raw(tmp_path, *, now=SUNDAY, cards_as_of=None, budget_day=None, personal=PERSONAL, cards=None):
+def _write_meta(src, *, fetched_at, from_dt=None, to_dt=None, sha_override=None):
+    raw_text = (src / "raw-calendar.json").read_text(encoding="utf8")
+    meta = {"from": (from_dt or QUERY[0]).isoformat(), "to": (to_dt or QUERY[1]).isoformat(),
+            "fetched_at": fetched_at.isoformat(), "readonly": True,
+            "events": len(json.loads(raw_text)),
+            "sha256": sha_override or hashlib.sha256(raw_text.encode("utf8")).hexdigest()}
+    (src / "export-meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf8")
+
+
+def _make_raw(tmp_path, *, now=SUNDAY, cards_as_of=None, budget_day=None, personal=PERSONAL, cards=None,
+              fetched_at=None, calendar_rows=None):
     src = tmp_path / "raw"
     src.mkdir(parents=True, exist_ok=True)
-    rows = [
+    rows = calendar_rows if calendar_rows is not None else [
         # 원본 08:00 로깅 나이트 → 정규화 12/21 20:00~12/22 08:00 (12h, 지난 7일 안)
         _event("나이트", datetime(2026, 12, 21, 8, 0, tzinfo=KST), datetime(2026, 12, 22, 9, 0, tzinfo=KST)),
         # 다음 주 데이 → 정규화 12/29 08:00~20:00 (12h)
@@ -45,6 +57,7 @@ def _make_raw(tmp_path, *, now=SUNDAY, cards_as_of=None, budget_day=None, person
         _event(personal, datetime(2026, 12, 29, 10, 0, tzinfo=KST), datetime(2026, 12, 29, 11, 0, tzinfo=KST)),
     ]
     (src / "raw-calendar.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
+    _write_meta(src, fetched_at=fetched_at or (now - timedelta(minutes=30)))
     card_doc = cards if cards is not None else {
         "as_of": (cards_as_of or (now - timedelta(hours=1))).isoformat(),
         "cards": [{"name": "카드A", "spend": 200000, "target": 300000, "rate": 0.667, "cap": 100000,
@@ -66,15 +79,17 @@ def _env():
 
 def test_pipeline_end_to_end_dry_run_ok_and_outputs(tmp_path):
     src = _make_raw(tmp_path)
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
-    assert report["ok"] is True
+    out_root = tmp_path / "out"
+    report = run_pipeline(src_dir=src, out_dir=out_root, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report["ok"] is True and report["outcome"] == "ok"
     st = report["stages"]
     assert st["export"]["skipped"] is True                      # export 안 켬
     for name in ("snapshots", "inputs", "weekly", "digest", "proactive", "status"):
         assert st[name]["ok"] is True and not st[name].get("skipped"), name
     assert report["external"] == {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0}
     assert report["coverage"] == [COVERAGE[0].isoformat(), COVERAGE[1].isoformat()]
+    out = Path(report["run_dir"])                              # 실행마다 독립 run-<시각>-<hex> 폴더
+    assert out.parent == out_root and out.name.startswith("run-")
     for name in ("calendar.json", "cards.json", "budget.json"):
         assert (out / "snapshots" / name).is_file()
     weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
@@ -86,21 +101,24 @@ def test_pipeline_end_to_end_dry_run_ok_and_outputs(tmp_path):
     assert "근무" in digest_md and "카드" in digest_md
     triggers = json.loads((out / "proactive" / "proactive.json").read_text(encoding="utf8"))
     assert isinstance(triggers, list) and any(t.get("id", "").startswith("card:") for t in triggers)
-    assert "능동" in (out / "proactive" / "proactive.txt").read_text(encoding="utf8") or triggers
+    assert (out / "proactive" / "proactive.txt").is_file()
     html = (out / "status.html").read_text(encoding="utf8")
     assert "자비스 상태 대시보드" in html and "최근 7일" in html
     saved = json.loads((out / "pipeline-report.json").read_text(encoding="utf8"))
-    assert saved["ok"] is True and saved["version"] == "v18"
+    assert saved["ok"] is True and saved["outcome"] == "ok" and saved["version"] == "18"
     assert "드라이런 파이프라인 보고서" in (out / "pipeline-report.md").read_text(encoding="utf8")
-    # 결과 파일 권한 0600 · 로컬 전용
     assert (out / "pipeline-report.json").stat().st_mode & 0o777 == 0o600
+    # 실행별 독립 폴더 — 두 번째 실행은 새 폴더에 쓰고 첫 폴더는 그대로
+    report2 = run_pipeline(src_dir=src, out_dir=out_root, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report2["run_dir"] != report["run_dir"] and Path(report2["run_dir"]).is_dir()
+    assert (out / "pipeline-report.json").is_file()
 
 
 def test_pipeline_never_leaks_personal_titles_in_outputs(tmp_path):
     src = _make_raw(tmp_path)
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
-    assert report["ok"] is True
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report["outcome"] == "ok"
+    out = Path(report["run_dir"])
     texts = []
     for path in out.rglob("*"):
         if path.is_file() and path.suffix in {".md", ".json", ".txt", ".html"}:
@@ -111,21 +129,21 @@ def test_pipeline_never_leaks_personal_titles_in_outputs(tmp_path):
     weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert "12/29 10:00~12/29 11:00 일정 (데이 근무와 겹침)" in weekly_md
     # 명시적으로 원문을 켜도 스냅샷에서 이미 익명화된 제목이라 원문이 나오지 않는다
-    out2 = tmp_path / "out2"
-    report2 = run_pipeline(src_dir=src, out_dir=out2, now=SUNDAY, env=_env(), coverage=COVERAGE, show_titles=True)
-    assert report2["ok"] is True
-    assert "수민이" not in (out2 / "weekly" / "weekly.md").read_text(encoding="utf8")
+    report2 = run_pipeline(src_dir=src, out_dir=tmp_path / "out2", now=SUNDAY, env=_env(), coverage=COVERAGE,
+                           show_titles=True)
+    assert report2["outcome"] == "ok"
+    assert "수민이" not in (Path(report2["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
 
 
 def test_pipeline_error_isolation_invalid_raw_cards_keeps_other_stages(tmp_path):
     src = _make_raw(tmp_path, cards={"as_of": SUNDAY.isoformat(), "cards": [{"name": "카드A", "spent": 1}],
                                      "secret_field": "x"})
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
     st = report["stages"]
-    assert report["ok"] is False
+    assert report["outcome"] == "failed" and report["ok"] is False
     assert st["snapshots"]["ok"] is False and "cards" in st["snapshots"]["error"]
     assert st["inputs"]["skipped"] is True
+    out = Path(report["run_dir"])
     assert not (out / "snapshots" / "calendar.json").exists()     # 검증 실패 → 아무 스냅샷도 안 씀(fail-closed)
     # 한 단계가 실패해도 나머지는 계속 돈다 — 빈 입력으로 정직하게 '없음' 표시
     for name in ("weekly", "digest", "proactive", "status"):
@@ -134,33 +152,124 @@ def test_pipeline_error_isolation_invalid_raw_cards_keeps_other_stages(tmp_path)
     assert "카드·고정비 스냅샷 없음" in (out / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert any("스냅샷 단계 실패" in n for n in report["notes"])
     saved = json.loads((out / "pipeline-report.json").read_text(encoding="utf8"))
-    assert saved["ok"] is False
+    assert saved["ok"] is False and saved["outcome"] == "failed"
 
 
-def test_pipeline_stale_inputs_are_excluded_fail_closed(tmp_path):
+def test_pipeline_stale_inputs_are_excluded_fail_closed_and_outcome_partial(tmp_path):
     src = _make_raw(tmp_path, cards_as_of=SUNDAY - timedelta(days=5), budget_day="2026-12-26")
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
-    assert report["ok"] is True
-    assert report["stages"]["inputs"]["detail"] == {"calendar": True, "cards": False, "budget": False}
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    # 입력 검증/최신성 실패는 '정상'으로 PASS 되지 않는다 — 부분 성공으로 구분
+    assert report["outcome"] == "partial" and report["ok"] is False
+    assert report["degraded_inputs"] == ["cards", "budget"]
+    assert report["stages"]["inputs"]["detail"] == {"calendar": True, "cards": False, "budget": False,
+                                                    "degraded": ["cards", "budget"]}
     notes = "\n".join(report["notes"])
     assert "카드 스냅샷 오래됨" in notes and "예산 스냅샷 오래됨" in notes
+    out = Path(report["run_dir"])
     weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert "카드·고정비 스냅샷 없음 — 건너뜀" in weekly_md and "예산 스냅샷 없음 — 건너뜀" in weekly_md
     assert "지난 7일 근무 12.0시간" in weekly_md                     # 신선한 캘린더는 그대로 쓴다
     triggers = json.loads((out / "proactive" / "proactive.json").read_text(encoding="utf8"))
     ids = [str(t.get("id")) for t in triggers]
     assert not any(i.startswith(("card:", "fixed:", "budget:")) for i in ids)
-    html = (out / "status.html").read_text(encoding="utf8")
-    assert "카드 스냅샷 없음" in html or "카드" in html
+
+
+def test_pipeline_calendar_untrusted_meta_or_stale_fetch_drops_calendar_and_coverage(tmp_path):
+    # ① export-meta 해시 불일치 → 캘린더·coverage 모두 쓰지 않는다(파일 mtime 이 새로워도)
+    src = _make_raw(tmp_path / "a")
+    _write_meta(src, fetched_at=SUNDAY - timedelta(minutes=30), sha_override="0" * 64)
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out_a", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report["outcome"] == "partial" and report["degraded_inputs"] == ["calendar"]
+    assert report["coverage"] is None
+    assert any("해시 불일치" in n for n in report["notes"])
+    assert "캘린더 없음" in (Path(report["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
+    # ② export-meta 조회 시각이 168시간 넘게 지남 → 스냅샷을 새로 만들어 mtime 이 새로워도 쓰지 않는다
+    src2 = _make_raw(tmp_path / "b", fetched_at=SUNDAY - timedelta(days=8))
+    report2 = run_pipeline(src_dir=src2, out_dir=tmp_path / "out_b", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report2["outcome"] == "partial" and "calendar" in report2["degraded_inputs"]
+    assert report2["coverage"] is None
+    assert any("조회 시각 오래됨" in n for n in report2["notes"])
+    # ③ export-meta 자체가 없으면 최신성·coverage 검증 불가 → 캘린더 제외
+    src3 = _make_raw(tmp_path / "c")
+    (src3 / "export-meta.json").unlink()
+    report3 = run_pipeline(src_dir=src3, out_dir=tmp_path / "out_c", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report3["outcome"] == "partial" and "calendar" in report3["degraded_inputs"]
+    assert report3["coverage"] is None
+    assert any("export-meta.json 없음" in n for n in report3["notes"])
+
+
+def test_pipeline_shift_hours_use_explicit_12h_rule_and_flag_long_logs(tmp_path):
+    # 실제 캘린더처럼 '데이'가 08:00~익일 09:00(25시간), '나이트'가 08:00~익일 09:00 으로 기록돼 있어도
+    # 교대 근무는 최대 12시간(데이 08:00~20:00, 나이트 20:00~08:00)으로 보정하고 표시한다.
+    now = SUNDAY
+    rows = [
+        _event("나이트", datetime(2026, 12, 21, 8, 0, tzinfo=KST), datetime(2026, 12, 22, 9, 0, tzinfo=KST)),
+        _event("데이", datetime(2026, 12, 28, 8, 0, tzinfo=KST), datetime(2026, 12, 29, 9, 0, tzinfo=KST)),
+        _event("데이", datetime(2027, 1, 8, 8, 0, tzinfo=KST), datetime(2027, 1, 10, 9, 0, tzinfo=KST)),
+    ]
+    src = _make_raw(tmp_path, now=now, calendar_rows=rows, cards_as_of=now - timedelta(days=5),
+                    budget_day="2026-12-26")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=now, env=_env(), coverage=COVERAGE)
+    out = Path(report["run_dir"])
+    weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "데이 12/28 08:00~12/28 20:00 KST (12.0시간)" in weekly_md
+    assert "로그 종료 12/29 09:00 → 최대 12시간 보정" in weekly_md
+    assert "25.0시간" not in weekly_md
+    assert "합계 1교대 · 12.0시간" in weekly_md                     # 다음 주(12/27 21:00~1/3 21:00)는 데이 12/28 한 교대
+    assert "지난 7일 근무 12.0시간" in weekly_md
+    # 49시간짜리 데이 블록도 12시간으로 capping 되고 이상 표시가 붙는다
+    norm = briefing.schedule(rows)
+    day = [e for e in norm if e[3] == "데이" and e[0].day == 8][0]
+    assert day[0] == datetime(2027, 1, 8, 8, 0, tzinfo=KST) and day[1] == datetime(2027, 1, 8, 20, 0, tzinfo=KST)
+    from debate import shifts
+    merged = shifts.normalize(rows)
+    night = [s for s in merged if s["kind"] == "나이트"][0]
+    assert (night["start"], night["end"], night["hours"]) == (
+        datetime(2026, 12, 21, 20, 0, tzinfo=KST), datetime(2026, 12, 22, 8, 0, tzinfo=KST), 12.0)
+    assert night["corrected"] is True and night["capped"] is False      # 나이트는 20:00 보정(12시간 상한은 원래 규칙)
+    day_s = [s for s in merged if s["kind"] == "데이" and s["start"].day == 28][0]
+    assert day_s["hours"] == 12.0 and day_s["capped"] is True and day_s["logged_end"] == datetime(2026, 12, 29, 9, 0, tzinfo=KST)
+    # 현장 digest 에도 보정 안내가 나온다
+    digest_md = (out / "digest" / "digest.md").read_text(encoding="utf8")
+    assert "최대 12시간 보정" in digest_md or "12시간" in digest_md
+
+
+def test_pipeline_snapshot_margin_keeps_boundary_night_shift(tmp_path):
+    # 원본 종료 12/20 16:00 은 '지난 7일' 시작(12/20 21:00)보다 앞서지만, 20:00 보정 나이트(20:00~12/21 04:00)는
+    # 창 안에 7시간이 걸친다 — 스냅샷 필터의 ±24시간 여유가 이 행을 남겨야 한다.
+    now = SUNDAY
+    night = _event("나이트", datetime(2026, 12, 20, 8, 0, tzinfo=KST), datetime(2026, 12, 20, 16, 0, tzinfo=KST))
+    kept, _ = snapshots.sanitize_calendar([night], now=now)
+    assert len(kept) == 1
+    dropped, _ = snapshots.sanitize_calendar([night], now=now, margin_hours=0)   # 여유 없으면 원본 시각으로 잘려 빠진다
+    assert dropped == []
+    src = _make_raw(tmp_path, now=now, calendar_rows=[night], cards_as_of=now - timedelta(days=5),
+                    budget_day="2026-12-26")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=now, env=_env(), coverage=COVERAGE)
+    weekly_md = (Path(report["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "지난 7일 근무 7.0시간" in weekly_md
+
+
+def test_pipeline_export_refuses_unsanitized_git_paths(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    src = repo / "raw"
+    with pytest.raises(ValueError):
+        pipeline.export_calendar(src, now=SUNDAY, window_hours=168,
+                                 runner=lambda argv: type("R", (), {"stdout": json.dumps({"ok": True, "data": {"result": []}})}))
+    assert not (repo / "raw").exists()                          # 쓰기 전에 거부 — 원본이 저장되지 않는다
+    with pytest.raises(ValueError):
+        run_pipeline(src_dir=tmp_path / "x", out_dir=repo / "out", now=SUNDAY, env=_env(), write=True)
 
 
 def test_pipeline_report_write_is_atomic_and_preserves_previous_on_failure(tmp_path, monkeypatch):
     src = _make_raw(tmp_path)
-    out = tmp_path / "out"
-    assert run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)["ok"] is True
-    before = (out / "pipeline-report.json").read_text(encoding="utf8")
-    weekly_before = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    out_root = tmp_path / "out"
+    first = run_pipeline(src_dir=src, out_dir=out_root, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert first["outcome"] == "ok"
+    first_dir = Path(first["run_dir"])
+    before = (first_dir / "pipeline-report.json").read_text(encoding="utf8")
     real = archive._atomic_text
 
     def flaky(path, text):
@@ -169,12 +278,12 @@ def test_pipeline_report_write_is_atomic_and_preserves_previous_on_failure(tmp_p
         return real(path, text)
 
     monkeypatch.setattr(pipeline.archive, "_atomic_text", flaky)
-    with pytest.raises(OSError):
-        run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
-    assert (out / "pipeline-report.json").read_text(encoding="utf8") == before      # 이전 보고서 보존
-    assert (out / "weekly" / "weekly.md").read_text(encoding="utf8") == weekly_before
-    leftovers = [p.name for p in out.rglob("*.tmp")]
-    assert leftovers == []                                                          # 임시 파일 잔여 없음
+    second = run_pipeline(src_dir=src, out_dir=out_root, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert second["outcome"] == "failed" and second["ok"] is False
+    assert "report_error" in second and "disk full" in second["report_error"]
+    assert not (Path(second["run_dir"]) / "pipeline-report.json").exists()      # 반쪽 파일 없음
+    assert (first_dir / "pipeline-report.json").read_text(encoding="utf8") == before   # 이전 보고서 보존
+    assert [p.name for p in Path(second["run_dir"]).rglob("*.tmp")] == []
     # 원자적 교체(os.replace)가 실패해도 대상은 이전 내용 그대로 · 임시 파일 정리
     target = tmp_path / "a.json"
     real(target, "old")
@@ -185,7 +294,25 @@ def test_pipeline_report_write_is_atomic_and_preserves_previous_on_failure(tmp_p
     assert list(tmp_path.glob("*.tmp")) == []
 
 
-def test_pipeline_export_stage_is_readonly_and_sets_coverage(tmp_path):
+def test_pipeline_write_false_writes_nothing_anywhere(tmp_path):
+    src = _make_raw(tmp_path)
+    before = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE,
+                          write=False)
+    assert report["written"] is False and report["outputs"] == {} and report["run_dir"] is None
+    assert report["outcome"] == "ok"
+    after = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    assert after == before                                       # src·out 어디에도 파일이 생기지 않는다
+    # write=False + export=True 도 raw-calendar.json·export-meta.json 을 건드리지 않는다
+    src_text = (src / "raw-calendar.json").read_text(encoding="utf8")
+    report2 = run_pipeline(src_dir=src, out_dir=tmp_path / "out2", now=SUNDAY, env=_env(), export=True,
+                           write=False, runner=lambda argv: (_ for _ in ()).throw(OSError("no gog")))
+    assert report2["stages"]["export"]["ok"] is False and report2["outcome"] == "failed"
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == before
+    assert (src / "raw-calendar.json").read_text(encoding="utf8") == src_text
+
+
+def test_pipeline_export_stage_is_readonly_hashes_raw_and_sets_coverage(tmp_path):
     src = tmp_path / "raw"
     calls = []
 
@@ -198,38 +325,42 @@ def test_pipeline_export_stage_is_readonly_and_sets_coverage(tmp_path):
         rows = [_event("나이트", datetime(2026, 12, 21, 8, 0, tzinfo=KST), datetime(2026, 12, 22, 9, 0, tzinfo=KST))]
         return Result(json.dumps({"ok": True, "data": {"result": rows}}, ensure_ascii=False))
 
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), export=True, runner=fake_runner)
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), export=True,
+                          runner=fake_runner)
     assert len(calls) == 1
     argv = calls[0]
     assert argv[:2] == ["gog", "--readonly"] and "calendar" in argv and "events" in argv
     assert "--from" in argv and "--to" in argv and "--all" in argv
-    start, end = calendar.query_range(SUNDAY, 168)                 # 요청 범위는 여유(±24h) 포함
-    assert argv[argv.index("--from") + 1] == start.isoformat() and argv[argv.index("--to") + 1] == end.isoformat()
+    assert argv[argv.index("--from") + 1] == QUERY[0].isoformat() and argv[argv.index("--to") + 1] == QUERY[1].isoformat()
     assert (src / "raw-calendar.json").is_file() and (src / "export-meta.json").is_file()
+    meta = json.loads((src / "export-meta.json").read_text(encoding="utf8"))
+    assert meta["sha256"] == hashlib.sha256((src / "raw-calendar.json").read_bytes()).hexdigest()
+    assert meta["fetched_at"] == SUNDAY.isoformat()
     assert report["stages"]["export"]["ok"] is True
-    # export 메타가 coverage_range 를 덮으므로 명시 없이도 검증 범위가 잡힌다
-    assert report["coverage"] == [COVERAGE[0].isoformat(), COVERAGE[1].isoformat()]
-    assert report["ok"] is True
-    # export 실패는 그 단계만 실패하고 나머지는 계속(남는 raw-cards/budget 이 있으면)
-    out2 = tmp_path / "out2"
-    report2 = run_pipeline(src_dir=tmp_path / "raw_fail", out_dir=out2, now=SUNDAY, env=_env(), export=True,
-                           runner=lambda argv: (_ for _ in ()).throw(subprocess.CalledProcessError(1, argv)),
-                           coverage=COVERAGE)
-    assert report2["stages"]["export"]["ok"] is False and report2["coverage"] == [COVERAGE[0].isoformat(),
-                                                                                 COVERAGE[1].isoformat()]
-    assert report2["stages"]["weekly"]["ok"] is True and report2["ok"] is False
+    assert report["coverage"] == [COVERAGE[0].isoformat(), COVERAGE[1].isoformat()]   # export 범위가 검증 범위를 덮음
+    # 카드·예산 raw 가 없어 입력은 제외되지만(부분 성공), export·snapshots·weekly 는 정상
+    assert report["outcome"] == "partial" and report["degraded_inputs"] == ["cards", "budget"]
+    assert report["stages"]["weekly"]["ok"] is True
+    # export 실패 — 그 단계만 실패하고 이전 원본(raw-calendar.json)은 쓰지 않는다
+    src2 = _make_raw(tmp_path / "f")
+    report2 = run_pipeline(src_dir=src2, out_dir=tmp_path / "out2", now=SUNDAY, env=_env(), export=True,
+                           runner=lambda argv: (_ for _ in ()).throw(subprocess.CalledProcessError(1, argv)))
+    assert report2["stages"]["export"]["ok"] is False
+    assert report2["stages"]["snapshots"]["skipped"] is True and report2["stages"]["inputs"]["skipped"] is True
+    assert report2["coverage"] is None
+    assert report2["degraded_inputs"] == ["calendar", "cards", "budget"]
+    assert report2["stages"]["weekly"]["ok"] is True and report2["outcome"] == "failed"
+    assert "캘린더 없음" in (Path(report2["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert any("이전 원본" in n for n in report2["notes"])
 
 
 def test_pipeline_coverage_outside_export_range_is_dropped(tmp_path):
     src = _make_raw(tmp_path)
-    meta = {"from": (SUNDAY - timedelta(days=7)).isoformat(), "to": SUNDAY.isoformat(), "events": 3}
-    (src / "export-meta.json").write_text(json.dumps(meta), encoding="utf8")
-    out = tmp_path / "out"
-    report = run_pipeline(src_dir=src, out_dir=out, now=SUNDAY, env=_env(), coverage=COVERAGE)
+    _write_meta(src, fetched_at=SUNDAY - timedelta(minutes=30), from_dt=SUNDAY - timedelta(days=7), to_dt=SUNDAY)
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
     assert report["coverage"] is None
-    assert any("export 범위 밖" in n for n in report["notes"])
-    weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert any("실제 export 범위 밖" in n for n in report["notes"])
+    weekly_md = (Path(report["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert "일부만 보일 수 있음" in weekly_md or "계산 불가" in weekly_md
 
 
@@ -241,8 +372,11 @@ def test_pipeline_cli_end_to_end(tmp_path):
             "--pipeline-coverage-start", COVERAGE[0].isoformat(), "--pipeline-coverage-end", COVERAGE[1].isoformat()]
     proc = subprocess.run(argv, cwd=str(tmp_path), capture_output=True, text=True, encoding="utf8", timeout=120)
     assert proc.returncode == 0, proc.stderr[-800:]
-    assert "드라이런 파이프라인 보고서" in proc.stdout
-    assert (out / "pipeline-report.json").is_file() and (out / "status.html").is_file()
-    assert (out / "weekly" / "weekly.md").is_file()
-    saved = json.loads((out / "pipeline-report.json").read_text(encoding="utf8"))
-    assert saved["ok"] is True and saved["external"]["slack_posts"] == 0
+    assert "드라이런 파이프라인 보고서" in proc.stdout and "✓ 정상" in proc.stdout
+    runs = sorted(out.glob("run-*"))
+    assert len(runs) == 1
+    run_dir = runs[0]
+    assert (run_dir / "pipeline-report.json").is_file() and (run_dir / "status.html").is_file()
+    assert (run_dir / "weekly" / "weekly.md").is_file()
+    saved = json.loads((run_dir / "pipeline-report.json").read_text(encoding="utf8"))
+    assert saved["outcome"] == "ok" and saved["external"]["slack_posts"] == 0

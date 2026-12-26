@@ -82,12 +82,21 @@ def _event_rows(raw) -> list:
     raise SnapshotError("calendar: 이벤트 목록(list) 또는 {'items': [...]} 가 필요합니다")
 
 
+# v18 — 원본 시각과 정규화된 근무 시각의 차이(나이트 08:00 로깅 → 20:00 보정 등)를 흡수하는 여유.
+# 데몬의 calendar.query_range 와 같은 ±24시간 여유를 스냅샷 필터에도 둔다 — 원본 시각으로만 자르면
+# 경계에 걸친 나이트(원본이 범위 시작보다 13시간 앞섬)가 스냅샷 단계에서 다시 빠진다.
+CALENDAR_QUERY_MARGIN_HOURS = 24
+
+
 def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = PAST_DAYS * 24,
-                      future_days: int = 8) -> tuple[list[dict], list[str]]:
+                      future_days: int = 8,
+                      margin_hours: int = CALENDAR_QUERY_MARGIN_HOURS) -> tuple[list[dict], list[str]]:
     """원본 캘린더 이벤트 → `[{summary, start, end}]` 만 남긴 목록(시간순).
 
     v17 — 창을 데몬과 같은 7일(과거 168시간 · 미래 8일)로 넓혔다. 과거 7일을 남겨야 주간 브리핑의
     '지난 7일 근무시간'이 조회 범위와 같은 데이터로 계산된다.
+    v18 — 필터 경계에 ±`margin_hours`(기본 24시간) 여유를 둔다. 원본 시각으로만 자르면 v17 이 확보한
+    나이트 보정 여유가 스냅샷 단계에서 다시 사라진다 — 실제 근무 구간 자르기는 정규화 뒤 coverage 로 한다.
     """
     now = _now(now)
     rows = _event_rows(raw)
@@ -138,7 +147,8 @@ def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = PAS
         end_dt, end_val = bounds["end"]
         if end_dt <= start_dt:
             continue
-        if end_dt <= now - timedelta(hours=past_hours) or start_dt >= now + timedelta(days=future_days):
+        if (end_dt <= now - timedelta(hours=past_hours + margin_hours)
+                or start_dt >= now + timedelta(days=future_days) + timedelta(hours=margin_hours)):
             continue
         out.append({"summary": title, "start": start_val, "end": end_val})
     out.sort(key=lambda r: r["start"].get("dateTime") or r["start"]["date"])

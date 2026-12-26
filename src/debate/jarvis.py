@@ -1936,8 +1936,11 @@ def pipeline_cli(args):
     except ValueError as exc:
         _fail2(f"--pipeline-dry-run: {exc}")
     print(pipeline.render_report(report))
-    if not report["ok"]:
+    # 결과 구분: ok → 0 · partial(입력 일부 제외) → 3 · failed(실패한 단계 있음) → 2
+    if report.get("outcome") == "failed":
         raise SystemExit(2)
+    if report.get("outcome") == "partial":
+        raise SystemExit(3)
 
 
 def pii_cli(args):
