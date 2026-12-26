@@ -7,12 +7,14 @@ Windows PC 에서 **프로젝트 폴더 안의 PowerShell** 기준입니다.
 ```powershell
 .\deploy\setup-windows.ps1
 .\.venv\Scripts\python.exe -m debate.jarvis --replay-v11
+.\.venv\Scripts\python.exe -m debate.jarvis --replay-week
 .\.venv\Scripts\python.exe -m debate.jarvis --doctor --online
 ```
 | 줄 | 하는 일 | 외부로 나가는 것 |
 | --- | --- | --- |
 | 1 | 설치(`.venv`) · pytest · `--dry-run` · `--doctor` | **없음** |
 | 2 | 통합 리허설 **50/50** (v10 39 + v11 11) | **없음** (외부 HTTP 0 · 유료 0) |
+| 2.5 | 7일 3교대 카오스 리플레이 **16/16** (168시간 · 672틱 · v13~v16 풀스택) | **없음** (Slack·제공자 모두 스텁 · 유료 0) |
 | 3 | 한국어 체크리스트 진단(Slack `auth.test` 만 무료로 확인) | **없음**(조회만) |
 
 ## ② 실전 전환 (정렬님 승인이 있을 때만 — 실제로 보냅니다)
@@ -56,5 +58,20 @@ WATCH_CALENDAR=1
 - `ALLOW_PAID_API=0` — 유료 단가 모델은 호출 자체를 막습니다. 이 값을 1로 바꾸기 전에는 과금 위험을 직접 판단하세요.
 - `DAILY_TOKENS` · `DAILY_USD` — 하루 상한. 넘으면 KST 자정까지 호출이 멈춥니다.
 - Slack 무료 플랜 전환 **2027-01-02**: 전환 전 마지막 `--archive`, `--verify-archive <폴더>` 로 무결성 확인, 전환 뒤 `.env` 에 `SLACK_FREE_PLAN=1`. 아카이브 원문은 공개 Git 에 올리지 않습니다.
+
+## v13~v16 새 기능 (모두 기본 OFF · 외부 호출 0 으로 먼저 확인)
+
+| 하고 싶은 것 | 명령 |
+| --- | --- |
+| 읽기 전용 입력 커넥터 상태 | `python -m debate.jarvis --connectors` |
+| 3교대 출퇴근·수면·피로도 계산 | `python -m debate.jarvis --shift-plan --shift-calendar state/snapshots/calendar.json` |
+| 능동 트리거 후보 미리보기 | `python -m debate.jarvis --proactive --connectors-dir state/snapshots` |
+| 일요일 21:00 주간 브리핑 미리보기 | `python -m debate.jarvis --weekly --dry-run --weekly-now 2026-12-27T21:00:00+09:00` |
+| 로컬 상태 대시보드 HTML 한 장 | `python -m debate.jarvis --render-status --status-out reports/status.html` |
+| 개인정보 유출 방지 스캔 | `python -m debate.jarvis --pii-scan` · `--pii-scan --pii-history` |
+| 7일 3교대 카오스 리플레이 | `python -m debate.jarvis --replay-week` |
+
+- 실운영에서 켜려면 `.env` 에 `PROACTIVE=1` · `WEEKLY_BRIEF=1` 중 필요한 것만 넣습니다(기본 OFF — 넣기 전에는 아무것도 달라지지 않습니다). 3교대 입력은 `JARVIS_CONNECTORS_DIR`, 금지어 목록은 `JARVIS_PII_DENYLIST` 입니다.
+- 대시보드 HTML 은 실데이터가 들어가므로 `reports/`(무시된 경로) 또는 저장소 밖에만 씁니다 — 공개 Git 에 커밋하지 않습니다.
 
 자세한 설명은 `GUIDE.md`(처음 설치) · `JARVIS.md`(기능별) · `RECOVERY.md`(장애 조치) · `CLOUD.md`(클라우드) 를 보세요.

@@ -775,7 +775,10 @@ class Daemon:
                     self.save()
                     await self.alert()
         if job.get("log"):
-            await self.post(self.channel, job["log"], thread_ts=job["thread"], key=f"{ts}:log")
+            # [TOKEN-LOG] 는 같은 작업이 다음 틱에 다시 돌면 내용이 달라진다(실패 추정 청구 → 폴백 호출 기록).
+            # 같은 키(ts:log)를 다른 본문에 쓰면 메시지 ID 가 겹춘다 → 조각 내용 해시를 키에 붙여 회차를 나눈다.
+            log_tag = hashlib.sha256(job["log"].encode()).hexdigest()[:8]
+            await self.post(self.channel, job["log"], thread_ts=job["thread"], key=f"{ts}:log:{log_tag}")
             del job["log"]
             self.save()
         if "body" not in job:
@@ -1112,8 +1115,12 @@ class Daemon:
         if s.get("filter_logs") and not quiet["quiet"]:
             try:
                 while s["filter_logs"]:
-                    await self.post(self.channel, report(s["filter_logs"][:25]),
-                                    key=f"filter-logs:{s['cursors'].get('slack', '0')}")
+                    chunk = s["filter_logs"][:25]
+                    body = report(chunk)
+                    # 같은 커서에서 나뉘어 나가는 [TOKEN-LOG] 조각마다 다른 메시지 ID — 조각 내용 해시를 키에 붙인다
+                    # (같은 키를 다른 본문에 재사용하면 Slack 이 같은 client_msg_id 로 보고 두 번째를 중복으로 버린다)
+                    chunk_tag = hashlib.sha256(body.encode()).hexdigest()[:8]
+                    await self.post(self.channel, body, key=f"filter-logs:{s['cursors'].get('slack', '0')}:{chunk_tag}")
                     del s["filter_logs"][:25]
                     self.save()
             except Exception as exc:
@@ -1460,6 +1467,17 @@ async def replay_v11_cli(args):
 
     report = await replay_v11.run_replay_v11(Path(args.out) if args.out else None)
     print(replay_v11.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
+async def replay_week_cli(args):
+    """v16 7일(168시간) 3교대 카오스 & 풀스택 리플레이 — 실제 Daemon.tick 경로 · 외부 요청 0."""
+    from . import replay_week
+
+    report = await replay_week.run_replay_week(Path(args.out) if args.out else None)
+    print(replay_week.render_markdown(report))
     print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
     if not report["result"]["ok"]:
         raise SystemExit(1)
@@ -1835,6 +1853,8 @@ def main():
                         help="게시 여부 불명(ambiguous) 폴백 항목을 사람이 대조한 뒤 다시 보내도록 승인합니다")
     parser.add_argument("--replay-v10", action="store_true",
                         help="v10 통합 E2E 리플레이 — 24시간 리플레이 + 무료 전환·폴백·preflight·통합 브리핑 검증(외부 요청 0)")
+    parser.add_argument("--replay-week", action="store_true",
+                        help="v16 7일(168시간) 3교대 카오스 & 풀스택 리플레이 (외부 요청 0 · 유료 0)")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -1969,6 +1989,8 @@ def main():
         asyncio.run(replay_v10_cli(args))
     elif args.replay_v11:
         asyncio.run(replay_v11_cli(args))
+    elif args.replay_week:
+        asyncio.run(replay_week_cli(args))
     else:
         asyncio.run(run(args))
 

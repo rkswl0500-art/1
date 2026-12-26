@@ -99,6 +99,13 @@ Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false  # 자동 시�
 | 모의 실행(클라우드) | `python -m debate.jarvis --dry-run --cloud` |
 | 하루 시뮬레이션 | `python -m debate.jarvis --replay` |
 | 통합 리허설(v11) | `python -m debate.jarvis --replay-v11` |
+| 7일 3교대 카오스 리플레이(v16) | `python -m debate.jarvis --replay-week` |
+| 로컬 상태 대시보드 HTML | `python -m debate.jarvis --render-status [--status-out 경로]` |
+| 개인정보(PII) 스캔 | `python -m debate.jarvis --pii-scan [경로...] [--pii-history]` |
+| 능동 알림 후보 미리보기 | `python -m debate.jarvis --proactive [--connectors-dir state/snapshots]` |
+| 주간 브리핑 미리보기 | `python -m debate.jarvis --weekly --dry-run --weekly-now 2026-12-27T21:00:00+09:00` |
+| 3교대 계획 계산 | `python -m debate.jarvis --shift-plan --shift-calendar state/snapshots/calendar.json` |
+| 입력 커넥터 상태 | `python -m debate.jarvis --connectors [--connectors-dir state/snapshots]` |
 | 통합 브리핑 미리보기 | `python -m debate.jarvis --digest --dry-run` |
 | 스냅샷 만들기·검증 | `python -m debate.jarvis --build-snapshots SRC_DIR` · `--validate-snapshots DIR` |
 | Slack 아카이브(모의) | `python -m debate.jarvis --archive --dry-run` |
@@ -107,3 +114,7 @@ Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false  # 자동 시�
 | 테스트 | `python -m pytest -q` |
 
 (위 `python` 은 `.\.venv\Scripts\python.exe` 를 뜻합니다.)
+
+## v13~v16 기능은 기본 OFF 입니다
+`.env` 에 `PROACTIVE=1`(카드 마감 D-7/D-3/D-1 · 고정비 · 예산 50%/80% · 로컬 신호 임계치 · 교대 피로도 · 출근 준비 능동 말걸기) · `WEEKLY_BRIEF=1`(일요일 21:00 주간 브리핑)을 넣기 전에는 이전과 똑같이 동작합니다.
+대시보드(`--render-status`)와 리플레이·스캔은 외부 호출 0 으로 언제든 돌려 볼 수 있습니다. 대시보드 HTML 에는 실데이터가 들어가니 `reports/`(무시된 경로)나 저장소 밖에만 저장하고 공개 Git 에 커밋하지 마세요.
