@@ -2,6 +2,8 @@
 
 집 PC를 꺼도 계속 감지하려면 상시 VM 한 대에서 Docker를 실행한다. 30분 간격으로 충분하면 Actions를 선택한다. 같은 채널에 두 배포를 동시에 켜면 중복 게시될 수 있다.
 
+> Oracle Cloud Always Free 로 24시간 운영할 때의 VM 생성·리전·이전(state/·.env)·tzdata·`JARVIS_ROLE=cloud` 전환·무료 한도 체크리스트는 [deploy/ORACLE-ALWAYS-FREE.md](deploy/ORACLE-ALWAYS-FREE.md) 에 따로 정리했다.
+
 ## 모드와 개인정보
 
 - 기본값 `EXECUTION_MODE=local`은 v3 설정을 유지한다. 기본 팀은 Ollama이며 MODELS에 직접 지정한 외부 모델도 사용한다.
@@ -60,7 +62,7 @@ Slack에서 [상태]를 보낸다. 업데이트 전 컨테이너를 정지하고
 
 - Repository Secrets에 위의 Slack 두 값, SHEET_ID, GOG_ACCOUNT, GOG_KEYRING_PASSWORD, 사용할 무료 API 키와 충분히 긴 무작위 STATE_PASSWORD를 등록한다. WATCH_GMAIL과 WATCH_CALENDAR는 Actions Variables로 설정한다.
 - GOG_URL은 신뢰하는 Linux x86_64 호환 gog 단일 실행 파일의 HTTPS 주소다. GOG_SHA256에는 별도로 검증한 64자리 해시를 넣는다. GOG_CONFIG_B64에는 전용 파일 키링과 인증 설정만 담은 `tar czf - -C ~/.config/gogcli . | base64 -w0` 결과를 넣는다. Secret 크기 제한을 넘으면 VM 방식을 사용한다.
-- 최초 한 번만 기본 브랜치에서 Run workflow의 initialize를 켠다. Slack은 최초 실행 이후부터 수집한다. 매번 state/processed.json·logs/token_usage.jsonl과 있는 state/budget.json·state/breaker.json·`state/*.bak`을 함께 암호화하여 새 캐시에 저장하고 7일간 아티팩트로 남긴다. 캐시 누락 시 자동 초기화를 막는다. 실행 실패나 강제 종료 후 마지막 저장 시점과 Slack 게시 내역을 먼저 대조한다. 예산 상태는 호출마다 토큰 사용 로그와 call_id로 맞춰지므로 로그를 함께 보관해야 중복 정산이 없다. `.bak`에서 복구되면 `hold`가 서서 외부 게시·원장 쓰기가 멈추므로, Slack을 대조한 뒤 hold를 지워야 재개된다.
+- 최초 한 번만 기본 브랜치에서 Run workflow의 initialize를 켠다. Slack은 최초 실행 이후부터 수집한다. 매번 state/processed.json·logs/token_usage.jsonl과 있는 state/budget.json·state/breaker.json·state/fallback.json·state/lease.json·state/owner-mode.json·state/memory.jsonl·state/proposals.jsonl·state/decisions.jsonl·state/chat_sessions·state/snapshots·`state/*.bak`·logs/fallback/*을 함께 암호화(state.gpg)하여 새 캐시에 저장하고 7일간 아티팩트로 남긴다. 없는 항목은 건너뛰고, state 는 평문으로 커밋·업로드하지 않는다. 캐시 누락 시 자동 초기화를 막는다. 실행 실패나 강제 종료 후 마지막 저장 시점과 Slack 게시 내역을 먼저 대조한다. 예산 상태는 호출마다 토큰 사용 로그와 call_id로 맞춰지므로 로그를 함께 보관해야 중복 정산이 없다. `.bak`에서 복구되면 `hold`가 서서 외부 게시·원장 쓰기가 멈추므로, Slack을 대조한 뒤 hold를 지워야 재개된다.
 - 복구 시 예약을 중지하고 최신 아티팩트에서 state.gpg를 꺼내 신뢰하는 PC에서 `gpg -o saved.tar -d state.gpg` 후 빈 폴더에서 `tar xf saved.tar`로 검토한다. VM의 state에 복원하거나, Actions의 Restore checkpoint 직전에 일시적으로 이전 실행의 아티팩트를 actions/download-artifact@v4로 받아 덮어쓴다. 이때 name과 run-id, github-token 및 actions 읽기 권한이 필요하다. 새 캐시 저장 확인 후 임시 단계를 제거한다. 원문과 비밀번호는 커밋하지 않는다.
 
 ## v9 패키징 — compose · preflight · 폴백 · 중복 실행 방지
@@ -70,7 +72,7 @@ Slack에서 [상태]를 보낸다. 업데이트 전 컨테이너를 정지하고
 - **배포 전 점검(preflight)** — `deploy/preflight.sh` (Linux·VM·WSL), `deploy/preflight.ps1` (Windows PowerShell), `deploy/check-env.py`, `jarvis-daemon --check-deploy [--deploy-mode cloud]`. 외부 호출 0회로 ① `.env` 필수 키(`SLACK_BOT_TOKEN`·`SLACK_CHANNEL`, cloud/hybrid 면 무료 API 키 ≥1)와 선택 키, ② 값 형식(채널 ID, INTERVAL 300~600, 브리퍼·예산·차단기·폴백 숫자, QUIET, RATES JSON, 무료 플랜 날짜), ③ 예시·자리표시자 값, ④ `state`/`logs`/`archive`/`.env` 가 `.gitignore` 에 있는지, ⑤ 배포 파일 존재, ⑥ **하드코딩 시크릿 스캔**(Slack 토큰·OpenAI/OpenRouter/Groq/Gemini 키·GitHub 토큰·개인키·주민번호/카드번호 모양; `.env`·`state`·`logs`·`archive`·`.git` 는 제외, 찾은 값은 출력하지 않고 파일:줄·종류만)을 본다. 실패가 하나라도 있으면 종료 코드 1. GitHub Actions 템플릿(`deploy/jarvis-cloud.yml`)의 Poll 전 단계에도 넣었다.
 - **알림 폴백(fallback_notifier)** — Slack 게시가 실패하면 알림을 버리지 않고 `logs/fallback/fallback-YYYY-MM-DD.md` 요약, 실제로 보내지 않는 이메일 초안(`email-*.eml` + 페이로드 `email-*.json`, 0600), 큐(`logs/fallback/queue.jsonl`), 상태(`state/fallback.json`)로 보관한다. 게시 연속 실패 `FALLBACK_AFTER`(기본 2)회면 폴백 모드로 들어가 `FALLBACK_COOLDOWN_S`(기본 300초) 동안 Slack 을 부르지 않고, 시간이 지나면 probe 한 번 → 성공하면 대기 큐를 순서대로 다시 전달하고 `🛠 Slack 연결 복구` 안내를 남긴 뒤 평소 게시로 돌아간다. 큐 항목은 재시도 횟수를 세어 `FALLBACK_MAX_RETRIES`(기본 5)를 넘으면 `dead` 로 표시하고, 연속 실패가 이어지면 `FALLBACK_ALERT_EVERY`(기본 10)회마다 경보를 남긴다. Slack 조회 실패도 따로 세어 `FALLBACK_AFTER`회 연속이면 경보한다. 폴백으로 보관된 글은 게시 ts 가 없어 원장 동기화는 건너뛴다. 상태 리포트([상태]) 끝줄과 `--doctor` 에 폴백 상태가 나온다.
 - **중복 실행 방지(lease)** — 실행을 시작할 때 `state/lease.json` 에 주인(`JARVIS_OWNER` 또는 호스트:pid)과 heartbeat 를 남긴다(ttl = INTERVAL×3). 다른 주인이 살아 있는 임대를 쥐고 있으면 이번 실행은 건너뛴다. Actions 는 `JARVIS_OWNER=cloud-<run_id>`, compose 는 `compose`. 파일 잠금(`state/daemon.lock`)과 Actions `concurrency` 도 그대로라 같은 state 를 쓰는 두 프로세스는 동시에 게시하지 않는다.
-- **한계** — 임대와 `processed.json` 은 state 폴더를 공유할 때만 서로 보인다. 로컬 PC 와 클라우드가 서로 다른 state 를 쓰면 같은 Slack 글을 두 번 처리할 수 있으니, **둘 중 하나만 켠다**. PC→클라우드로 옮길 때는 `state/`·`logs/` 를 통째로 복사해 처리 기록을 이어 가고, PC 쪽 스케줄러/데몬은 끈다. Actions 체크포인트 암호화에는 `state/fallback.json`·`state/lease.json`·`logs/fallback/*` 도 들어간다.
+- **한계** — 임대와 `processed.json` 은 state 폴더를 공유할 때만 서로 보인다. 로컬 PC 와 클라우드가 서로 다른 state 를 쓰면 같은 Slack 글을 두 번 처리할 수 있으니, **둘 중 하나만 켠다** — 24시간 클라우드 단독이면 VM·compose 만 `JARVIS_ROLE=cloud` 로 돌리고 PC 데몬·자동 시작 작업은 끈다. PC→클라우드로 옮길 때는 PC 데몬을 먼저 멈추고 `state/`·`logs/` 를 통째로 복사해 처리 기록을 이어 가며, `--set-owner-mode cloud` 로 운영 주체를 명시 전환한다([deploy/ORACLE-ALWAYS-FREE.md](deploy/ORACLE-ALWAYS-FREE.md) 4~6절). Actions 체크포인트 암호화에는 `state/fallback.json`·`state/lease.json`·`logs/fallback/*` 도 들어간다.
 
 ### v9 리뷰 보강 (중복 게시·원장 인계·임대·스캔)
 
@@ -78,7 +80,7 @@ Slack에서 [상태]를 보낸다. 업데이트 전 컨테이너를 정지하고
 - **보관 알림 유실 0건**: Daemon 이 매 틱 끝에 `flush_pending()` 을 불러 새 알림이 없어도 대기 알림을 전달한다(쿨다운 전에는 건너뜀). 게시 성공 때도 대기 항목이 있으면 바로 flush. 폴백으로 보관됐던 원장 대상 글은 전달된 ts 로 원장 동기화를 마저 한다(`state.pending_ledger`).
 - **운영 주체 전환**: `state/owner-mode.json` 이 pc 또는 cloud 를 고정한다. 반대 주체로 실행하면 종료 코드 2 로 거부되므로, 전환은 `jarvis-daemon --set-owner-mode cloud`(또는 `pc`)로 명시한 뒤 다른 쪽 스케줄을 끈다. Actions 는 `JARVIS_ROLE=cloud`, compose 는 `JARVIS_ROLE: cloud`.
 - **임대**: `state/lease.json` 의 `token`(실행별 uuid)으로 내 임대만 갱신·해제한다. FileLock(`state/lease.lock`)으로 감싸 같은 owner 이름의 두 실행이 서로의 임대를 지우지 못한다.
-- **비용 안전**: `ALLOW_PAID_API=0`(기본) 이면 `RATES` 에 0 이 아닌 단가가 있는 모델이 있는 cloud/hybrid 실행은 Daemon 이 시작하지 않는다(`ValueError('ALLOW_PAID_API')`). `SHEET_ID` 는 필수(Ledger 가 요구). preflight 는 git 추적 파일을 우선 검사하고 `.env.*`·`.eml` 도 스캔하며, 스캔 한도 초과·읽기 실패도 실패로 낸다. `.dockerignore` 에 `!deploy/` 가 있어야 `COPY deploy` 가 성공한다.
+- **비용 안전**: `ALLOW_PAID_API=0`(기본) 이면 `RATES` 에 0 이 아닌 단가가 있는 모델이 있는 cloud/hybrid 실행은 Daemon 이 시작하지 않는다(`ValueError('ALLOW_PAID_API')`). 단 이 스위치는 **앱 안쪽 가드일 뿐** 제공자(Google AI Studio·OpenRouter·Groq) 쪽 청구·한도·결제수단은 보지 못하므로, 각 제공자 콘솔에서 청구 알림·예산 상한을 함께 걸어 둔다([deploy/ORACLE-ALWAYS-FREE.md](deploy/ORACLE-ALWAYS-FREE.md) 7절). `SHEET_ID` 는 필수(Ledger 가 요구). preflight 는 git 추적 파일을 우선 검사하고 `.env.*`·`.eml` 도 스캔하며, 스캔 한도 초과·읽기 실패도 실패로 낸다. `.dockerignore` 에 `!deploy/` 가 있어야 `COPY deploy` 가 성공한다.
 
 ### v9 리뷰 보강 2
 

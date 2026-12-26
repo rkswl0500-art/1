@@ -1,13 +1,16 @@
 # jarvis-daemon v9 — 무료 VM/홈서버에서 PC 없이 24시간 돌리는 compose 구성.
 #
 # 준비:
-#   1) .env 를 채운다 (EXECUTION_MODE=cloud, SLACK_BOT_TOKEN, SLACK_CHANNEL, 무료 API 키 하나)
+#   1) .env 를 채운다 (EXECUTION_MODE=cloud, JARVIS_ROLE=cloud, SLACK_BOT_TOKEN, SLACK_CHANNEL, 무료 API 키 하나)
 #   2) mkdir -p state logs archive && sudo chown -R 10001:10001 state logs archive   # 컨테이너 사용자(uid 10001)가 쓸 수 있게
 #   3) docker compose up -d --build
 #   4) docker compose logs -f jarvis
 #
 # 주의: 로컬 PC 데몬과 이 컨테이너를 같은 계정·같은 채널로 동시에 켜지 마세요(게시가 두 번 나갈 수 있음).
-#       state 를 공유하지 않으면 state/lease.json 임대도 서로 보지 못합니다 — CLOUD.md 참고.
+#       state/lease.json 임대와 state/owner-mode.json 은 **같은 state 폴더를 쓰는 실행끼리만** 서로 보입니다.
+#       PC 와 VM 이 각자의 state 를 쓰면 split-brain 을 막을 수 없으므로, 24시간 클라우드 단독 운영은
+#       이 컨테이너(JARVIS_ROLE=cloud)만 켜고 PC 데몬·자동 시작 작업은 끕니다 — deploy/ORACLE-ALWAYS-FREE.md · CLOUD.md.
+#       무료 한도·유료 차단 안내(ALLOW_PAID_API=0 은 앱 내부 가드일 뿐): deploy/ORACLE-ALWAYS-FREE.md.
 
 services:
   jarvis:
@@ -27,6 +30,20 @@ services:
       - ./state:/app/state
       - ./logs:/app/logs
       - ./archive:/app/archive
+      # ── 선택: Google Calendar/Gmail 감시(WATCH_CALENDAR=1 · WATCH_GMAIL=1)용 gog ──────────────
+      # 기본 compose 는 gog 없이도 정상 기동합니다(두 감시 기본 0). gog 를 쓸 때만 아래 두 줄의 주석을
+      # 풀고, 호스트에 실행 파일과 전용 파일 키링을 먼저 준비하세요. 호스트 경로가 없으면 Docker 가
+      # 디렉터리를 대신 만들어 gog 실행이 깨지므로 주석 그대로 둡니다(기본 compose 는 손대지 않음).
+      #   1) gog:  sudo install -m 755 /opt/jarvis/gog /usr/local/bin/gog
+      #            (CLOUD.md 의 "VM CPU 에 맞는 기존 러너 호환 gog" — 일반 배포판은 옵션·JSON 구조가 다를 수 있음)
+      #   2) 키링: sudo install -d -o 10001 -g 10001 -m 700 ./secrets/gogcli
+      #            전용 Google 계정을 파일 키링으로 인증한 디렉터리(~/.config/gogcli)를 복사
+      #   3) .env: GOG_ACCOUNT=<전용 계정> · GOG_KEYRING_BACKEND=file · GOG_KEYRING_PASSWORD=<비밀번호>
+      #   4) 필요할 때만 두 감시 ON: WATCH_CALENDAR=1 · WATCH_GMAIL=1
+      # 읽기 전용 마운트라 토큰 갱신이 키링에 쓰기를 요구해 실패한다면, 키링 줄만 :ro 를 떼고
+      # 10001 소유의 쓰기 가능한 디렉터리로 두세요(단일 사용 VM 전제).
+      # - /usr/local/bin/gog:/usr/local/bin/gog:ro
+      # - ./secrets/gogcli:/home/jarvis/.config/gogcli:ro
     read_only: true
     tmpfs:
       - /tmp
