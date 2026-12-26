@@ -24,7 +24,7 @@ KST = ZoneInfo("Asia/Seoul")
 SUNDAY = datetime(2026, 12, 27, 21, 0, tzinfo=KST)          # 일요일 21:00 주간 브리핑 창
 COVERAGE = coverage_range(SUNDAY, 168)                       # [12/20 21:00, 1/3 21:00]
 QUERY = calendar.query_range(SUNDAY, 168)                     # export 요청 범위(±24h 여유)
-PERSONAL = "수민이 치과 예약"
+PERSONAL = "정기검진 예약"
 
 
 def _event(summary, start, end, *, eid=None, updated="u1", status=None):
@@ -126,14 +126,14 @@ def test_pipeline_never_leaks_personal_titles_in_outputs(tmp_path):
             texts.append((path.name, path.read_text(encoding="utf8")))
     assert texts
     for name, text in texts:
-        assert "수민이" not in text and "치과" not in text, name      # 스냅샷 단계에서 제목 익명화
+        assert "정기검진" not in text and "예약" not in text, name      # 스냅샷 단계에서 제목 익명화
     weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert "12/29 10:00~12/29 11:00 일정 (데이 근무와 겹침)" in weekly_md
     # 명시적으로 원문을 켜도 스냅샷에서 이미 익명화된 제목이라 원문이 나오지 않는다
     report2 = run_pipeline(src_dir=src, out_dir=tmp_path / "out2", now=SUNDAY, env=_env(), coverage=COVERAGE,
                            show_titles=True)
     assert report2["outcome"] == "ok"
-    assert "수민이" not in (Path(report2["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "정기검진" not in (Path(report2["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
 
 
 def test_pipeline_error_isolation_invalid_raw_cards_keeps_other_stages(tmp_path):
