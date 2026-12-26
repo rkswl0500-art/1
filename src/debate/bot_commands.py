@@ -62,9 +62,8 @@ ALIASES = {
 }
 _LOOKUP = {**{c.lower(): c for c in COMMANDS}, **{k.lower(): v for k, v in ALIASES.items()}}
 _KEYWORDS = tuple(sorted(_LOOKUP, key=len, reverse=True))
-_PARTICLES = ("요", "야", "는", "은", "좀", "해", "줘", "보여", "알려", "확인")
 #: 명령 뒤에 붙어도 되는 꼬리말(이것만 허용 — '카드 분실했어' 같은 문장은 명령이 아니다)
-_TAIL_RE = re.compile(r"^(?:요|야|좀|해|줘|보여|보여줘|알려|알려줘|확인|확인해줘|어때|브리핑|일정|브리핑보여줘|일정보여줘)$")
+_TAIL_RE = re.compile(r"^(?:요|야|좀|해|해줘|줘|보여|보여줘|알려|알려줘|확인|확인해줘|어때|브리핑|일정|브리핑보여줘|일정보여줘)$")
 _MENTION_RE = re.compile(r"<@[^>]+>")
 _LEADING_MENTION_RE = re.compile(r"^<@[^>]+>\s*")
 _STRIP = "[](){}<>!?.,;:~`'\"*_- "
@@ -169,12 +168,11 @@ def normalize_command(text, *, strip_mention: bool = True) -> str | None:
             rest = compact[len(word):]
         else:
             continue
-        if rest[:1].isspace() or rest[:1] in {":", "/", "-"}:
-            tail = rest.strip(_STRIP + " \t").replace(" ", "")
-            if tail == "" or _TAIL_RE.match(tail):
-                return _LOOKUP[word]
-            continue
-        if rest.startswith(_PARTICLES):
+        # 붙은 꼬리말도 같은 허용 목록(_TAIL_RE)으로만 확인한다 — '카드해지했어'·'카드확인했어' 는 명령이 아니다
+        tail = rest.strip(_STRIP + " \t").replace(" ", "")
+        if tail[:1] in {":", "/", "-"}:
+            tail = tail[1:].strip(_STRIP + " \t").replace(" ", "")
+        if tail == "" or _TAIL_RE.fullmatch(tail):
             return _LOOKUP[word]
     return None
 
@@ -446,7 +444,9 @@ def _shift_lines(ctx: dict) -> list[str]:
     cov = ctx.get("calendar_coverage")
     covered = bool(cov and cov[0] <= now and cov[1] >= now + timedelta(hours=SHIFT_HORIZON_HOURS))
     no_shift = "예정된 근무 없음" if covered else "스냅샷 내 근무 없음 — 전체 조회 범위 미확인"
-    lines.append("- 지금: " + (shifts._shift_line(cur) if cur else "근무 중 아님"))
+    now_shift = (shifts._shift_line(cur) if cur
+                 else "근무 중 아님" if covered else "현재 근무 확인 불가 — 조회 범위 미확인")
+    lines.append(f"- 지금: {now_shift}")
     if nxt:
         lines.append(f"- 다음 근무: {shifts._shift_line(nxt)} · 출근까지 {shifts._when(plan.get('starts_in_min') or 0)}")
     else:
