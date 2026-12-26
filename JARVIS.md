@@ -559,6 +559,11 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **P1 RATES 유한수** — `Infinity`·`NaN` 거부(`math.isfinite`), 빈 객체 `{}` 는 정상 허용.
 - v10 합계 테스트에 `stale_excluded: 0` 반영·납부일 경계 픽스처를 신선한 as_of 로 정리. `tests/test_jarvis_v25.py` 26건.
 
+### v25 리뷰 3 보강 (아스트라 2건)
+- **P0 관측 시각 없는 기존 항목** — `update_card` 는 갱신하지 않는 카드·고정비에서 `observed_at` 도 옛 `as_of` 도 없어 관측 시각을 확인할 수 없으면 갱신을 거부한다(다른 항목을 '지금' 관측으로 둔갑시키지 않음). 갱신 대상 카드 자신만 있는 스냅샷은 그대로 갱신 가능(그 카드는 `observed_at=now`).
+- **P1 최신성 표시** — `_card_lines`: 전부 관측 오래됨이면 "합계 — 확인 불가 (관측 오래된 카드 N개 제외)" 로, 일부만 신선하면 "부분 합계(신선한 항목만) … 관측 오래된 카드 N개 제외(확인 불가)" 로 표시. 오래된 미납 항목은 "관측 오래됨(확인 필요)". `status_page` 대시보드도 오래된 카드에 "⚠ 관측 오래됨(확인 불가)" 표시·경고 색, 고정비 목록·스냅샷 각주에 관측 오래된 카드 수 안내.
+- `tests/test_jarvis_v25.py` 28건.
+
 ## v26 — 귀가 즉시 퀵스타트(`TONIGHT-START.md`) & 통합 스트레스 리플레이(`--replay-v26`)
 
 - **`TONIGHT-START.md`** — 집에 오자마자 3분 안에 켜는 1페이지 한국어 체크리스트: ① pull·설치·`--init-env-check` 3명령(없으면 `deploy/first-run.ps1` 마법사) ② `.env` 8개 키 표 ③ 카드 실적 10초 갱신(`--update-card --card-alias "신한 B.Big" --spent 247990 --target 270000`)·`--update-budget` ④ `--archive-all` 다채널 아카이브 ⑤ 1단계 스위치 `DIGEST_BRIEFING=1`(+`WATCH_CALENDAR=1`)와 미리보기 ⑥ 한 줄 롤백(`DIGEST_BRIEFING=0`)·데몬 중지. 모든 단계가 오프라인이며 실제 게시는 ⑤ 뿐임을 명시.

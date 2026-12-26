@@ -439,20 +439,28 @@ def _load_json_file(path: Path, label: str):
         raise QuickUpdateError(f"{label}: JSON 이 아닙니다") from None
 
 
-def _freeze_cards(raw: dict, fallback_as_of: str | None) -> dict:
+def _freeze_cards(raw: dict, fallback_as_of: str | None, target: str | None = None) -> tuple[dict, list[str]]:
     """v25 — 관측 시각이 없는 기존 항목에는 스냅샷의 옛 as_of 를 그 항목의 관측 시각으로 박아 둔다.
 
     한 장만 갱신할 때 다른 카드·고정비의 오래된 관측 시각이 '지금'으로 덮이지 않게 한다.
+    옛 as_of 도 observed_at 도 없어 관측 시각을 확인할 수 없는 항목은 unresolved 로 돌려준다(갱신 거부).
     """
     data = json.loads(json.dumps(raw))
-    for key in ("cards", "fixed_costs"):
+    unresolved: list[str] = []
+    for key, label in (("cards", "카드"), ("fixed_costs", "고정비")):
         items = data.get(key)
         if not isinstance(items, list):
             continue
         for item in items:
-            if isinstance(item, dict) and not item.get("observed_at") and fallback_as_of:
+            if not isinstance(item, dict) or item.get("observed_at"):
+                continue
+            if target is not None and " ".join(str(item.get("name") or "").split()) == target:
+                continue                                       # 갱신할 카드는 이번에 observed_at=now 로 찍힌다
+            if fallback_as_of:
                 item["observed_at"] = fallback_as_of
-    return data
+            else:
+                unresolved.append(f"{label} '{item.get('name') or '?'}'")
+    return data, unresolved
 
 
 def _apply_card(raw: dict, *, alias: str, spent: Decimal, target, rate, cap, cashback, deadline,
@@ -548,7 +556,10 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
         existing = {"as_of": now.isoformat(), "cards": [], "fixed_costs": []}
     _precheck_existing(out, now, "cards.json")                      # 다른 스냅샷이 깨져 있으면 쓰지 않는다
     old_as_of = existing.get("as_of") if isinstance(existing.get("as_of"), str) else None
-    frozen = _freeze_cards(existing, old_as_of)                      # 다른 항목의 관측 시각 고정
+    frozen, unresolved = _freeze_cards(existing, old_as_of, target=name)   # 다른 항목의 관측 시각 고정
+    if unresolved:
+        raise QuickUpdateError("관측 시각(as_of·observed_at)이 없어 최신성을 확인할 수 없는 기존 항목이 있어 "
+                               "갱신을 거부합니다: " + ", ".join(unresolved[:5]))
     updated, created = _apply_card(frozen, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
                                    cashback=cash_d, deadline=deadline, observed_at=now.isoformat())
     updated["as_of"] = now.isoformat()                              # 파일 쓰기 시각(항목 관측 시각과 별개)
@@ -564,8 +575,11 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
             raw_existing = _load_json_file(raw_path, "raw-cards.json")
             if not isinstance(raw_existing, dict):
                 raise QuickUpdateError("raw-cards.json: 객체가 필요합니다")
-            raw_frozen = _freeze_cards(raw_existing, raw_existing.get("as_of") if isinstance(
-                raw_existing.get("as_of"), str) else old_as_of)
+            raw_frozen, raw_unresolved = _freeze_cards(raw_existing, raw_existing.get("as_of") if isinstance(
+                raw_existing.get("as_of"), str) else old_as_of, target=name)
+            if raw_unresolved:
+                raise QuickUpdateError("raw-cards.json: 관측 시각이 없어 최신성을 확인할 수 없는 기존 항목이 있어 "
+                                       "갱신을 거부합니다: " + ", ".join(raw_unresolved[:5]))
             raw_new, _ = _apply_card(raw_frozen, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
                                      cashback=cash_d, deadline=deadline, observed_at=now.isoformat())
             raw_new["as_of"] = now.isoformat()

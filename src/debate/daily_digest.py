@@ -412,7 +412,8 @@ def _card_lines(summary: dict) -> list[str]:
             line = f"⚠ [관측 오래됨 {tag}] " + line
         lines.append(line)
     for f in summary.get("overdue_fixed_costs", []):
-        lines.append(f"⚠ 미납 {f['name']} {f['amount']:,}원 · 납부일 {f['due'].month}/{f['due'].day} 경과")
+        tail = " · 관측 오래됨(확인 필요)" if f.get("observed_stale") else ""
+        lines.append(f"⚠ 미납 {f['name']} {f['amount']:,}원 · 납부일 {f['due'].month}/{f['due'].day} 경과{tail}")
     for f in summary["fixed_costs"][:5]:
         mark = "⚠ " if (f["soon"] and not f["autopay"]) else ""
         pay = "자동납부" if f["autopay"] else "수동 납부"
@@ -420,11 +421,21 @@ def _card_lines(summary: dict) -> list[str]:
         lines.append(f"{mark}{f['name']} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · {pay}{tail}")
     if summary.get("totals"):
         t = summary["totals"]
-        line = (f"합계 · 사용 {t['spend']:,}원 · 예상 캐시백 {t['expected_cashback']:,}원 · "
-                f"{FIXED_COST_HORIZON_DAYS}일 내 고정비 {t['fixed_cost_total']:,}원")
-        if t.get("fixed_cost_overdue"):
-            line += f" · 미납 {t['fixed_cost_overdue']:,}원"
-        lines.append(line)
+        stale_n = int(t.get("stale_excluded") or 0)
+        fresh_card = any(not c.get("observed_stale") for c in summary["cards"])
+        fresh_fixed = any(not f.get("observed_stale") for f in list(summary["fixed_costs"]) + list(summary.get("overdue_fixed_costs") or []))
+        if stale_n and not fresh_card and not fresh_fixed:
+            # 전부 관측 오래됨: 0원 합계로 보여 '실적 0'처럼 오해되지 않게 확인 불가로 표시
+            lines.append(f"합계 — 확인 불가 (관측 오래된 카드 {stale_n}개 제외 · 최신 스냅샷으로 다시 확인 필요)")
+        else:
+            label = "부분 합계(신선한 항목만)" if stale_n else "합계"
+            line = (f"{label} · 사용 {t['spend']:,}원 · 예상 캐시백 {t['expected_cashback']:,}원 · "
+                    f"{FIXED_COST_HORIZON_DAYS}일 내 고정비 {t['fixed_cost_total']:,}원")
+            if t.get("fixed_cost_overdue"):
+                line += f" · 미납 {t['fixed_cost_overdue']:,}원"
+            if stale_n:
+                line += f" · 관측 오래된 카드 {stale_n}개 제외(확인 불가)"
+            lines.append(line)
     return lines
 
 
