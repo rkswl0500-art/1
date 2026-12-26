@@ -45,7 +45,9 @@ MODE_TONES = {
 PRE_WINDOW = timedelta(hours=3)
 POST_WINDOW = timedelta(hours=3)
 SNOOZE_PREFIX = "알림 일시중지"
-SNOOZE_RE = re.compile(r"^알림 일시중지 ([0-9]{1,3})분$")
+SNOOZE_RE = re.compile(r"^알림 일시중지 ([0-9]{1,4})분$")
+SNOOZE_MIN_MINUTES = 1
+SNOOZE_MAX_MINUTES = 1440          # v28 제안과 같은 범위(1~1440분 · 24시간)
 PROMPT_HINT = '자연어로 물어보세요: python -m debate.jarvis --chat "이번 주 출근 언제야?"'
 
 
@@ -66,6 +68,18 @@ def _parse_now(raw) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=KST)
     return dt.astimezone(KST)
+
+
+def _coverage_covers(plan: dict, now: datetime) -> bool:
+    """캘린더 조회 범위가 지금 판단 구간(지난 3시간 ~ 다음 3시간)을 실제로 덮는지."""
+    cov = plan.get("coverage")
+    if not cov:
+        return False
+    try:
+        start, end = cov
+        return _kst(start) <= now - POST_WINDOW and _kst(end) >= now + PRE_WINDOW
+    except (TypeError, ValueError):
+        return False
 
 
 # ── 모드 판정 ────────────────────────────────────────────────────────────────
@@ -102,7 +116,7 @@ def detect_mode(plan: dict | None, now: datetime) -> dict:
             reason = "임박한 근무 없음(쉬는 날 낮·평일 비근무 시간)"
     if not provided:
         reason = "캘린더 스냅샷 없음 — 시간대만으로 판단: " + reason
-    coverage_unknown = bool(provided and not plan.get("coverage"))
+    coverage_unknown = bool(provided and not _coverage_covers(plan, now))
     if coverage_unknown:
         reason += " · 캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않아요"
     return {"mode": mode, "label": MODE_LABELS[mode], "tone": MODE_TONES[mode], "reason": reason,
@@ -116,7 +130,11 @@ def is_snooze(rec: dict, now: datetime) -> bool:
 
 def _match_snooze(rec: dict, now: datetime) -> dict | None:
     note = str((rec or {}).get("note") or "")
-    if not SNOOZE_RE.fullmatch(note):
+    m = SNOOZE_RE.fullmatch(note)
+    if not m:
+        return None
+    minutes = int(m.group(1))
+    if not (SNOOZE_MIN_MINUTES <= minutes <= SNOOZE_MAX_MINUTES):
         return None
     if rec.get("tag") != "shift":
         return None
@@ -276,15 +294,25 @@ def build(now: datetime, *, plan: dict | None, cards_summary: dict | None = None
     notes_out = list(notes or [])
     if mode_info.get("coverage_unknown"):
         notes_out.append("캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않았어요")
+    hide_bodies = mode in ("on_shift", "night_quiet", "post_shift") or bool(snooze)
+    deferred_count = len(deferred)
+    if hide_bodies:
+        # P0 전용 모드 — 어떤 출력(텍스트·JSON)에도 보류 본문·기억 원문을 싣지 않는다(건수만)
+        deferred_public: list[dict] = []
+        open_public: list[dict] = []
+        memory_summary = memory_counts_summary(memory_items or [])
+    else:
+        deferred_public = deferred
+        open_public = open_choices
     result = {
         "now": now.isoformat(), "mode": mode, "mode_label": mode_info["label"], "tone": mode_info["tone"],
         "reason": mode_info["reason"], "calendar_provided": mode_info["calendar_provided"],
         "coverage_unknown": bool(mode_info.get("coverage_unknown")),
-        "headline": headline, "passed": passed, "deferred": deferred, "deferred_count": len(deferred),
-        "open_choices": open_choices, "snooze": snooze, "next_window": next_window,
+        "headline": headline, "passed": passed, "deferred": deferred_public, "deferred_count": deferred_count,
+        "open_choices": open_public, "snooze": snooze, "next_window": next_window,
         "memory_summary": memory_summary, "memory_count": len(memory_items or []),
         "prompt_hint": PROMPT_HINT, "notes": notes_out, "external_calls": 0,
-        "delivery": "preview_only",
+        "delivery": "preview_only", "bodies_hidden": hide_bodies,
     }
     result["text"] = render_text(result, plan=plan, now=now)
     return result
@@ -350,21 +378,21 @@ def render_text(result: dict, *, plan: dict | None = None, now: datetime | None 
         lines.append(f"· 알림 일시중지 활성: {result['snooze']['note']} (만료 {str(result['snooze'].get('expires_at') or '')[:16]})")
     lines.append(f"· 지금 보여 드리는 것 ({len(result['passed'])}건)")
     lines += ["  " + _item_line(it) for it in result["passed"]] or ["  · 지금 급한 항목 없음"]
-    if result["deferred"]:
-        hide_titles = mode in ("on_shift", "night_quiet", "post_shift") or bool(result["snooze"])
-        if hide_titles:
+    if result["deferred_count"]:
+        if result.get("bodies_hidden"):
             # P0 만 보여 주는 모드 — 보류 항목 본문은 지금 화면에 쓰지 않는다(건수만)
-            lines.append(f"· 보류 {len(result['deferred'])}건 — {result['next_window']}에 모아서 (지금은 본문을 표시하지 않아요)")
+            lines.append(f"· 보류 {result['deferred_count']}건 — {result['next_window']}에 모아서 (지금은 본문을 표시하지 않아요)")
         elif mode == "weekend_relaxed":
-            lines.append(f"· 열린 선택지 ({len(result['deferred'])}건) — 하고 싶은 것만 골라요")
+            lines.append(f"· 열린 선택지 ({result['deferred_count']}건) — 하고 싶은 것만 골라요")
             lines += ["  " + _item_line(it) for it in result["deferred"][:6]]
         else:
-            lines.append(f"· 보류 ({len(result['deferred'])}건) — 참고용(미리보기)")
+            lines.append(f"· 보류 ({result['deferred_count']}건) — 참고용(미리보기)")
             lines += ["  " + _item_line(it) for it in result["deferred"][:6]]
-            if len(result["deferred"]) > 6:
-                lines.append(f"  · 외 {len(result['deferred']) - 6}건")
+            if result["deferred_count"] > 6:
+                lines.append(f"  · 외 {result['deferred_count'] - 6}건")
     if result.get("memory_summary") and "저장된 기억 없음" not in result["memory_summary"]:
-        lines.append("· " + result["memory_summary"].replace("\n", "\n· "))
+        summary_line = result["memory_summary"].replace("\n", " · ")
+        lines.append("· " + summary_line)
     for note in result.get("notes") or []:
         lines.append(f"· 참고: {note}")
     lines.append("· 이 브리핑은 미리보기예요 — 알림 예약·발송을 제어하지 않아요")

@@ -284,3 +284,58 @@ def test_cli_rejects_situational_aux_with_other_commands_before_saving(tmp_path)
     assert p.returncode == 2
     p = run("--situational-brief", "--now", "bad-date")
     assert p.returncode == 2
+
+
+def test_snooze_range_is_1_to_1440_minutes():
+    mon = datetime(2026, 12, 28, 6, 0, tzinfo=KST)
+    future = _iso(mon + timedelta(hours=25))
+    base = {"id": "mem-bbbbbbbb", "tag": "shift", "expires_at": future}
+    assert situational.is_snooze({**base, "note": "알림 일시중지 1분"}, mon) is True
+    assert situational.is_snooze({**base, "note": "알림 일시중지 999분"}, mon) is True
+    assert situational.is_snooze({**base, "note": "알림 일시중지 1440분"}, mon) is True
+    for bad in ("알림 일시중지 0분", "알림 일시중지 1441분", "알림 일시중지 14400분", "알림 일시중지 60분 추가"):
+        assert situational.is_snooze({**base, "note": bad}, mon) is False, bad
+
+
+def test_coverage_must_actually_cover_current_judgement_window():
+    mon = datetime(2026, 12, 28, 6, 0, tzinfo=KST)
+    rows = [_row("데이", mon.replace(hour=8), 12)]
+    # 지금±3시간을 덮는 조회 범위 → coverage_unknown False
+    p_ok = situational.shifts.plan(rows, mon, coverage=(mon - timedelta(hours=3), mon + timedelta(hours=3)))
+    res = situational.build(mon, plan=p_ok)
+    assert res["coverage_unknown"] is False and not any("조회 범위 미확인" in n for n in res["notes"])
+    # 미래만·과거만·짧은 범위 → 미확인
+    for cov in ((mon + timedelta(days=1), mon + timedelta(days=2)),
+                (mon - timedelta(days=2), mon - timedelta(days=1)),
+                (mon - timedelta(hours=1), mon + timedelta(hours=1))):
+        p_bad = situational.shifts.plan(rows, mon, coverage=cov)
+        res = situational.build(mon, plan=p_bad)
+        assert res["coverage_unknown"] is True, cov
+        assert any("조회 범위 미확인" in n for n in res["notes"])
+
+
+def test_p0_only_modes_hide_deferred_and_memory_bodies_from_all_outputs(tmp_path):
+    import json as _json
+
+    mon = datetime(2026, 12, 28, tzinfo=KST)
+    rows = [_row("데이", mon.replace(hour=8), 12)]
+    now = mon.replace(hour=14)
+    mem_items = [{"id": "mem-cccccccc", "tag": "fact", "note": "개인 메모 원문 ZZTOP",
+                  "expires_at": _iso(now + timedelta(hours=2))}]
+    res = situational.build(now, plan=_plan(rows, now), cards_summary=_cards_summary(now, deadline_days=2),
+                            signal_line="USD/KRW 1462.5", memory_items=mem_items)
+    assert res["mode"] == "on_shift" and res["bodies_hidden"] is True
+    assert res["deferred"] == [] and res["deferred_count"] >= 1 and res["open_choices"] == []
+    blob = _json.dumps(res, ensure_ascii=False)
+    assert "USD/KRW" not in blob and "ZZTOP" not in blob               # JSON 에도 보류·기억 원문 없음
+    assert "기억 1개 (사실 1)" in res["memory_summary"]
+    assert "USD/KRW" not in res["text"] and "ZZTOP" not in res["text"]
+    # 대시보드에도 coverage 미확인·미리보기 문구
+    root = tmp_path / "root"
+    snap = root / "state" / "snapshots"
+    snap.mkdir(parents=True)
+    six = mon.replace(hour=6)
+    (snap / "calendar.json").write_text(_json.dumps([_row("데이", six.replace(hour=8), 12)]), encoding="utf8")
+    model = status_page.collect_status(six, root, {"ALLOW_PAID_API": "0"}, doctor_checks=None)
+    html_text = status_page.render_html(model)
+    assert "캘린더 조회 범위 미확인" in html_text and "미리보기 — 알림 예약·발송을 제어하지 않아요" in html_text
