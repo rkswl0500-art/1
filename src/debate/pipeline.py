@@ -41,6 +41,7 @@ EXPORT_META = "export-meta.json"
 GOG_EXPORT_ARGS = ["gog", "--readonly", "--json", "--no-input", "calendar", "events", "primary"]
 CALENDAR_STALE_HOURS = connectors.CALENDAR_STALE_HOURS
 FUTURE_SKEW_SECONDS = 3600
+MARGIN = timedelta(hours=snapshots.CALENDAR_QUERY_MARGIN_HOURS)
 
 
 def _kst(value) -> datetime:
@@ -63,12 +64,17 @@ def _write_json(path: Path, data) -> None:
     archive._atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
-def export_calendar(src_dir: Path | str, *, now, window_hours: int, runner=None, write: bool = True) -> dict:
+def export_calendar(src_dir: Path | str, *, now, window_hours: int, runner=None, write: bool = True,
+                    fetched_at=None) -> dict:
     """`gog --readonly` 로 지금 창(`query_range`)을 받아 `raw-calendar.json` · `export-meta.json` 으로 저장.
 
     - 쓰기 전에 `archive.ensure_safe_out(src_dir)` 로 경로 안전을 확인한다(공개 저장소 안이면 무시된 경로만).
-    - export-meta 에는 읽은 범위(from·to) · 실제 조회 시각(fetched_at) · **원본 SHA-256** 을 함께 적는다 —
+    - `now` 는 조회 창을 정하는 기준 시각이고, `fetched_at` 은 **실제로 조회한 시각**(기본 지금 = datetime.now(KST))이다.
+      리허설에서 now 를 미래로 옮겨도 조회 시각은 실제 시각으로 남는다.
+    - export-meta 에는 읽은 범위(from·to) · 조회 시각(fetched_at) · **원본 SHA-256** 을 함께 적는다 —
       파일 mtime 이 아니라 이 메타로 최신성·coverage 를 검증한다.
+    - 응답이 null 이거나 목록이 아니면 오류(정상 빈 일정으로 받아들이지 않는다).
+    - 원본은 해시를 계산한 바로 그 바이트로(바이트 쓰기, 줄바꿈 변환 없음) 저장한다.
     - write=False 면 파일을 쓰지 않고 메타만 돌려준다.
     """
     src = Path(src_dir)
@@ -85,19 +91,18 @@ def export_calendar(src_dir: Path | str, *, now, window_hours: int, runner=None,
             if payload.get("nextPageToken"):
                 raise ValueError("incomplete gog response")
             payload = payload.get("result", payload)
-    if payload is None:
-        payload = []
     if not isinstance(payload, list):
-        raise ValueError("unexpected gog response")
-    raw_text = json.dumps(payload, ensure_ascii=False, indent=1)
-    meta = {"from": start.isoformat(), "to": end.isoformat(), "fetched_at": now.isoformat(),
+        raise ValueError("gog 응답이 일정 목록이 아닙니다(null/형식 오류)")
+    fetched = _kst(fetched_at) if fetched_at is not None else datetime.now(KST)
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf8")
+    meta = {"from": start.isoformat(), "to": end.isoformat(), "fetched_at": fetched.isoformat(),
             "readonly": True, "events": len(payload),
-            "sha256": hashlib.sha256(raw_text.encode("utf8")).hexdigest(),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "command": "gog --readonly --json --no-input calendar events primary --from <start> --to <end> --all"}
     if write:
         archive.ensure_safe_out(src)
         src.mkdir(parents=True, exist_ok=True, mode=0o700)
-        archive._atomic_text(src / "raw-calendar.json", raw_text)
+        archive._atomic_bytes(src / "raw-calendar.json", raw_bytes)      # 해시를 계산한 그 바이트 그대로
         _write_json(src / EXPORT_META, meta)
     return {"from": meta["from"], "to": meta["to"], "events": meta["events"], "sha256": meta["sha256"]}
 
@@ -116,6 +121,19 @@ def _load_coverage(value) -> tuple[datetime, datetime] | None:
     return (start, end)
 
 
+def _strict_dt(value) -> datetime | None:
+    """메타의 시각 문자열을 엄격히 해석한다 — None·빈 값·숫자·형식 오류는 None(지금 시각으로 대신하지 않는다)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(KST)
+
+
 def _export_meta_check(src: Path, now: datetime) -> tuple[dict | None, str | None]:
     """export-meta.json ↔ raw-calendar.json(SHA-256) 연결 검증. 확인되면 메타(파싱된 시각 포함)를 돌려준다."""
     raw_path, meta_path = src / "raw-calendar.json", src / EXPORT_META
@@ -132,10 +150,9 @@ def _export_meta_check(src: Path, now: datetime) -> tuple[dict | None, str | Non
         return None, "export-meta 형식 오류"
     if meta.get("sha256") != hashlib.sha256(raw_bytes).hexdigest():
         return None, "export-meta 해시 불일치(원본이 바뀜)"
-    try:
-        from_dt, to_dt, fetched = _kst(meta["from"]), _kst(meta["to"]), _kst(meta["fetched_at"])
-    except (KeyError, TypeError, ValueError):
-        return None, "export-meta 시각 형식 오류"
+    from_dt, to_dt, fetched = _strict_dt(meta.get("from")), _strict_dt(meta.get("to")), _strict_dt(meta.get("fetched_at"))
+    if from_dt is None or to_dt is None or fetched is None:
+        return None, "export-meta 시각 없음/형식 오류"
     if to_dt <= from_dt:
         return None, "export-meta 범위 오류"
     if fetched > now + timedelta(seconds=FUTURE_SKEW_SECONDS):
@@ -221,18 +238,18 @@ def _coverage_for(now: datetime, window: int, coverage, export_meta: dict | None
             notes.append("coverage 무시: 쓸 수 있는(검증된) 캘린더 원본이 없음")
         return None, notes
     if cov is None:
-        default = coverage_range(now, window)
-        if export_meta["from"] <= default[0] and default[1] <= export_meta["to"]:
-            cov = default
-    if cov is not None and (cov[0] < export_meta["from"] or cov[1] > export_meta["to"]):
-        notes.append("coverage 가 실제 export 범위 밖 — 쓰지 않음(부분 표시)")
+        cov = coverage_range(now, window)
+    # 검증 범위를 쓰려면 실제 export 범위가 **양쪽 24시간 보정 여유까지** 덮어야 한다(경계에 걸친 나이트 등).
+    if cov[0] - MARGIN < export_meta["from"] or cov[1] + MARGIN > export_meta["to"]:
+        notes.append("coverage 가 실제 export 범위(±24시간 여유 포함) 밖 — 쓰지 않음(부분 표시)")
         return None, notes
     return cov, notes
 
 
 def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None, window_hours: int | None = None,
                  coverage=None, show_titles: bool = False, signals_path=None, export: bool = False,
-                 paid_allowed: bool | None = None, usage_rows=None, write: bool = True, runner=None) -> dict:
+                 paid_allowed: bool | None = None, usage_rows=None, write: bool = True, runner=None,
+                 clock=None) -> dict:
     """드라이런 파이프라인 한 번 실행. 결과 보고서(dict)를 돌려주고 (write=True 면) run 폴더에 산출물을 쓴다."""
     now = _kst(now)
     env = dict(os.environ) if env is None else dict(env)
@@ -255,7 +272,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
             report = run_pipeline(
                 src_dir=tmp_src, out_dir=Path(td) / "out", now=now, env=env, window_hours=window,
                 coverage=coverage, show_titles=show_titles, signals_path=signals_path, export=export,
-                paid_allowed=paid_allowed, usage_rows=usage_rows, write=True, runner=runner,
+                paid_allowed=paid_allowed, usage_rows=usage_rows, write=True, runner=runner, clock=clock,
             )
         report = json.loads(json.dumps(report, default=str))
         report["written"] = False
@@ -278,10 +295,12 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     signals = None
 
     # ① export (선택 — 실제 gog 읽기 전용 export). 실패하면 이전 원본을 쓰지 않는다.
+    #    fetched_at(실제 조회 시각)은 기준 시각 now 와 별개다 — 기본 지금 시각, 테스트·재현은 clock 으로 주입.
     export_ok = True
     if export:
         try:
-            export_calendar(src, now=now, window_hours=window, runner=runner)
+            fetched = clock() if callable(clock) else None
+            export_calendar(src, now=now, window_hours=window, runner=runner, fetched_at=fetched)
             stages["export"] = {"ok": True, "skipped": False,
                                 "detail": {"from": query_range(now, window)[0].isoformat(),
                                            "to": query_range(now, window)[1].isoformat()}}
@@ -290,12 +309,24 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
             export_ok = False
             notes.append("export 실패 — 이전 원본(raw-calendar.json)을 자동으로 쓰지 않는다")
 
-    # ② snapshots
+    # ② snapshots — 원본을 **한 번 읽은 바이트**로 임시 스테이징 폴더에 고정해 두고,
+    #    해시 검증(_export_meta_check)과 스냅샷 생성이 같은 바이트를 쓰게 한다(그 사이 파일이 바뀌어도 안전).
     snap_dir = out / "snapshots"
     snapshots_ok = False
+    export_meta: dict | None = None
+    meta_err: str | None = None
+    staging_ctx = tempfile.TemporaryDirectory(prefix="jarvis-src-") if export_ok else None
     if export_ok:
         try:
-            built = snapshots.build_snapshots(src, snap_dir, now=now)
+            staged = Path(staging_ctx.name)
+            for name in ("raw-calendar.json", "raw-cards.json", "raw-budget.json", EXPORT_META):
+                path = src / name
+                if path.is_file():
+                    (staged / name).write_bytes(path.read_bytes())
+            export_meta, meta_err = _export_meta_check(staged, now)
+            if meta_err and (staged / "raw-calendar.json").is_file():
+                notes.append(f"캘린더 export-meta 확인 불가: {meta_err}")
+            built = snapshots.build_snapshots(staged, snap_dir, now=now, calendar_window_hours=window)
             if not built.get("ok"):
                 stage_err = "; ".join(str(e) for e in (built.get("errors") or ["검증 실패"]))[:400]
                 stages["snapshots"] = {"ok": False, "skipped": False, "error": stage_err}
@@ -308,13 +339,11 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
         except Exception as exc:  # noqa: BLE001
             stages["snapshots"] = {"ok": False, "skipped": False, "error": _err(exc)}
             notes.append("스냅샷 단계 실패 — 다음 단계는 스냅샷 없이 진행")
+        finally:
+            staging_ctx.cleanup()
     else:
         stages["snapshots"] = {"ok": True, "skipped": True, "detail": "export 실패로 스냅샷을 만들지 않음"}
-
-    # export-meta 검증(해시 일치 · 조회 시각) — 캘린더 입력·coverage 의 근거
-    export_meta, meta_err = (None, "export 실패") if not export_ok else _export_meta_check(src, now)
-    if export_ok and meta_err and (src / "raw-calendar.json").is_file():
-        notes.append(f"캘린더 export-meta 확인 불가: {meta_err}")
+        export_meta, meta_err = None, "export 실패"
 
     # ③ 입력 (오래된 스냅샷 fail-closed · 커넥터 캐시 사용)
     if snapshots_ok:

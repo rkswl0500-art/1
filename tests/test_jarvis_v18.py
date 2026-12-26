@@ -45,7 +45,7 @@ def _write_meta(src, *, fetched_at, from_dt=None, to_dt=None, sha_override=None)
 
 
 def _make_raw(tmp_path, *, now=SUNDAY, cards_as_of=None, budget_day=None, personal=PERSONAL, cards=None,
-              fetched_at=None, calendar_rows=None):
+              fetched_at=None, calendar_rows=None, window_hours=168):
     src = tmp_path / "raw"
     src.mkdir(parents=True, exist_ok=True)
     rows = calendar_rows if calendar_rows is not None else [
@@ -57,7 +57,8 @@ def _make_raw(tmp_path, *, now=SUNDAY, cards_as_of=None, budget_day=None, person
         _event(personal, datetime(2026, 12, 29, 10, 0, tzinfo=KST), datetime(2026, 12, 29, 11, 0, tzinfo=KST)),
     ]
     (src / "raw-calendar.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
-    _write_meta(src, fetched_at=fetched_at or (now - timedelta(minutes=30)))
+    q = calendar.query_range(now, window_hours)
+    _write_meta(src, fetched_at=fetched_at or (now - timedelta(minutes=30)), from_dt=q[0], to_dt=q[1])
     card_doc = cards if cards is not None else {
         "as_of": (cards_as_of or (now - timedelta(hours=1))).isoformat(),
         "cards": [{"name": "카드A", "spend": 200000, "target": 300000, "rate": 0.667, "cap": 100000,
@@ -326,7 +327,7 @@ def test_pipeline_export_stage_is_readonly_hashes_raw_and_sets_coverage(tmp_path
         return Result(json.dumps({"ok": True, "data": {"result": rows}}, ensure_ascii=False))
 
     report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), export=True,
-                          runner=fake_runner)
+                          runner=fake_runner, clock=lambda: SUNDAY)
     assert len(calls) == 1
     argv = calls[0]
     assert argv[:2] == ["gog", "--readonly"] and "calendar" in argv and "events" in argv
@@ -334,8 +335,10 @@ def test_pipeline_export_stage_is_readonly_hashes_raw_and_sets_coverage(tmp_path
     assert argv[argv.index("--from") + 1] == QUERY[0].isoformat() and argv[argv.index("--to") + 1] == QUERY[1].isoformat()
     assert (src / "raw-calendar.json").is_file() and (src / "export-meta.json").is_file()
     meta = json.loads((src / "export-meta.json").read_text(encoding="utf8"))
-    assert meta["sha256"] == hashlib.sha256((src / "raw-calendar.json").read_bytes()).hexdigest()
-    assert meta["fetched_at"] == SUNDAY.isoformat()
+    raw_bytes = (src / "raw-calendar.json").read_bytes()
+    assert meta["sha256"] == hashlib.sha256(raw_bytes).hexdigest()     # 저장된 바이트 해시 == 메타 해시
+    assert b"\r\n" not in raw_bytes                                   # 줄바꿈 변환 없음(Windows 안전)
+    assert meta["fetched_at"] == SUNDAY.isoformat()                      # clock 주입 = 실제 조회 시각
     assert report["stages"]["export"]["ok"] is True
     assert report["coverage"] == [COVERAGE[0].isoformat(), COVERAGE[1].isoformat()]   # export 범위가 검증 범위를 덮음
     # 카드·예산 raw 가 없어 입력은 제외되지만(부분 성공), export·snapshots·weekly 는 정상
@@ -359,7 +362,7 @@ def test_pipeline_coverage_outside_export_range_is_dropped(tmp_path):
     _write_meta(src, fetched_at=SUNDAY - timedelta(minutes=30), from_dt=SUNDAY - timedelta(days=7), to_dt=SUNDAY)
     report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
     assert report["coverage"] is None
-    assert any("실제 export 범위 밖" in n for n in report["notes"])
+    assert any("실제 export 범위" in n for n in report["notes"])
     weekly_md = (Path(report["run_dir"]) / "weekly" / "weekly.md").read_text(encoding="utf8")
     assert "일부만 보일 수 있음" in weekly_md or "계산 불가" in weekly_md
 
@@ -380,3 +383,67 @@ def test_pipeline_cli_end_to_end(tmp_path):
     assert (run_dir / "weekly" / "weekly.md").is_file()
     saved = json.loads((run_dir / "pipeline-report.json").read_text(encoding="utf8"))
     assert saved["outcome"] == "ok" and saved["external"]["slack_posts"] == 0
+
+
+def test_export_fetched_at_is_actual_fetch_time_not_rehearsal_now_and_rejects_null(tmp_path):
+    src = tmp_path / "raw"
+
+    class Result:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake_runner(stdout_doc):
+        return lambda argv: Result(json.dumps(stdout_doc))
+
+    before = datetime.now(KST) - timedelta(seconds=5)
+    out = pipeline.export_calendar(src, now=SUNDAY, window_hours=168,
+                                   runner=fake_runner({"ok": True, "data": {"result": []}}))
+    after = datetime.now(KST) + timedelta(seconds=5)
+    meta = json.loads((src / "export-meta.json").read_text(encoding="utf8"))
+    fetched = datetime.fromisoformat(meta["fetched_at"])
+    assert before <= fetched <= after and meta["fetched_at"] != SUNDAY.isoformat()   # 리허설 now 가 아니라 실제 조회 시각
+    assert meta["from"] == QUERY[0].isoformat() and meta["to"] == QUERY[1].isoformat() and meta["events"] == 0
+    assert out["sha256"] == meta["sha256"] == hashlib.sha256((src / "raw-calendar.json").read_bytes()).hexdigest()
+    # null 응답은 '정상 빈 일정'이 아니다 — 오류로 거부하고 파일을 바꾸지 않는다
+    prev = (src / "raw-calendar.json").read_bytes()
+    with pytest.raises(ValueError):
+        pipeline.export_calendar(src, now=SUNDAY, window_hours=168, runner=fake_runner({"ok": True, "data": {"result": None}}))
+    with pytest.raises(ValueError):
+        pipeline.export_calendar(src, now=SUNDAY, window_hours=168, runner=fake_runner({"ok": True, "data": {}}))
+    assert (src / "raw-calendar.json").read_bytes() == prev
+    # meta 시각이 null 이면 지금 시각으로 대신하지 않고 거부한다
+    meta["fetched_at"] = None
+    (src / "export-meta.json").write_text(json.dumps(meta), encoding="utf8")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=SUNDAY, env=_env(), coverage=COVERAGE)
+    assert report["outcome"] == "partial" and "calendar" in report["degraded_inputs"]
+    assert report["coverage"] is None
+    assert any("시각 없음/형식 오류" in n for n in report["notes"])
+
+
+def test_pipeline_calendar_window_hours_reach_sanitizer_and_coverage_needs_margin(tmp_path):
+    now = SUNDAY
+    rows = [
+        _event("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), datetime(2026, 12, 29, 20, 0, tzinfo=KST)),
+        _event("데이", datetime(2027, 1, 8, 8, 0, tzinfo=KST), datetime(2027, 1, 8, 20, 0, tzinfo=KST)),   # now+11.5일
+    ]
+    # 기본 168시간 창: 미래 8일(+24h) 밖이라 1/8 은 버려진다
+    src = _make_raw(tmp_path / "w168", now=now, calendar_rows=rows, cards_as_of=now - timedelta(days=5),
+                    budget_day="2026-12-26")
+    r168 = run_pipeline(src_dir=src, out_dir=tmp_path / "out168", now=now, env=_env(), window_hours=168)
+    saved168 = json.loads((Path(r168["run_dir"]) / "snapshots" / "calendar.json").read_text(encoding="utf8"))
+    assert not any(r["start"].get("dateTime", "").startswith("2027-01-08") for r in saved168)
+    # 336시간(14일) 창: 정제 단계에도 창이 전달되어 1/8 이 보존되고, coverage 도 14일을 덮는다
+    src2 = _make_raw(tmp_path / "w336", now=now, calendar_rows=rows, cards_as_of=now - timedelta(days=5),
+                     budget_day="2026-12-26", window_hours=336)
+    r336 = run_pipeline(src_dir=src2, out_dir=tmp_path / "out336", now=now, env=_env(), window_hours=336)
+    saved336 = json.loads((Path(r336["run_dir"]) / "snapshots" / "calendar.json").read_text(encoding="utf8"))
+    assert any(r["start"].get("dateTime", "").startswith("2027-01-08") for r in saved336)
+    assert r336["window_hours"] == 336
+    assert r336["coverage"] == [COVERAGE[0].isoformat(), (now + timedelta(hours=336)).isoformat()]
+    assert r336["stages"]["weekly"]["detail"]["coverage"] is True
+    # coverage 검증은 양쪽 24시간 여유를 요구 — 메타 범위가 정확히 coverage_range 뿐이면(여유 없음) coverage 를 쓰지 않는다
+    src3 = _make_raw(tmp_path / "narrow", now=now, calendar_rows=rows, cards_as_of=now - timedelta(days=5),
+                     budget_day="2026-12-26")
+    _write_meta(src3, fetched_at=now - timedelta(minutes=30), from_dt=COVERAGE[0], to_dt=COVERAGE[1])
+    r3 = run_pipeline(src_dir=src3, out_dir=tmp_path / "out_narrow", now=now, env=_env(), coverage=COVERAGE)
+    assert r3["coverage"] is None and any("±24시간 여유 포함" in n for n in r3["notes"])

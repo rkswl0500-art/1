@@ -88,8 +88,32 @@ def _atomic_text(path: Path, text: str) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf8") as f:
+        # v18 — newline="\n": Windows 텍스트 모드의 \n→\r\n 변환을 막아 저장된 바이트가 쓴 텍스트와 같게 한다
+        # (저장 전 계산한 SHA-256 과 실제 파일 바이트 해시가 어긋나지 않게).
+        with os.fdopen(fd, "w", encoding="utf8", newline="\n") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    """바이트 그대로 0600 원자적 교체(줄바꿈 변환 없음) — 해시를 계산한 바로 그 바이트를 저장한다."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
