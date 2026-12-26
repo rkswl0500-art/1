@@ -98,17 +98,19 @@ def test_fx_unit_conflicts_and_implausible_range_rejected():
         _fx("JPY/100KRW", 8.8, per=1),
         _fx("JPY/KRW", 8.8, per=1),
         _fx("JPY/100KRW", 880, unit="원"),             # 100 표시 없는 단위
+        _fx("JPY/100KRW", 880, unit="USD/100JPY"),      # 다른 통화 단위 — 예전 검사는 '100' 만 보고 통과시켰다
         _fx("USD/KRW", 1450, unit="원/100엔"),
         _fx("USD/KRW", 1450, per=100),
         _fx("JPY/100KRW", 8.8),                        # 단위가 틀린 모양의 값 — 범위 밖
         _fx("USD/KRW", 99999),                          # 범위 밖
     ]
     reasons = [q["reason"] for q in _snap(bad)["quarantined"]]
-    assert reasons == ["unit_conflict", "unit_conflict", "unit_conflict", "unit_conflict",
-                       "unit_conflict", "out_of_range", "out_of_range"]
+    assert reasons == ["unit_conflict"] * 6 + ["out_of_range", "out_of_range"]
     # 올바른 단위 표기는 받는다
-    ok = _snap([_fx("JPY/100KRW", 880, unit="원/100엔", per=100), _fx("USD/KRW", 1450, unit="원", per=1)])
-    assert [r["id"] for r in ok["signals"]] == ["fx:jpy_100krw", "fx:usd_krw"]
+    ok = _snap([_fx("JPY/100KRW", 880, unit="원/100엔", per=100),
+                _fx("JPY/100KRW", 880, unit="KRW/100JPY"),
+                _fx("USD/KRW", 1450, unit="원", per=1)])
+    assert all(r["id"] in {"fx:jpy_100krw", "fx:usd_krw"} for r in ok["signals"])
 
 
 def test_fx_delta_from_previous_snapshot_and_same_batch():
@@ -252,6 +254,11 @@ def test_asset_signal_optional_thresholds_and_value():
     assert _snap([wrong_unit])["quarantined"][0]["reason"] == "unit_conflict"
     no_unit = {k: v for k, v in gold.items() if k != "unit"}
     assert _snap([no_unit])["signals"][0]["unit"] == "USD/oz"
+    # 단계 기준(SIGNALS_ASSET_RULES)을 설정하지 않아도 기본 단위 범위는 강제한다
+    for bad_value in (1.0, 999999.0):
+        assert _snap([dict(gold, value=bad_value)])["quarantined"][0]["reason"] == "out_of_range"
+    assert _snap([{"type": "asset", "symbol": "SOX", "value": 1e8, "observed_at": _iso(NOW - timedelta(hours=1)),
+                   "source": "idx", "url": "https://example.com/sox"}])["quarantined"][0]["reason"] == "out_of_range"
 
 
 def test_invalid_env_config_fails_closed():
@@ -286,6 +293,48 @@ def test_validate_signal_record_whitelist_and_honesty():
         mutate(bad)
         with pytest.raises(signals.SignalError, match=expected):
             signals.validate_signals(bad, now=NOW, env={})
+
+
+def test_validate_recomputes_fx_asset_rules_and_news_severity():
+    """저장된 레코드의 값·단위·단계·심각도를 수집 때와 같은 규칙으로 다시 검증한다(리뷰 2)."""
+    good = _snap([_fx("USD/KRW", 1455.0), _news("EU 수출통제 새 규정", url="https://example.com/n1")])
+    assert signals.validate_signals(good, now=NOW, env={})["signals"] == 2
+    fx_index = next(i for i, r in enumerate(good["signals"]) if r["category"] == "fx")
+    news_index = next(i for i, r in enumerate(good["signals"]) if r["category"] == "news")
+    tamper = [
+        (lambda s: s["signals"][fx_index].update(value=1420.0), "기준"),          # 값만 바꿔 기준·단계 불일치
+        (lambda s: s["signals"][fx_index].update(value=99999.0, level=0, threshold=None, severity="info"),
+         "범위"),
+        (lambda s: s["signals"][fx_index].update(unit="USD/100JPY"), "단위"),
+        (lambda s: s["signals"][fx_index].update(severity="watch"), "심각도"),
+        (lambda s: s["signals"][fx_index].update(threshold=1400), "기준"),
+        (lambda s: s["signals"][fx_index].update(level=1, severity="watch"), "단계"),
+        (lambda s: s["signals"][fx_index].update(label="다른 라벨"), "label"),
+        (lambda s: s["signals"][fx_index].update(id="fx:eur_krw", dedupe_key="fx:eur_krw"), "통화쌍"),
+        (lambda s: s["signals"][news_index].update(severity="info"), "키워드 기준"),
+    ]
+    for mutate, expected in tamper:
+        bad = json.loads(json.dumps(good))
+        mutate(bad)
+        with pytest.raises(signals.SignalError, match=expected):
+            signals.validate_signals(bad, now=NOW, env={})
+    # 설정 규칙을 바꾸면 옛 스냅샷은 통과하지 못한다(다시 수집해야 함)
+    env = {"SIGNALS_FX_RULES": json.dumps({"USD/KRW": {"levels": [1300, 1500]}})}
+    with pytest.raises(signals.SignalError):
+        signals.validate_signals(good, now=NOW, env=env)
+    # GOLD/자산 규칙도 다시 검증한다
+    asset = _snap([{"type": "asset", "symbol": "GOLD", "value": 2650.0,
+                    "observed_at": _iso(NOW - timedelta(hours=1)), "source": "idx",
+                    "url": "https://example.com/gold"}])
+    assert signals.validate_signals(asset, now=NOW, env={})["signals"] == 1
+    bad_asset = json.loads(json.dumps(asset))
+    bad_asset["signals"][0]["unit"] = "KRW/g"
+    with pytest.raises(signals.SignalError, match="단위"):
+        signals.validate_signals(bad_asset, now=NOW, env={})
+    bad_asset2 = json.loads(json.dumps(asset))
+    bad_asset2["signals"][0]["value"] = 999999.0
+    with pytest.raises(signals.SignalError, match="범위"):
+        signals.validate_signals(bad_asset2, now=NOW, env={})
 
 
 def test_snapshot_gets_stale_over_time_and_usable_signals_filters_it():
@@ -385,6 +434,22 @@ def test_parse_rss_and_atom_to_news_items():
     assert [r["severity"] for r in snap["signals"]] == ["alert", "watch"]
 
 
+def test_parse_atom_separates_published_from_updated():
+    # updated 가 published 보다 먼저 나와도 발행 시각은 published — 30일 전 뉴스가 신선해지면 안 된다(리뷰 2)
+    old = NOW - timedelta(days=30)
+    atom = ("<?xml version='1.0' encoding='utf-8'?>"
+            "<feed xmlns='http://www.w3.org/2005/Atom'>"
+            f"<entry><title>ASML EUV 수출통제</title><link rel='alternate' href='https://example.com/old'/>"
+            f"<updated>{_iso(NOW - timedelta(hours=1))}</updated><published>{_iso(old)}</published></entry>"
+            "<entry><title>SK하이닉스 HBM</title><link href='https://example.com/only-updated'/>"
+            f"<updated>{_iso(NOW - timedelta(hours=1))}</updated></entry></feed>")
+    items = signals.parse_feed(atom, now=NOW, source_name="example.com")
+    assert items[0]["published_at"] == old.isoformat() and items[1]["published_at"] is None
+    snap = _snap(items)
+    assert snap["signals"] == []
+    assert sorted(q["reason"] for q in snap["quarantined"]) == ["missing_published", "stale"]
+
+
 def test_parse_feed_rejects_doctype_entity_and_garbage():
     with pytest.raises(signals.SignalError, match="DOCTYPE"):
         signals.parse_feed("<!DOCTYPE x [<!ENTITY a 'b'>]><rss/>", now=NOW)
@@ -436,15 +501,19 @@ def test_fetcher_rejects_unsafe_urls_before_any_request():
 
 
 def test_fetcher_ssrf_dns_resolution_and_rebinding_blocked():
-    # 호스트 이름은 정상이지만 DNS 가 사설/루프백/링크로컬 IP 를 주면 거부한다(리뷰 P0)
+    # 호스트 이름은 정상이지만 DNS 가 사설/루프백/링크로컬/CGNAT/매핑 IPv6 IP 를 주면 거부한다
     http = StubHTTP([])
     for bad_ips in (["10.0.0.5"], ["127.0.0.1"], ["169.254.169.254"], ["93.184.216.34", "192.168.0.1"],
-                    ["::1"], ["fe80::1"], ["not-an-ip"]):
+                    ["::1"], ["fe80::1"], ["not-an-ip"], ["100.64.0.1"], ["100.127.255.254"],
+                    ["::ffff:127.0.0.1"], ["::ffff:10.0.0.5"]):
         fetcher = _fetcher(http_get=http, resolver=lambda _h, ips=bad_ips: list(ips))
         with pytest.raises(signals.FetchError) as exc:
             fetcher.fetch("https://feeds.example.com/rss.xml", now=NOW)
         assert exc.value.kind == "unsafe_ip"
     assert http.calls == []
+    # 공인 IPv4 매핑 IPv6 는 통과
+    ok = _fetcher(http_get=StubHTTP([_resp()]), resolver=lambda _h: ["::ffff:93.184.216.34"])
+    assert ok.fetch("https://feeds.example.com/rss.xml", now=NOW)["status"] == 200
     # DNS 실패는 dns_failed 로 닫힌다
     def broken(_host):
         raise OSError("dns down")
@@ -616,14 +685,17 @@ def test_collect_live_refuses_unsafe_url_and_redacts_fetch_log():
     http = StubHTTP([])
     fetcher = _fetcher(http_get=http)
     secret_url = "https://user:s3cr3t@example.com/feed.xml?api_key=SUPERSECRET"
-    snap = signals.collect_live([secret_url, "http://example.com/plain.xml"], now=NOW,
+    encoded_url = "https://example.com/feed.xml?%74oken=ENC_SECRET"
+    encoded_url2 = "https://example.com/feed.xml?to%256ben=DOUBLE_ENC"
+    snap = signals.collect_live([secret_url, encoded_url, encoded_url2, "http://example.com/plain.xml"], now=NOW,
                                 env={"SIGNALS_ENABLED": "1"}, fetcher=fetcher)
-    assert snap["signals"] == [] and http.calls == []
-    assert [e["error"] for e in snap["fetch_log"]] == ["unsafe_url", "unsafe_url"]
-    assert snap["fetch_log"][0]["url"] == "https://example.com/feed.xml"      # userinfo·쿼리 제거
-    assert snap["fetch_log"][1]["url"] == ""
+    assert snap["signals"] == [] and len(http.calls) == 0
+    assert [e["error"] for e in snap["fetch_log"]] == ["unsafe_url"] * 4
+    assert [e["url"] for e in snap["fetch_log"]] == ["https://example.com/feed.xml", "https://example.com/feed.xml",
+                                                        "https://example.com/feed.xml", ""]
     dumped = json.dumps(snap)
-    assert "s3cr3t" not in dumped and "SUPERSECRET" not in dumped and "api_key" not in dumped
+    for secret in ("s3cr3t", "SUPERSECRET", "api_key", "ENC_SECRET", "DOUBLE_ENC", "%74oken"):
+        assert secret not in dumped
     clean = {k: v for k, v in snap.items() if not k.startswith("_")}
     assert signals.validate_signals(clean, now=NOW, env={})["quarantined"] == 0
 
@@ -679,6 +751,19 @@ def test_cli_collect_signals_dry_run_and_write_and_validate(tmp_path):
     assert bad.returncode == 2
 
 
+def test_cli_dry_run_flag_is_honored_for_signals(tmp_path):
+    fixture = tmp_path / "raw-signals.json"
+    fixture.write_text(json.dumps([_fx()]), encoding="utf8")
+    out = tmp_path / "snap"
+    p = _run_cli("--dry-run", "--collect-signals", "--signals-fixture", str(fixture),
+                 "--signals-out", str(out), "--signals-now", NOW.isoformat())
+    assert p.returncode == 0, p.stderr
+    assert "드라이런" in p.stdout and not out.exists()
+    p2 = _run_cli("--dry-run", "--collect-signals", "--signals-url", "https://example.com/feed.xml",
+                  "--signals-live")
+    assert p2.returncode == 2 and ("--dry-run" in p2.stderr or "드라이런" in p2.stderr)
+
+
 def test_cli_collect_signals_live_gate_and_input_errors(tmp_path):
     p = _run_cli("--collect-signals", "--signals-url", "https://example.com/feed.xml")
     assert p.returncode == 2 and "--signals-live" in p.stderr
@@ -715,7 +800,8 @@ def test_cli_all_feeds_failed_keeps_existing_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(sigs, "collect_live", lambda *a, **k: dict(fake))
     args = SimpleNamespace(validate_signals=None, collect_signals=True, signals_fixture=None,
                            signals_url=["https://example.com/f.xml"], signals_live=True,
-                           signals_dry_run=False, signals_out=str(out), signals_now=NOW.isoformat())
+                           signals_dry_run=False, signals_out=str(out), signals_now=NOW.isoformat(),
+                           dry_run=False)
     with pytest.raises(SystemExit) as exc:
         jarvis.signals_cli(args)
     assert exc.value.code == 2

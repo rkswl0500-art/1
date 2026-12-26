@@ -52,7 +52,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 from . import archive, breaker
 from .watchers.calendar import KST
@@ -121,12 +121,47 @@ ALLOWED_CONTENT_TYPES = (
     "application/json", "application/feed+json", "application/x-feed+json",
 )
 _TRACKING_PARAMS = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref_src")
-_SENSITIVE_QUERY_RE = re.compile(
-    r"(?:^|&)(?:access_token|token|api_key|apikey|key|secret|password|passwd|pwd|auth|authorization|"
-    r"sig|signature|session|sessionid|credential|credentials)=", re.IGNORECASE)
+#: 민감 쿼리 파라미터 이름(정규화: 영소문자·영숫자만) — URL 인코딩을 풀어서도 검사한다.
+_SENSITIVE_PARAM_NAMES = {
+    "key", "sig", "auth", "authorization", "authorisation", "pwd", "sid", "apikey", "token",
+    "secret", "password", "passwd", "credential", "credentials", "session", "sessionid", "signature",
+}
+_SENSITIVE_PARAM_SUFFIXES = (
+    "token", "secret", "password", "passwd", "apikey", "credential", "session", "signature",
+    "secretkey", "accesskey", "privatekey", "authkey",
+)
+#: 통화광 규칙별 허용 단위(정규화 비교) — JPY/100KRW 는 '원/100엔'(100엔당 원) 만.
+UNIT_ALLOWED = {
+    "usd_krw": ("원", "krw", "원/krw", "krw/usd", "원/usd"),
+    "jpy_100krw": ("원/100엔", "krw/100jpy", "krw/100yen", "원/100jpy", "krw/100엔", "원(100엔당)",
+                   "원/100yen"),
+}
 _TAG_RE = re.compile(r"<[^>]*>")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _normalize_unit(unit: str) -> str:
+    return re.sub(r"\s+", "", str(unit or "")).lower().replace("（", "(").replace("）", ")")
+
+
+def _sensitive_query(query: str) -> bool:
+    """쿼리 파라미터 이름이 민감한지 — URL 인코딩(반복 포함)을 풀어서 검사한다."""
+    for piece in query.split("&"):
+        if not piece:
+            continue
+        name = piece.split("=", 1)[0]
+        for _ in range(3):
+            decoded = unquote_plus(name)
+            if decoded == name:
+                break
+            name = decoded
+        norm = re.sub(r"[^a-z0-9]", "", name.lower())
+        if not norm:
+            continue
+        if norm in _SENSITIVE_PARAM_NAMES or norm.endswith(_SENSITIVE_PARAM_SUFFIXES):
+            return True
+    return False
 
 
 class SignalError(ValueError):
@@ -347,6 +382,11 @@ def _host_is_public(hostname: str) -> bool:
 
 
 def _ip_is_public(ip) -> bool:
+    # IPv4 매핑 IPv6(::ffff:127.0.0.1 등)는 원래 IPv4 를 꺼내서 검사한다.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global:
+        return False            # CGNAT(100.64/10) 같은 비공인 대역 포함
     return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
                 or ip.is_reserved or ip.is_unspecified or getattr(ip, "is_site_local", False))
 
@@ -405,8 +445,8 @@ def validate_public_url(url) -> str:
         raise SignalError("unsafe_url")
     if not _host_is_public(parts.hostname):
         raise SignalError("unsafe_url")
-    if _SENSITIVE_QUERY_RE.search(parts.query):
-        raise SignalError("unsafe_url")             # 토큰·키 같은 민감 쿼리는 받지 않는다
+    if _sensitive_query(parts.query):
+        raise SignalError("unsafe_url")             # 토큰·키 같은 민감 쿼리(인코딩 포함)는 받지 않는다
     return url
 
 
@@ -560,12 +600,9 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
                 if str(per).strip() not in {expected_per}:
                     return None, "unit_conflict", "quarantined"
             if item_unit:
-                low_unit = item_unit.lower()
-                if canonical == "jpy_100krw":
-                    if "100" not in low_unit:
-                        return None, "unit_conflict", "quarantined"   # 100엔당 원 기준 — 1엔 단위 거부
-                elif "100" in low_unit or low_unit not in {"원", "krw"}:
-                    return None, "unit_conflict", "quarantined"
+                allowed_units = {_normalize_unit(u) for u in UNIT_ALLOWED.get(canonical, ())}
+                if _normalize_unit(item_unit) not in allowed_units:
+                    return None, "unit_conflict", "quarantined"   # 100엔당 원 기준 — 다른 단위(USD/100JPY 등) 거부
             sid = f"fx:{canonical}"
             label, unit = rule["label"], rule["unit"]
             title = None
@@ -588,11 +625,11 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
         value = _finite(item.get("value"))
         if value is None or value <= 0 or value >= 1e9:
             return None, "invalid_value", "quarantined"
+        bounds = rule or (ASSET_SPECS.get(symbol) if category == "asset" else None) or {}
+        low, high = bounds.get("min"), bounds.get("max")
+        if (low is not None and value < low) or (high is not None and value > high):
+            return None, "out_of_range", "quarantined"            # 단위가 틀린 값(예: 100엔 기준에 8.8) 거부
         if rule:
-            low = rule.get("min")
-            high = rule.get("max")
-            if (low is not None and value < low) or (high is not None and value > high):
-                return None, "out_of_range", "quarantined"        # 단위가 틀린 값(예: 100엔 기준에 8.8) 거부
             threshold, level, direction = _staging(rule, value)
             severity = _severity_from_level(level)
         else:
@@ -896,13 +933,14 @@ def parse_feed(raw, *, now: datetime | None = None, source_url: str = "",
                     link = href
                 elif field.text and field.text.strip():
                     link = field.text.strip()
-            elif name in {"pubdate", "published", "updated", "date"} and published is None:
+            elif name in {"pubdate", "published", "date"} and published is None:
                 raw_date = (field.text or "").strip()
                 if name == "pubdate":
                     published = _rss_date(raw_date)
                 else:
                     dt = _parse_iso(raw_date)
                     published = dt.isoformat() if dt else None
+            # 'updated'(수정 시각)는 발행 시각이 아니다 — 출처가 수정 시각만 주면 published_at 없음 → 격리
         if not title or not link:
             # 제목·링크가 없는 항목은 원본 그대로 넘겨 정규화 단계에서 격리되게 한다.
             items.append({"type": "news", "title": title, "url": link, "published_at": published,
@@ -1241,7 +1279,7 @@ def _collection_warnings(snapshot: dict, fetch_log: list[dict]) -> list[str]:
 
 
 # ── 검증 ────────────────────────────────────────────────────────────────────
-def _check_record(rec, idx: int) -> None:
+def _check_record(rec, idx: int, cfg: dict) -> None:
     if not isinstance(rec, dict):
         raise SignalError(f"signals[{idx}]: 객체가 필요합니다")
     extra = sorted(k for k in rec if k not in RECORD_KEYS)
@@ -1300,6 +1338,7 @@ def _check_record(rec, idx: int) -> None:
         level = rec.get("level")
         if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 0 or level > 10):
             raise SignalError(f"signals[{idx}].level: 0~10 정수 또는 null")
+        _check_market_rules(rec, idx, category, value, level, cfg)
     else:  # news
         if rec.get("published_at") is None:
             raise SignalError(f"signals[{idx}].published_at: 뉴스 레코드는 발행 시각이 필수입니다")
@@ -1311,6 +1350,61 @@ def _check_record(rec, idx: int) -> None:
         for key in ("direction", "threshold", "level", "delta", "delta_pct"):
             if rec.get(key) is not None:
                 raise SignalError(f"signals[{idx}].{key}: 뉴스 레코드는 null 이어야 합니다")
+        lower = title.lower()
+        keyword_sev = ("alert" if any(word in lower for word in cfg["alert_keywords"])
+                       else "watch" if any(word in lower for word in cfg["watch_keywords"]) else "info")
+        if keyword_sev != "info" and SEVERITY_RANK[rec["severity"]] > SEVERITY_RANK[keyword_sev]:
+            raise SignalError(f"signals[{idx}].severity: 제목 키워드 기준({keyword_sev})보다 낮은 심각도는 거부합니다")
+
+
+def _check_market_rules(rec: dict, idx: int, category: str, value: float, level, cfg: dict) -> None:
+    """저장된 환율·자산 레코드를 수집 때와 **같은 규칙**(단위·범위·단계·심각도)으로 다시 검증한다."""
+    if rec.get("dedupe_key") != rec.get("id"):
+        raise SignalError(f"signals[{idx}].dedupe_key: id 와 같아야 합니다")
+    if category == "fx":
+        pair = rec["id"][3:]
+        rule = cfg["fx_rules"].get(pair)
+        if rule is None:
+            raise SignalError(f"signals[{idx}].id: 설정에 없는 통화쌍입니다")
+        if rec.get("label") != rule["label"]:
+            raise SignalError(f"signals[{idx}].label: 설정 규칙과 다릅니다")
+        if rec.get("unit") != rule["unit"]:
+            raise SignalError(f"signals[{idx}].unit: 설정 규칙 단위({rule['unit']})와 다릅니다")
+        spec = None
+    else:
+        symbol = rec["id"][6:].upper()
+        if symbol not in cfg["asset_symbols"]:
+            raise SignalError(f"signals[{idx}].id: 설정에 없는 자산 기호입니다")
+        spec = ASSET_SPECS.get(symbol)
+        rule = cfg["asset_rules"].get(symbol)
+        if spec is not None:
+            if rec.get("unit") != spec["unit"]:
+                raise SignalError(f"signals[{idx}].unit: {symbol} 단위는 {spec['unit']} 고정입니다")
+            if rec.get("label") != spec["label"]:
+                raise SignalError(f"signals[{idx}].label: {symbol} 라벨이 규칙과 다릅니다")
+        elif not rec.get("unit"):
+            raise SignalError(f"signals[{idx}].unit: 비어 있습니다")
+    bounds = rule or spec or {}
+    low, high = bounds.get("min"), bounds.get("max")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise SignalError(f"signals[{idx}].value: 설정 범위를 벗어난 값입니다")
+    if rule:
+        threshold, expected_level, direction = _staging(rule, value)
+        expected_sev = _severity_from_level(expected_level)
+        recorded_threshold = _finite(rec.get("threshold")) if rec.get("threshold") is not None else None
+        if (rec.get("threshold") is not None and recorded_threshold is None) or recorded_threshold != threshold:
+            raise SignalError(f"signals[{idx}].threshold: 규칙에서 계산한 기준({threshold})과 다릅니다")
+        if direction != rec.get("direction"):
+            raise SignalError(f"signals[{idx}].direction: 규칙({direction})과 다릅니다")
+        if expected_level != level:
+            raise SignalError(f"signals[{idx}].level: 규칙에서 계산한 단계({expected_level})와 다릅니다")
+        if rec.get("severity") != expected_sev:
+            raise SignalError(f"signals[{idx}].severity: 규칙에서 계산한 심각도({expected_sev})와 다릅니다")
+    else:
+        if rec.get("threshold") is not None or rec.get("direction") is not None or level is not None:
+            raise SignalError(f"signals[{idx}]: 기준이 없는 지표는 threshold/direction/level 이 null 이어야 합니다")
+        if rec.get("severity") != "info":
+            raise SignalError(f"signals[{idx}].severity: 기준이 없는 지표는 info 여야 합니다")
 
 
 def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
@@ -1330,7 +1424,7 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
     if not isinstance(records, list) or len(records) > MAX_ITEMS:
         raise SignalError(f"signals.signals: 목록(최대 {MAX_ITEMS})이 필요합니다")
     for idx, rec in enumerate(records):
-        _check_record(rec, idx)
+        _check_record(rec, idx, cfg)
     quarantined = data.get("quarantined", [])
     if not isinstance(quarantined, list) or len(quarantined) > MAX_QUARANTINE:
         raise SignalError(f"signals.quarantined: 목록(최대 {MAX_QUARANTINE})이 필요합니다")

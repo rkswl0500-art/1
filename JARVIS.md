@@ -393,3 +393,10 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
   ④ **뉴스 신선도**: 뉴스는 `published_at` 필수 — 없거나 깨진 발행일은 `missing_published` 로 격리하고 수집 시각으로 신선한 척하지 않는다. **`verification: "format"`** 필드를 더해 `verified=true` 가 형식·신선도 검증 통과라는 뜻임을 명시(출처 내용의 사실 검증 아님).
   ⑤ **기존 스냅샷 빌드 회귀**: `build_snapshots` 의 기존 파일 검증 `validators` 에 `signals` 추가 — 기존 `signals.json` 이 있고 예산만 갱신해도 빌드가 통과한다(회귀 테스트).
   ⑥ **CLI 안전**: `--signals-dry-run` + `--signals-url` 조합 금지(픽스처 전용) · 결과 요약에 실제 공개 피드 GET 시도 횟수 표시 · **모든 피드 수집 실패 시 기존 정상 `signals.json` 을 덮어쓰지 않고** 종료 코드 2.
+
+- **v20 리뷰 보강 2 (아스트라 재검토 5건)** —
+  ① **IP 판정**: `_ip_is_public` 가 `ip.is_global` 로 판정(CGNAT `100.64/10` 등 비공인 대역 차단)하고 IPv4 매핑 IPv6(`::ffff:127.0.0.1`)는 원래 IPv4 를 꺼내 검사.
+  ② **민감 쿼리 인코딩 우회**: `_sensitive_query` 가 파라미터 이름을 URL 디코딩(반복 포함)한 뒤 정규화해 차단(`%74oken=`, `to%256ben=`, `api%5Fkey=` 등) — `fetch_log` 는 쿼리·userinfo 를 아예 지운 주소만 저장, 원문 URL 에도 저장하지 않는다.
+  ③ **금융 데이터 재검증**: 단위 허용 목록(`UNIT_ALLOWED`: USD/KRW 는 원·KRW 계열만, JPY/100KRW 는 `원/100엔`·`KRW/100JPY` 만 — `USD/100JPY` 거부) · 자산 기본 범위는 단계 기준을 설정하지 않아도 항상 적용(GOLD `USD/oz` 100~20000 · SOX `pt` 100~50000) · `validate_signals` 가 저장된 fx·자산 레코드의 값·단위·라벨·기준·단계·심각도를 수집 때와 **같은 규칙으로 다시 계산해** 다르면 거부(뉴스는 키워드 기준보다 낮은 심각도 거부). 설정 규칙을 바꾸면 옛 스냅샷은 통과하지 못한다(다시 수집).
+  ④ **뉴스 발행 시각**: Atom 의 `updated`(수정 시각)는 발행 시각으로 쓰지 않는다 — `published`/`pubDate`/`dc:date` 만 `published_at`. `updated` 만 있는 항목은 `missing_published` 로 격리.
+  ⑤ **공통 `--dry-run`**: `--collect-signals` 는 `--dry-run` 과 `--signals-dry-run` 둘 다 저장·live 수집을 막는다(`--dry-run` + live 는 종료 코드 2).

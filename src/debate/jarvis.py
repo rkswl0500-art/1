@@ -1875,8 +1875,9 @@ def signals_cli(args):
         _fail2("--signals-fixture 와 --signals-url 은 한 번에 하나만 지정합니다")
     if urls and not args.signals_live:
         _fail2("--signals-url 수집은 --signals-live 와 함께만 실행합니다(실네트워크 · SIGNALS_ENABLED=1 필요)")
-    if urls and args.signals_dry_run:
-        _fail2("--signals-dry-run 은 픽스처(오프라인) 전용입니다 — live 수집과 함께 쓸 수 없습니다")
+    dry_run = bool(args.signals_dry_run or args.dry_run)
+    if urls and dry_run:
+        _fail2("--dry-run/--signals-dry-run 은 픽스처(오프라인) 전용입니다 — live 수집과 함께 쓸 수 없습니다")
     out_dir = Path(args.signals_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
     previous = None
     existing = out_dir / "signals.json"
@@ -1896,7 +1897,7 @@ def signals_cli(args):
     except signals.SignalError as exc:
         _fail2(f"시그널 입력 오류: {exc}")
     print(signals.render_report(snapshot, now=now, env=env))
-    if args.signals_dry_run:
+    if dry_run:
         print("드라이런 — 파일을 저장하지 않았습니다 (픽스처 모드 · 외부 호출 0).")
         return
     if snapshot.get("_all_failed"):
