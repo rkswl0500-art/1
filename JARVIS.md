@@ -523,6 +523,7 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **CLI/봇** — `bot_commands.load_context` 가 `_archive_base` 기준으로 `free_plan_summary` 를 만들고 `무료전환` 이 D-day·아카이브 검증 X/Y·앱 수 안내·manifest·점검표를 함께 보여준다.
 - **`tests/test_jarvis_v24.py` (10건)** — 채널 목록 검증 · 다채널 완료·resume·증분(force) · 부분 실패(레이트리밋 → 미완료 + 백오프 + 이어서) · 하드 실패 백오프 상한 · 루트 변조 탐지 · 팀 불일치 전체 재수집 · free_plan_summary X/Y·앱 안내·오래됨 · weekly·봇·Daemon 연동 · `--archive-all --dry-run` 및 기본 OFF 게이트.
 
+
 ## v25 — PC 3분 온보딩(.env 점검·템플릿) & 카드·예산 간편 갱신
 
 - **배경** — 실전 테스트에서 남은 마찰 두 가지: ① `.env` 를 손으로 쓰는 마지막 5분 ② 카드(`12/21`)·예산(`12/28`) 스냅샷이 오래돼 빠지는데 원본 JSON 수정이 번거로움.
