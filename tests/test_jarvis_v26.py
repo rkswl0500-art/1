@@ -1,0 +1,81 @@
+"""v26 — 귀가 즉시 퀵스타트(TONIGHT-START.md) & 통합 스트레스 리플레이(--replay-v26) 테스트."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from debate import replay_v26
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_replay_v26_passes_offline_with_zero_external_and_paid_calls(tmp_path):
+    report = replay_v26.run_replay_v26(tmp_path / "r26")
+    assert report["result"]["ok"] is True
+    assert report["result"]["total"] >= 30
+    assert report["result"]["passed"] == report["result"]["total"]
+    assert report["network"]["real_external_calls_blocked"] == 0
+    assert report["network"]["httpx_calls_blocked"] == 0
+    assert report["external"] == {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0}
+    names = "\n".join(a["name"] for a in report["assertions"])
+    for needle in ("다중 출처 환율", "타임아웃", "429", "회로 열림", "archive-all", "resume", "무료 플랜 게이트",
+                   "update-card", "환경 점검", "--write-env-template", "기본 OFF"):
+        assert needle in names, needle
+    md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
+    js = json.loads(Path(report["files"]["json"]).read_text(encoding="utf8"))
+    assert "v26 리플레이 보고서" in md and "✓ 통과" in md and js["version"] == "26"
+
+
+def test_replay_v26_cli_exit_zero_and_report_saved(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k not in ("SLACK_BOT_TOKEN", "DIGEST_SNAPSHOT_DIR")}
+    env.update({"PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
+    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--replay-v26", "--out", str(tmp_path / "cli")],
+                          cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env)
+    assert proc.returncode == 0, proc.stderr[-500:] + proc.stdout[-500:]
+    assert "✓ 통과" in proc.stdout and "외부 호출: 실제 HTTP·DNS 0회" in proc.stdout
+    assert list((tmp_path / "cli").rglob("replay-v26-report.json"))
+
+
+def test_tonight_start_checklist_is_one_page_and_covers_all_steps():
+    text = (REPO / "TONIGHT-START.md").read_text(encoding="utf8")
+    assert len(text) <= 4500                                      # 1페이지 분량
+    for needle in (
+        "git pull origin claude/ai-debate-room-architecture-749t6v",  # ① 3명령
+        "pip install -e", "--init-env-check", "first-run.ps1", "--replay-v26",
+        "SLACK_BOT_TOKEN", "SLACK_CHANNEL", "SHEET_ID", "GEMINI_API_KEY", "SLACK_TARGET_CHANNELS",
+        "SLACK_FREE_PLAN_DATE", "SLACK_APP_COUNT", "JARVIS_ROLE",
+        "ALLOW_PAID_API=0", "DAILY_TOKENS", "DAILY_USD",
+        '--update-card --card-alias "신한 B.Big" --spent 247990 --target 270000',   # ③ 카드 10초
+        "--update-budget", "--validate-snapshots", "--archive-all", "ARCHIVE_ALL_ENABLED=1",
+        "DIGEST_BRIEFING=1", "WATCH_CALENDAR=1", "--digest --dry-run",             # ⑤ 1단계 켜기
+        "DIGEST_BRIEFING=0", "Stop-ScheduledTask", "Unregister-ScheduledTask",      # ⑥ 한 줄 롤백
+        "오프라인", "유료 호출 0",
+    ):
+        assert needle in text, needle
+    # 비밀값·실제 토큰·전화번호 같은 예시는 넣지 않는다
+    assert "xoxb-" in text and "xoxb-A" not in text
+    assert "010-" not in text
+
+
+def test_first_run_ps1_points_to_replay_v26_and_keeps_encoding():
+    raw = (REPO / "deploy" / "first-run.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and b"\r\n" in raw
+    text = raw.decode("utf-8-sig")
+    assert "--replay-v26" in text and "TONIGHT-START.md" in text
+    assert "--write-env-template" in text and "--init-env-check" in text
+
+
+def test_v26_switches_remain_default_off_in_template_and_env_example():
+    from debate import onboarding
+
+    template = onboarding.env_template_text()
+    for key in ("AUTO_REFRESH_SIGNALS=0", "ARCHIVE_ALL_ENABLED=0", "SIGNALS_ENABLED=0", "BOT_COMMANDS_ENABLED=0",
+                "DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0"):
+        assert key in template, key
+    env_example = (REPO / ".env.example").read_text(encoding="utf8")
+    for key in ("AUTO_REFRESH_SIGNALS=0", "ARCHIVE_ALL_ENABLED=0", "SIGNALS_ENABLED=0", "BOT_COMMANDS_ENABLED=0"):
+        assert key in env_example, key

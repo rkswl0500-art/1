@@ -518,3 +518,10 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **`--update-budget [--tokens N] [--usd D] [--limit-tokens N] [--limit-usd D] [--paused 0|1] [--day YYYY-MM-DD] [--budget-from-state PATH] [--quick-out DIR] ...`** (`onboarding.update_budget`) — 예산 스냅샷을 오늘(KST) 기준으로 갱신. `state/budget.json` 이 있으면 데몬의 현재 사용량·한도·중지 상태를 읽어 채우고, 명시 인자가 우선. 검증 → 0600 원자 쓰기 → `validate_snapshots`.
 - **CLI 출력** — 비밀값·원문 없이 결과만(사용액·목표·남은 실적·as_of·검증 통과 여부).
 - **`tests/test_jarvis_v25.py` (16건)** — `.env` 점검(빈 환경·정상·형식 오류·자리표시자·주의 항목·BOM/권한)·비밀값 미노출 · 템플릿 0600·덮어쓰기 거부 · `first-run.ps1` BOM/CRLF · 카드 갱신(기존·신규·보존·브리핑 반영·raw 동반) · 카드번호/PII 별칭 거부 · 손상 스냅샷 불변 · 예산 갱신·state 연동·거부 · CLI 종료 코드·`--validate-snapshots` 연계.
+
+## v26 — 귀가 즉시 퀵스타트(`TONIGHT-START.md`) & 통합 스트레스 리플레이(`--replay-v26`)
+
+- **`TONIGHT-START.md`** — 집에 오자마자 3분 안에 켜는 1페이지 한국어 체크리스트: ① pull·설치·`--init-env-check` 3명령(없으면 `deploy/first-run.ps1` 마법사) ② `.env` 8개 키 표 ③ 카드 실적 10초 갱신(`--update-card --card-alias "신한 B.Big" --spent 247990 --target 270000`)·`--update-budget` ④ `--archive-all` 다채널 아카이브 ⑤ 1단계 스위치 `DIGEST_BRIEFING=1`(+`WATCH_CALENDAR=1`)와 미리보기 ⑥ 한 줄 롤백(`DIGEST_BRIEFING=0`)·데몬 중지. 모든 단계가 오프라인이며 실제 게시는 ⑤ 뿐임을 명시.
+- **`src/debate/replay_v26.py` (`--replay-v26 [--out DIR]`)** — 오프라인 통합 스트레스 리플레이 33단언: ① 다중 출처 FX 스프레드 경고(0.497% conflict · 같은 값 0% 통과 · 100일 전 출처 제외) ② 브리핑 직전 재수집 성공 vs 타임아웃·429·회로 열림 폴백(signals.json 바이트 동일·기존 신선 스냅샷 사용) · 드라이런 실네트워크 0 ③ `--archive-all` 부분 실패(미완료 1 · 백오프 2.0 · exit 2) → resume(완료 2곳 건너뜀·B만 수집·exit 0) + 무료 플랜 게이트(2/3 확인 필요 → 3/3 통과 · D-7 · 앱 수 안내 · 주간 브리핑 반영) ④ `--update-card` 카드번호(Luhn) 거부 → 별칭 수용 → `daily_digest`·`weekly_brief` 반영, `--update-budget` ⑤ `--init-env-check` 비밀값 미노출·템플릿 덮어쓰기 거부 ⑥ 기본 OFF 스위치·`ALLOW_PAID_API=0`·실제 외부 HTTP·DNS·httpx 호출 0(차단·계측)·유료 흔적 0.
+- **`deploy/first-run.ps1`** — 마지막 안내를 `--replay-v26`·`TONIGHT-START.md` 로 연결.
+- **`tests/test_jarvis_v26.py` (5건)** — 리플레이 통과·외부/유료 0 · CLI 종료 코드 0 · TONIGHT-START 체크리스트 구성·분량 · first-run.ps1 인코딩·연결 · 기본 OFF 스위치.
