@@ -7,6 +7,7 @@
 - GO-LIVE.md 세 단계 스위치·`--once` 실행 범위·quiet hours 기본 OFF·UTF-8 원자적 롤백 순서, .env.example 기본값 OFF
 """
 
+import json
 import os
 import re
 import subprocess
@@ -46,9 +47,11 @@ async def _make_archive(root: Path, *, now: datetime = NOW) -> Path:
 
 def _prep_env(arc: Path, **extra):
     env = dict(os.environ, ARCHIVE_DIR=str(arc), SLACK_CHANNEL_COUNT="1", SLACK_APP_COUNT="3",
-               SLACK_FREE_PLAN_DATE=TRANSITION, SLACK_FREE_PLAN="0")
+               SLACK_FREE_PLAN_DATE=TRANSITION, SLACK_FREE_PLAN="0",
+               SLACK_TEAM_ID="T", SLACK_TARGET_CHANNELS="CDEMO")
     env.update(extra)
-    for key in ("SLACK_CHANNEL_COUNT", "SLACK_APP_COUNT", "SLACK_FREE_PLAN_DATE"):
+    for key in ("SLACK_CHANNEL_COUNT", "SLACK_APP_COUNT", "SLACK_FREE_PLAN_DATE", "SLACK_TEAM_ID",
+                "SLACK_TARGET_CHANNELS"):
         if extra.get(key) == "":
             env.pop(key, None)
     return env
@@ -64,6 +67,7 @@ async def test_free_plan_prep_requires_confirmed_items_and_writes_only_when_safe
     await _make_archive(arc)
     # ① 모두 확인 → 0 · 점검표 저장(0600)
     ok = _run_prep(tmp_path, _prep_env(arc), "--free-plan-now", NOW_ISO)
+    assert "대상 채널 목록" in ok.stdout and "워크스페이스 ID" in ok.stdout
     assert ok.returncode == 0, ok.stdout[-1200:] + ok.stderr[-400:]
     assert "아카이브 재검증: 통과" in ok.stdout and "채널별 최신 백업 점검" in ok.stdout
     assert "점검표 저장:" in ok.stdout and "연동 앱 3 / 10" in ok.stdout
@@ -80,6 +84,15 @@ async def test_free_plan_prep_requires_confirmed_items_and_writes_only_when_safe
     # ③ ✗ 항목(앱 한도 초과) → 3
     over = _run_prep(tmp_path, _prep_env(arc, SLACK_APP_COUNT="11"), "--free-plan-now", NOW_ISO)
     assert over.returncode == 3 and "연동 앱 수=실패" in over.stdout
+    # ③-b 대상 채널 목록·워크스페이스 ID 미지정은 확인되지 않은 항목 → 3
+    no_targets = _run_prep(tmp_path, _prep_env(arc, SLACK_TARGET_CHANNELS="", SLACK_TEAM_ID=""), "--free-plan-now", NOW_ISO)
+    assert no_targets.returncode == 3 and "대상 채널 목록=미지정" in no_targets.stdout
+    assert "워크스페이스 ID=미지정" in no_targets.stdout
+    # ③-c 잘못된 대상 채널 목록·다른 워크스페이스 → 대조 실패 → 2
+    wrong_ch = _run_prep(tmp_path, _prep_env(arc, SLACK_TARGET_CHANNELS="CDEMO,OTHER"), "--free-plan-now", NOW_ISO)
+    assert wrong_ch.returncode == 2 and "OTHER: 이 채널의 백업이 없습니다" in wrong_ch.stdout
+    wrong_team = _run_prep(tmp_path, _prep_env(arc, SLACK_TEAM_ID="T_WRONG"), "--free-plan-now", NOW_ISO)
+    assert wrong_team.returncode == 2 and "워크스페이스 불일치" in wrong_team.stdout
 
 
 async def test_free_plan_prep_fails_closed_without_writing_on_integrity_or_backup_failure(tmp_path):
@@ -112,6 +125,39 @@ async def test_free_plan_prep_fails_closed_without_writing_on_integrity_or_backu
     # ⑦ 아카이브 폴더가 없으면 안내하고 종료
     missing = _run_prep(tmp_path, _prep_env(tmp_path / "nope"), "--free-plan-now", NOW_ISO)
     assert missing.returncode != 0 and "아카이브 폴더가 없습니다" in (missing.stdout + missing.stderr)
+    # ⑧ index.json 의 created_at 을 지금으로 고쳐도 manifest 시각(3일 전)으로 판정 → 2
+    tamper_arc = tmp_path / "idx_tamper"
+    await _make_archive(tamper_arc, now=NOW - timedelta(days=3))
+    idx_path = tamper_arc / "index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf8"))
+    for run in idx["runs"]:
+        run["created_at"] = NOW.isoformat()
+    idx_path.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf8")
+    idx_t = _run_prep(tmp_path, _prep_env(tamper_arc), "--free-plan-now", NOW_ISO)
+    assert idx_t.returncode == 2 and "72.0시간 전" in idx_t.stdout
+    assert not (tamper_arc / "free-plan-checklist.md").exists()
+    # ⑨ 제한 조회(oldest)로 시작했고 그 이전을 덮는 백업이 없으면 경계 하루 전이어도 실패 → 2
+    lim_arc = tmp_path / "limited"
+    boundary_ts = datetime(2026, 10, 4, tzinfo=KST).timestamp()
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=lim_arc, team="T", now=NOW,
+                         oldest=str(boundary_ts - 86400))
+    lim = _run_prep(tmp_path, _prep_env(lim_arc), "--free-plan-now", NOW_ISO)
+    assert lim.returncode == 2 and "연속 백업" in lim.stdout and "과거 대화가 빠질 수 있음" in lim.stdout
+    #    같은 채널에 전체 조회 백업이 먼저 있고, 그 수집 범위에서 시작한 제한 조회 백업이 이어지면 사슬로 승인 → 0
+    #    (Demo 메시지 시각 1733700000.0001~4 → oldest_applied 1733700000 이 그 범위 안)
+    chain_arc = tmp_path / "chain"
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=chain_arc, team="T", now=NOW - timedelta(hours=3))
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=chain_arc, team="T", now=NOW, oldest="1733700000.0")
+    chain = _run_prep(tmp_path, _prep_env(chain_arc), "--free-plan-now", NOW_ISO)
+    assert chain.returncode == 0, chain.stdout[-800:]
+    assert "전체 조회까지 연속 사슬 확인" in chain.stdout
+    #    사슬 사이에 구멍이 있으면(이전 백업 newest 가 지금 백업의 시작보다 옛날) 승인하지 않는다 → 2
+    gap_arc = tmp_path / "gap"
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=gap_arc, team="T", now=NOW - timedelta(hours=3),
+                         oldest="1733600000.0")                        # 이전 백업도 제한 조회(더 오래 시작)지만 전체가 아님
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=gap_arc, team="T", now=NOW, oldest="1733700000.0")
+    gap = _run_prep(tmp_path, _prep_env(gap_arc), "--free-plan-now", NOW_ISO)
+    assert gap.returncode == 2 and "연속 백업" in gap.stdout
 
 
 async def test_free_plan_prep_dry_run_does_not_write_and_checklist_path_is_guarded(tmp_path):
@@ -256,11 +302,14 @@ def test_go_live_checklist_has_three_stages_execution_scope_and_safe_rollback():
     assert "원장" in text and "승인" in text
     assert "## 1단계" in text and "## 2단계" in text and "## 3단계" in text
     assert text.index("## 1단계") < text.index("## 2단계") < text.index("## 3단계") < text.index("## 롤백")
-    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 재시작
+    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 세 스위치 0 검사 → 그럴 때만 재시작
     rb = text[text.index("## 롤백"):]
-    assert rb.index("Stop-ScheduledTask") < rb.index("WriteAllText") < rb.index("[IO.File]::Replace") \
-        < rb.index("Start-ScheduledTask")
+    assert rb.index("Stop-ScheduledTask") < rb.index("WriteAllText") < rb.index("[IO.File]::Replace")
+    assert rb.index("[IO.File]::Replace") < rb.index("Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=1")
+    assert rb.index("if ($ok) { Start-ScheduledTask") < rb.index("Start-ScheduledTask", rb.index("if ($ok)"))
+    assert "exit 1" in rb and "재시작하지 않았습니다" in rb       # 오류·스위치 남음 → 재시작 차단
     assert "Set-Content .env" not in rb and "Get-Content .env" not in rb      # 인코딩 깨질 수 있는 방식 금지
+    assert "SLACK_TARGET_CHANNELS" in text and "SLACK_TEAM_ID" in text
     env = (REPO / ".env.example").read_text(encoding="utf8")
     for line in ("DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0",
                  "QUIET_AUTO=0", "QUIET_START=", "QUIET_END="):

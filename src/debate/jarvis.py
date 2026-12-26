@@ -1556,17 +1556,34 @@ def free_plan_prep_cli(args):
             boundary_ts = datetime.fromisoformat(report["boundary"]).timestamp()
         except ValueError:
             boundary_ts = None
-    backups = archive.backup_status(out, now=now, boundary_ts=boundary_ts)
+    # v19 보강 — 명시적인 워크스페이스(SLACK_TEAM_ID)·대상 채널 ID 목록(SLACK_TARGET_CHANNELS, 쉼표 구분)과 대조한다
+    team = (os.getenv("SLACK_TEAM_ID") or "").strip() or None
+    targets_raw = (os.getenv("SLACK_TARGET_CHANNELS") or "").strip()
+    targets = [c.strip() for c in targets_raw.split(",") if c.strip()] if targets_raw else None
+    backups = archive.backup_status(out, now=now, boundary_ts=boundary_ts, targets=targets, team=team)
     print(archive.render_backup_status(backups))
     report["checks"].append({
         "name": "채널별 최신 백업", "ok": bool(backups["ok"]),
-        "detail": f"채널 {len(backups['channels'])}개 · 최신 백업 {backups['max_age_hours']:.0f}시간 이내 · "
-                  f"수집 완전성·무결성·조회 범위 {'통과' if backups['ok'] else '실패'}",
+        "detail": f"대상 채널 {len(backups['targets'])}개 · 최신 백업 {backups['max_age_hours']:.0f}시간 이내(검증된 manifest 시각) · "
+                  f"수집 완전성·무결성·조회 범위(전체 조회 또는 전체까지 연속 사슬) {'통과' if backups['ok'] else '실패'}",
     })
-    report["backups"] = {ch: {k: info[k] for k in ("ok", "age_hours", "complete", "verified", "messages")}
+    report["checks"].append({
+        "name": "대상 채널 목록",
+        "ok": None if targets is None else bool(backups["ok"]),
+        "detail": "SLACK_TARGET_CHANNELS 미지정 — 대상 채널 ID 목록을 적어 백업과 대조해야 합니다" if targets is None
+                  else f"대상 {len(targets)}개 채널 ID 와 대조: {', '.join(targets)}",
+    })
+    report["checks"].append({
+        "name": "워크스페이스 ID",
+        "ok": None if team is None else not any("워크스페이스 불일치" in r for info in backups["channels"].values()
+                                                for r in info.get("reasons") or []),
+        "detail": "SLACK_TEAM_ID 미지정 — 워크스페이스 ID 를 적어 manifest.team 과 대조해야 합니다" if team is None
+                  else f"SLACK_TEAM_ID {team} — manifest.team 대조",
+    })
+    report["backups"] = {ch: {k: info.get(k) for k in ("ok", "age_hours", "complete", "verified", "messages", "team", "range")}
                          for ch, info in backups["channels"].items()}
     if not backups["ok"]:
-        raise SystemExit(2)                       # 오래됐거나 불완전한 백업 — 점검표를 쓰지 않는다
+        raise SystemExit(2)                       # 오래됐거나 불완전·불일치·범위 미입증 백업 — 점검표를 쓰지 않는다
     if not args.dry_run:
         try:
             path = archive.write_checklist(out, report)

@@ -41,6 +41,7 @@ notepad .env                                      # 아래 값을 채웁니다
   `--build-snapshots data\snapshots-raw --snapshots-out state\snapshots` (스냅샷은 카드 별칭·금액만, 개인정보 금지).
 - **Slack 무료 플랜 전환(2027-01-02)**: 전날 `.\.venv\Scripts\python.exe -m debate.jarvis --archive` →
   `.\scripts\free-plan-prep.ps1` (= `--free-plan-prep`: 아카이브 전체 재검증 + 점검표 갱신) → 전환 뒤 `.env` 에 `SLACK_FREE_PLAN=1`.
+  - `--free-plan-prep` 는 명시적인 **워크스페이스 ID**(`SLACK_TEAM_ID`)와 **대상 채널 ID 목록**(`SLACK_TARGET_CHANNELS`, 쉼표 구분 — 2026-12-26 읽기 전용 확인: 접근 가능한 대화 9개 중 아카이브한 5개)을 manifest 와 대조합니다. 채널별 **최신** 백업(검증된 manifest 시각 기준 24시간 이내 · complete · 누락 없음 · 조회 범위가 전체 조회 또는 전체까지 이어지는 연속 사슬)이 아니면 실패합니다.
   - 연동 앱 수는 읽기 전용 API 로 셀 수 없습니다: Slack → 도구 및 설정 → 앱 관리(slack.com/apps/manage)에서 세어 `SLACK_APP_COUNT` 에 적으세요(한도 10).
   - 2026-12-26 읽기 전용 점검: 접근 가능한 대화 9개(공개 3 · 비공개 1 · DM 5) 중 5개를 아카이브(검증 ok) · 관찰된 앱 계정 1개(ChatGPT) — 전체 설치 앱 목록은 Slack 앱 관리에서 직접 확인.
 
@@ -114,10 +115,10 @@ Stop-ScheduledTask -TaskName jarvis-daemon; Start-ScheduledTask -TaskName jarvis
 ## 롤백 — 한 줄 (데몬 중지 → UTF-8 원자적 저장 → 확인 → 재시작)
 
 > Windows PowerShell 5.1 의 `Get-Content`/`Set-Content` 기본 인코딩은 UTF-8 `.env` 를 깨뜨릴 수 있어 쓰지 않습니다.
-> 아래 한 줄은 ① 데몬을 멈추고 ② UTF-8(무BOM) 로 임시 파일에 쓴 뒤 ③ 원자적으로 바꿔치기하고 ④ 세 줄을 확인한 뒤 ⑤ 데몬을 다시 켭니다.
+> 아래 한 줄은 ① 데몬을 멈추고 ② UTF-8(무BOM) 로 임시 파일에 쓴 뒤 ③ 원자적으로 바꿔치기하고 ④ **세 스위치가 모두 0 인지 검사**한 뒤 ⑤ **그럴 때만** 데몬을 다시 켭니다. 오류가 나거나 `=1` 인 줄이 하나라도 남으면 **재시작을 막고** 중지 상태로 둡니다(종료 코드 1).
 
 ```powershell
-Stop-ScheduledTask -TaskName jarvis-daemon; $p='.env'; $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8) -replace '(?m)^DIGEST_BRIEFING=1\s*$','DIGEST_BRIEFING=0' -replace '(?m)^PROACTIVE=1\s*$','PROACTIVE=0' -replace '(?m)^WEEKLY_BRIEF=1\s*$','WEEKLY_BRIEF=0'; [IO.File]::WriteAllText("$p.tmp",$t,(New-Object Text.UTF8Encoding($false))); [IO.File]::Replace("$p.tmp",$p,$null); (Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=').Line; Start-ScheduledTask -TaskName jarvis-daemon
+$ErrorActionPreference='Stop'; Stop-ScheduledTask -TaskName jarvis-daemon; $p='.env'; $ok=$false; try { $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8) -replace '(?m)^DIGEST_BRIEFING=1\s*$','DIGEST_BRIEFING=0' -replace '(?m)^PROACTIVE=1\s*$','PROACTIVE=0' -replace '(?m)^WEEKLY_BRIEF=1\s*$','WEEKLY_BRIEF=0'; [IO.File]::WriteAllText("$p.tmp",$t,(New-Object Text.UTF8Encoding($false))); [IO.File]::Replace("$p.tmp",$p,$null); $left=Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=1\s*$'; if ($left) { Write-Host ('[롤백 미확인] 아직 1 인 줄: ' + ($left.Line -join ', ')) -ForegroundColor Red } else { $ok=$true; (Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=').Line } } catch { Write-Host ('[롤백 오류] ' + $_.Exception.Message) -ForegroundColor Red }; if ($ok) { Start-ScheduledTask -TaskName jarvis-daemon; Write-Host '[롤백 완료] 세 스위치 0 · 데몬 재시작' } else { Write-Host '[중지 상태 유지] 재시작하지 않았습니다 — .env 를 직접 확인하세요' -ForegroundColor Red; exit 1 }
 ```
 
 - 실패했을 때: `Start-ScheduledTask` 가 오류면 `.env` 를 열어(UTF-8) 위 세 줄을 손으로 `=0` 으로 바꾸고 다시 시작합니다.

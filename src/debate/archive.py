@@ -1190,63 +1190,132 @@ def write_checklist(root: Path | str, report: dict) -> Path:
 BACKUP_MAX_AGE_HOURS = 24.0
 
 
-def _latest_runs_by_channel(out_root: Path | str) -> dict:
-    """index.json 의 run 을 channel 별로 묶어 created_at 이 가장 늦은 run 하나만 고른다(과거 백업은 집계하지 않는다)."""
+def _manifest_runs(out_root: Path | str) -> list[dict]:
+    """index.json 의 run 마다 폴더의 **manifest.json 을 읽어** 개별 검증 결과를 붙여 돌려준다.
+
+    v19 보강 — index.json 의 created_at·channel 은 신뢰하지 않는다: 최신 선정과 경과시간은 **해시 검증된 manifest** 의
+    created_at 으로 계산하고, 채널·팀도 manifest 값으로 본다. index 의 manifest_sha256 과 manifest 파일 해시가
+    다르면 그 run 은 검증 실패로 표시한다.
+    """
     root = Path(out_root)
     try:
         index = json.loads((root / "index.json").read_text(encoding="utf8"))
     except (OSError, ValueError):
-        return {}
+        return []
     runs = index.get("runs") if isinstance(index, dict) else None
     if not isinstance(runs, list):
-        return {}
-    latest: dict[str, dict] = {}
+        return []
+    out: list[dict] = []
     for run in runs:
         if not isinstance(run, dict):
             continue
-        channel = run.get("channel")
         archive_id = run.get("archive_id")
-        if not isinstance(channel, str) or not channel or not isinstance(archive_id, str):
+        if not isinstance(archive_id, str) or not archive_id:
             continue
         folder = _resolve_run_dir(root, archive_id)
-        created = _parse_dt(run.get("created_at"))
         if folder is None:
             continue
-        prev = latest.get(channel)
-        if prev is None or (created is not None and (prev["created"] is None or created > prev["created"])):
-            latest[channel] = {"created": created, "folder": folder, "run": run}
-    return latest
+        one = _verify_one(folder)
+        manifest_path = folder / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            manifest = None
+        if not isinstance(manifest, dict):
+            manifest = {}
+        hash_ok = True
+        expected = run.get("manifest_sha256")
+        if isinstance(expected, str) and expected:
+            try:
+                hash_ok = sha256_file(manifest_path) == expected
+            except OSError:
+                hash_ok = False
+        if not hash_ok:
+            problems = one.setdefault("problems", [])
+            problems.append("index.json 의 manifest_sha256 과 manifest.json 해시가 다릅니다")
+            one["ok"] = False
+        out.append({"folder": folder, "manifest": manifest, "verify": one, "hash_ok": hash_ok,
+                    "channel": manifest.get("channel") if isinstance(manifest.get("channel"), str) else None,
+                    "archive_id": manifest.get("archive_id") if isinstance(manifest.get("archive_id"), str) else archive_id,
+                    "created": _parse_dt(manifest.get("created_at"))})
+    return out
+
+
+def _oldest_applied_ts(manifest: dict):
+    """제한 조회면 조회 시작 타임스탬프, 전체 조회면 None(전체)."""
+    req = manifest.get("requested_range") if isinstance(manifest.get("requested_range"), dict) else {}
+    applied = req.get("oldest_applied")
+    if applied in (None, "", "0"):
+        return None
+    return _ts_value(applied)
+
+
+def _range_chain_ok(ch_runs: list[dict], latest: dict) -> tuple[bool, str]:
+    """조회 범위 검증 — **전체 조회**이거나, 제한 조회면 그 이전 구간을 덮는 **연속 백업 사슬**이 전체 조회까지 이어져야 한다.
+
+    (경계 하루 전에서 시작한 제한 조회는 그보다 오래된 대화가 빠질 수 있으므로 그 자체로는 승인하지 않는다.)
+    """
+    chain = {id(latest)}
+    cur = latest
+    while True:
+        applied_ts = _oldest_applied_ts(cur["manifest"])
+        if applied_ts is None:
+            return True, "전체 조회" if cur is latest else "전체 조회까지 연속 사슬 확인"
+        candidates = []
+        for run in ch_runs:
+            if id(run) in chain or run["created"] is None or cur["created"] is None:
+                continue
+            if run["created"] >= cur["created"]:
+                continue
+            if not run["verify"].get("ok") or run["verify"].get("complete") is not True:
+                continue
+            if run["manifest"].get("missing_ranges"):
+                continue
+            older_applied = _oldest_applied_ts(run["manifest"])
+            # 이전 백업이 지금 백업의 조회 시작 지점까지 이어져야 한다(사이 구간 공백 없음)
+            collected = run["manifest"].get("collected_range") if isinstance(run["manifest"].get("collected_range"), dict) else {}
+            newest_raw = collected.get("newest_ts")
+            newest_ts = _ts_value(newest_raw) if newest_raw not in (None, "") else None
+            if newest_ts is not None and newest_ts < applied_ts - 1:
+                continue
+            if older_applied is not None and older_applied >= applied_ts:
+                continue                    # 더 오래된 구간을 덮지 않는다
+            candidates.append(run)
+        if not candidates:
+            return False, f"조회 시작({applied_ts:.0f}) 이전 구간을 덮는 연속 백업(또는 전체 조회 백업)이 없음 — 과거 대화가 빠질 수 있음"
+        cur = max(candidates, key=lambda r: r["created"])
+        chain.add(id(cur))
 
 
 def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | None = None,
-                  max_age_hours: float = BACKUP_MAX_AGE_HOURS) -> dict:
+                  max_age_hours: float = BACKUP_MAX_AGE_HOURS, targets: list[str] | None = None,
+                  team: str | None = None) -> dict:
     """v19 — 채널 ID 별 **최신** 백업의 시각·수집 완전성·조회 범위를 점검한다.
 
-    - index.json 의 run 을 channel 로 묶어 created_at 이 가장 늦은 run 하나만 본다(과거의 완전한 백업은 세지 않는다).
+    - 최신 선정·경과시간은 index.json 이 아니라 **검증된 manifest 의 created_at** 기준(과거의 완전한 백업은 최신으로 세지 않는다).
+    - targets 가 있으면 그 채널 ID 목록만 대상으로 하고(빠진 채널은 실패), team 이 있으면 manifest 의 team 과 대조한다.
     - 최신 run 마다: 폴더 실재 · 개별 무결성(verify) ok · complete=true · missing_ranges 없음 ·
-      created_at 경과시간 <= max_age_hours · 조회 범위(제한 조회로 시작했으면 무료 플랜 경계 이전 구간을 덮는지) 확인.
+      created_at 경과 <= max_age_hours · (targets/team 대조) · 조회 범위(전체 조회 또는 전체 조회까지 이어지는 연속 사슬).
     """
     now = now.astimezone(KST)
-    boundary = boundary_ts
+    runs = _manifest_runs(out_root)
+    found = sorted({r["channel"] for r in runs if r["channel"]})
+    target_list = list(targets) if targets is not None else found
     channels: dict[str, dict] = {}
     problems: list[str] = []
-    latest = _latest_runs_by_channel(out_root)
-    for channel, item in sorted(latest.items()):
-        folder = item["folder"]
-        run = item["run"]
-        one = _verify_one(folder)
-        manifest: dict = {}
-        try:
-            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
-        except (OSError, ValueError):
-            manifest = {}
-        created = item["created"] or _parse_dt(manifest.get("created_at"))
+    for channel in target_list:
+        ch_runs = [r for r in runs if r["channel"] == channel]
+        if not ch_runs:
+            channels[channel] = {"channel": channel, "ok": False, "reasons": ["이 채널의 백업이 없습니다"],
+                                 "created_at": None, "age_hours": None, "complete": False, "verified": False,
+                                 "messages": None}
+            problems.append(f"{channel}: 이 채널의 백업이 없습니다")
+            continue
+        latest = max(ch_runs, key=lambda r: (r["created"] is not None, r["created"] or now.replace(year=1970)))
+        manifest = latest["manifest"]
+        one = latest["verify"]
+        created = latest["created"]
         age_hours = round((now - created).total_seconds() / 3600, 1) if created else None
-        req = manifest.get("requested_range") if isinstance(manifest.get("requested_range"), dict) else {}
-        applied = req.get("oldest_applied")
-        applied_ts = _ts_value(applied) if applied not in (None, "", "0") else None
-        collected = manifest.get("collected_range") if isinstance(manifest.get("collected_range"), dict) else {}
-        oldest_ts = _ts_value(collected.get("oldest_ts")) if collected.get("oldest_ts") else None
         reasons: list[str] = []
         if not one.get("ok"):
             reasons.append("무결성 검증 실패")
@@ -1255,32 +1324,34 @@ def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | N
         if manifest.get("missing_ranges"):
             reasons.append(f"누락 구간 {len(manifest.get('missing_ranges') or [])}건")
         if age_hours is None:
-            reasons.append("백업 시각(created_at) 없음")
+            reasons.append("백업 시각(manifest.created_at) 없음")
         elif age_hours > max_age_hours:
             reasons.append(f"최신 백업이 {age_hours}시간 전(기준 {max_age_hours:.0f}시간 초과) — 다시 --archive 하세요")
         if created is not None and created > now + timedelta(minutes=5):
             reasons.append("백업 시각이 기준 시각보다 미래")
-        # 조회 범위: 제한 조회(oldest)로 시작했다면 무료 플랜 90일 경계 이전까지 덮어야 한다
-        if boundary is not None and applied_ts is not None and applied_ts > boundary:
-            reasons.append("조회 범위가 90일 경계 이후에서 시작 — 경계 이전 구간이 아카이브에 빠짐")
-        if applied_ts is not None and oldest_ts is not None and oldest_ts < applied_ts - 1:
-            reasons.append("수집 범위가 요청 시작보다 앞섬(데이터 확인 필요)")
+        if team is not None and manifest.get("team") != team:
+            reasons.append(f"워크스페이스 불일치(manifest team {manifest.get('team')} ≠ {team})")
+        range_ok, range_detail = _range_chain_ok(ch_runs, latest)
+        if not range_ok:
+            reasons.append(range_detail)
         ok = not reasons
         channels[channel] = {
             "channel": channel, "ok": ok, "reasons": reasons,
-            "archive_id": manifest.get("archive_id") or run.get("archive_id"),
+            "archive_id": latest["archive_id"],
             "created_at": created.isoformat() if created else None, "age_hours": age_hours,
             "complete": bool(manifest.get("complete")), "verified": bool(one.get("ok")),
             "messages": (manifest.get("counts") or {}).get("messages"),
-            "collected_oldest_ts": collected.get("oldest_ts"), "collected_newest_ts": collected.get("newest_ts"),
-            "requested_oldest_applied": applied,
+            "team": manifest.get("team"), "range": range_detail,
+            "collected_oldest_ts": (manifest.get("collected_range") or {}).get("oldest_ts"),
+            "collected_newest_ts": (manifest.get("collected_range") or {}).get("newest_ts"),
+            "requested_oldest_applied": (manifest.get("requested_range") or {}).get("oldest_applied"),
         }
         for reason in reasons:
             problems.append(f"{channel}: {reason}")
-    if not channels:
+    if not target_list:
         problems.append("채널별 백업이 하나도 없습니다 — 먼저 --archive 를 실행하세요")
     return {"ok": not problems, "checked_at": now.isoformat(), "max_age_hours": max_age_hours,
-            "channels": channels, "problems": problems}
+            "targets": list(target_list), "team": team, "channels": channels, "problems": problems}
 
 
 def render_backup_status(status: dict) -> str:
@@ -1290,8 +1361,9 @@ def render_backup_status(status: dict) -> str:
         mark = "✓" if info.get("ok") else "✗"
         age = f" · {info['age_hours']}h 전" if info.get("age_hours") is not None else ""
         tail = "" if info.get("ok") else " — " + "; ".join(info.get("reasons") or [])
+        rng = f" · 범위 {info.get('range')}" if info.get("range") else ""
         lines.append(f"- [{mark}] {channel} · 메시지 {info.get('messages')} · complete={info.get('complete')} · "
-                     f"검증={'통과' if info.get('verified') else '실패'}{age}{tail}")
+                     f"검증={'통과' if info.get('verified') else '실패'}{age}{rng}{tail}")
     for problem in status.get("problems") or []:
         lines.append(f"  - {problem}")
     return "\n".join(lines)
