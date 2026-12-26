@@ -433,3 +433,39 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
   ③ **캘린더 완전성**: coverage 없는 빈 스냅샷은 `스냅샷 내 근무 없음 — 전체 조회 범위 미확인` · `현재 근무 확인 불가 — 조회 범위 미확인` (단정적 '예정된 근무 없음'/'근무 중 아님' 금지).
   ④ **꼬리말 허용 목록 통일**: 붙은 꼬리말(`카드해지했어`·`카드확인했어` 등)도 `_TAIL_RE.fullmatch()` 로만 — 우회 없음(`카드해줘`는 허용).
   `tests/test_jarvis_v21.py` 54건.
+
+tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
+
+## v22 — 지능형 투자·생활 브리핑 연계 + 통합 E2E 리플레이
+
+- **`daily_digest`** — `build_digest(..., signals=None)`: 넘길 때만 `signals` 절이 붙는다(기존 호출·출력 불변). 신선·검증(`signals.usable_signals`) 항목만 출처·시각·링크와 함께, 오래됨·격리·미수집·검증 실패는 숨기지 않고 그대로 안내 + "형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님".
+- **`weekly_brief`** — `build_weekly(..., signals=None, free_plan=None)`: 일요일 21:00 투자 브리핑에 시그널 절(최대 8건 + 사실 확인 주의)과 Slack 무료 플랜 D-day·90일 경계 줄이 붙는다(둘 다 넘길 때만).
+- **`proactive`** — `signal_feed_triggers(signal_feed, now)`: FX·자산 단계 돌파(레벨≥1 · 12시간 쿨다운 · 날짜 얹제 키)와 뉴스 alert(168시간 쿨다운 · 같은 기사 영구 1회). 심각도 alert → **P0**, watch → **P1**. 스냅샷 검증 실패·미수집·오래됨이면 트리거 0(fail-closed). `evaluate(..., signal_feed=)` 에 배선, `queue_triggers` 가 `priority` 를 작업에 저장.
+- **`notify.priority`** — `notice="proactive"` 작업의 `priority`(P0/P1)를 따름(없으면 P1). 조용한 시간(23:00~07:00 기본 · 나이트 20:00~08:00 · 나이트 후 수면)에서 P0 는 통과·P1 은 보류.
+- **`status_page`** — `collect_status(..., signals=AUTO, bot_checks=AUTO)`: 시그널 패널(신선·검증만, 격리/미래/오래됨 건수, 오류·미수집 안내) + 봇 명령 준비 상태(켜짐/기본 꺼짐 · 허용 목록 설정 여부 · 명령 목록). 모든 문자열 `_esc` 이스케이프(XSS-safe).
+- **`pipeline`** — `STAGE_ORDER` 에 `signals` 단계 추가(선택 · 실패해도 다른 단계 계속). `src/raw-signals.json → snapshots/signals.json` 또는 `--pipeline-signals`(스냅샷·원본 피드·기존 임계치 리스트 자동 구분)으로 시그널을 받아 주간·통합 브리핑·능동 트리거·대시보드에 연결. `render_report` 산출물에 `signals_json` 추가.
+- **Daemon 배선** — `DIGEST_SNAPSHOT_DIR/signals.json` 을 검증해 통합 브리핑·주간 브리핑·능동 평가(`signal_feed`)에 넘긴다. 검증 실패·없음이면 시그널 절 없음 · 시그널 트리거 0(fail-closed). `SLACK_FREE_PLAN_DATE` 로 무료 플랜 상태 줄 계산.
+- **봇 (v21 보강)** — `브리핑`/`주간` 응답이 시그널·무료 플랜 절을 포함하고, `시그널` 응답 끝에 "형식·신선도 검증만 통과 — 사실 검증은 아님" 문구를 붙인다.
+- **`replay_v22.py` (`--replay-v22`)** — 78개 단언: 신선/오래됨/형식오류/모순 피드 · 중복 시그널·중복 Slack 이벤트 · 허용목록(팀·사용자·채널) 밖 차단·일반 대화 무응답 · 429/타임아웃 회로 차단기(기존 스냅샷 보존) · 조용한 시간 P0 통과/P1 보류 · 쿨다운·멱등·발송 전 재검증 · `ALLOW_PAID_API=0`·실제 외부 HTTP 0 · 파이프라인 통합 · HTML·응답 XSS/PII 검사. 실행 중 `signals._default_http_get`/`_default_resolver` 를 차단 함수로 바꿔 실제 외부 호출 시도를 실측(0회)한다.
+- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 30건.
+
+- **v22 리뷰 보강 (아스트라 5건)** —
+  ① **외부 시그널 P0 승인제**: `PROACTIVE_SIGNAL_P0`(기본 0) — 켜지 않으면 피드가 `severity="alert"` 라 적어도 시그널 트리거는 전부 P1(조용한 시간 보류). 켜면 alert 만 P0. 트리거 본문에 "자동 형식·신선도 검증만 통과(사실 미검증)" 문구. 외부 피드 텍스트에 개인정보(전화번호 등)가 있으면 수집 단계에서 `pii` 로 격리 + 표시 직전 `safe_signal_line`·트리거 생성 시 PII 검사(방어 이중화).
+  ② **발송 직전 내용 재검증**: `proactive.trigger_digest(trigger)`(ID·본문·우선순위·만료 지문)를 작업에 저장(`proactive_digest`), `_proactive_job_state(pid, digest, body)` 가 ID 뿐 아니라 지문·본문을 대조. 같은 ID 라도 관측값이 바뀌면 옛 작업을 취소하고(쿨다운 기록 지움) 같은 틱에서 새 회차로 다시 큐에 넣는다. `ambiguous` 폴백 항목은 기존 규칙 유지.
+  ③ **날짜별 얹제 키 실제 기록**: 전달(게시 또는 폴백 보관) 시 작업의 `dedupe_keys` 를 `state.alert_keys` 에 기록 — 같은 날 같은 FX 단계·같은 뉴스 기사 재발화 0. 리플레이는 실제 `Daemon.tick` 경로로 보류→내용 변경→낮 전달→같은 날 재틱→재시작→다음 날 폴백→복구까지 검증.
+  ④ **파이프라인 스냅샷 재해석 금지**: `signals.is_snapshot_shaped`(schema·generated_at·quarantined·stats 중 하나 + signals 목록)면 스키마가 틀려도 스냅샷으로만 검증 — 원본 피드로 다시 읽어 통과시키지 않는다.
+  ⑤ **설정·오류 일관성**: `build_digest`·`build_weekly` 가 `env`·`signals_error` 를 받아 같은 설정(커스텀 FX 규칙)으로 재검증하고, Daemon·pipeline·봇 모두 같은 env 를 넘긴다(pipeline `build_snapshots(env=env)` 포함). 손상된 시그널 스냅샷은 None 으로 뭉개지 않고 `_digest_signals_state` 가 사유를 돌려줘 브리핑에 "검증을 통과하지 못했어요" 절이 남는다(파일 없음=미수집과 구분).
+  `replay_v22` 76개 단언 · `tests/test_jarvis_v22.py` 24건 · `tests/test_jarvis_v14.py` 2건은 v22 변경-내용 시맨틱(옛 작업 취소+새 회차)에 맞춰 조정.
+
+- **v22 리뷰 보강 2 (아스트라 폴백·재검증 경계 5건)** —
+  ① **폴백 우선순위 우회 차단**: 폴백 큐 항목에 `proactive_digest` 를 저장(`fallback._queue`·`jarvis.post`), `_proactive_meta`(지문·본문·우선순위·만료)와 함께 `_proactive_job_state(pid, digest, body, priority, expires)` 가 대조 — `PROACTIVE_SIGNAL_P0=0` 으로 우선순위가 P0→P1 로 바뀌면 기존 P0 폴백 항목은 전달하지 않는다. 시그널 트리거 만료는 `now+24h` 가 아니라 **원본 관측/발행 시각 기준**(FX 관측+24h · 뉴스 발행+72h)으로 고정 — 같은 데이터면 매 틱 지문이 같다.
+  ② **취소 후 알림 유실 방지**: 확정 미전송(대기·폴백 queued) 작업이 내용 변경으로 취소될 때만 그 트리거의 `alert_keys` 얹제 키를 해제하고 쿨다운 기록을 지운 뒤 같은 틱에서 새 회차를 다시 큐에 넣는다(delivered·ambiguous 는 유지). `cancel_queued` 가 돌려주는 엔트리 id 를 키로 변환해 tick 이 능동 취소를 인식.
+  ③ **개인정보 금지어**: `JARVIS_PII_DENYLIST` 를 시그널 수집(`load_config.denylist`)·표시(`safe_signal_line(env)`)·능동 트리거(`signal_feed_triggers` denylist) 모두에 전달.
+  ④ **입력 유형 재해석 금지 강화**: `is_snapshot_shaped` 는 `schema`·`generated_at`·`quarantined`·`stats` 키가 하나라도 있으면 구조가 망가졌어도(예: `signals` 가 객체) 스냅샷으로만 판정.
+  ⑤ **리플레이 정직성**: 리플레이 동안 `httpx.AsyncClient.send`·`httpx.Client.send` 도 차단·계측하고, 유료 호출은 `and True`/고정 0 대신 실제 `token_usage.jsonl`·`*.jsonl` 사용 로그, 데몬 예산 잔량(tokens 0·usd 0), 파이프라인 보고서(`paid_allowed=False`·`paid_api_calls=0`)로 확인. 폴백 보관 중 값 변경→취소·얹제 해제·새 회차→복구 전달 시나리오 추가.
+  `replay_v22` 78개 단언 · `tests/test_jarvis_v22.py` 30건.
+
+- **v22 리뷰 보강 3 (아스트라 회차 키·임계치 만료 2건)** —
+  ① **같은 분 취소·재등록 회차 키 충돌 방지**: `queue_triggers` 가 새 작업 키가 이미 jobs·done·alert_keys 에 있으면 `#r<n>` 회차 접미사로 고유 키를 확정하고 `msg_key` 를 그 키로 고정한다(Slack 메시지 ID 와 폴백 큐 ID 불일치·`-2` 접미사 방지).
+  ② **기존 임계치 트리거 만료 고정**: `threshold_triggers` 의 `expires` 를 `now+24h` → `as_of+24h` 로 — 같은 신호면 매 틱 지문이 같아 불필요한 취소·재등록이 없다.
+  `tests/test_jarvis_v22.py` 30건 · `replay_v22` 78 단언.

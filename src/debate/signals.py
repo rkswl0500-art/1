@@ -54,7 +54,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
-from . import archive, breaker
+from . import archive, breaker, pii_guard
 from .watchers.calendar import KST
 
 SIGNAL_SCHEMA = 1
@@ -366,6 +366,7 @@ def load_config(env=None) -> dict:
         "watch_keywords": watch_kw,
         "asset_symbols": symbols,
         "asset_rules": asset_rules,
+        "denylist": pii_guard.load_denylist(env),          # JARVIS_PII_DENYLIST — 수집 단계 PII 검사에 같이 쓴다
         "max_age": {
             "fx": max_age("SIGNALS_FX_MAX_AGE_HOURS", FX_MAX_AGE_HOURS),
             "news": max_age("SIGNALS_NEWS_MAX_AGE_HOURS", NEWS_MAX_AGE_HOURS),
@@ -583,6 +584,10 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
     source = _clean_text(source_raw, MAX_SOURCE)
     if not source:
         return None, "missing_source", "quarantined"
+    # 외부 피드 텍스트에 개인정보가 섞여 있으면 받지 않는다 — 발송 경로(브리핑·능동 알림)로 새지 않게
+    raw_text = " ".join(str(item.get(k) or "") for k in ("title", "summary", "url", "link", "source"))
+    if pii_guard.scan_text(raw_text + " " + url, denylist=cfg.get("denylist") or (), source="signal-feed"):
+        return None, "pii", "quarantined"
 
     base = {
         "category": category, "value": None, "unit": "", "direction": None, "threshold": None,
@@ -1574,6 +1579,53 @@ def stale_count(data, *, now: datetime | None = None, env=None) -> int:
 
 
 # ── 읽기 · 쓰기 · 사람용 요약 ─────────────────────────────────────────────────
+def is_snapshot_shaped(data) -> bool:
+    """스냅샷 형태인가(스키마·구조가 올바른지와 무관) — 이런 입력은 스냅샷으로만 검증하고 다른 유형으로 재해석하지 않는다.
+
+    예: schema 를 99 로 바꿨거나 signals 가 객체인 손상 스냅샷을 원본 피드·기존 임계치로 다시 읽어 통과시키는 우회 방지.
+    """
+    if not isinstance(data, dict):
+        return False
+    return any(key in data for key in ("schema", "generated_at", "quarantined", "stats"))
+
+
+def looks_like_snapshot(data) -> bool:
+    """signals.json 스냅샷 모양인가(schema·generated_at·signals·quarantined·stats)."""
+    if not isinstance(data, dict) or data.get("schema") != SIGNAL_SCHEMA:
+        return False
+    if not isinstance(data.get("generated_at"), str) or not isinstance(data.get("signals"), list):
+        return False
+    records = data["signals"]
+    return all(isinstance(rec, dict) and "verified" in rec for rec in records[:5]) and "quarantined" in data
+
+
+def looks_like_signal_feed(data) -> bool:
+    """v20 원본 피드(raw-signals.json 모양: type/category/pair/symbol/title 항목)인가.
+
+    스냅샷 형태(스키마가 틀렸어도)는 피드가 아니다 — 검증 실패로 곧바로 끝난다.
+    """
+    if is_snapshot_shaped(data):
+        return False
+
+    def _items(value):
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            for key in ("signals", "items", "results"):
+                if isinstance(value.get(key), list):
+                    return value[key]
+            if value.get("type") or value.get("category") or value.get("pair"):
+                return [value]
+        return []
+
+    items = _items(data)
+    for item in items[:10]:
+        if isinstance(item, dict) and any(k in item for k in ("type", "category", "pair", "symbol", "title",
+                                                                "published_at", "observed_at")):
+            return True
+    return False
+
+
 def read_snapshot(path: Path | str) -> dict:
     """signals.json (또는 그 폴더) 읽기 — 없거나 깨졌으면 SignalError."""
     p = Path(path)
@@ -1638,6 +1690,14 @@ def render_signal_line(rec: dict) -> str:
         head = f"[{sev} {rec['severity']}] {rec.get('title') or '(제목 없음)'}"
     head += f" · 출처 {rec['source']} · {str(when)[:16].replace('T', ' ')} · {rec['url']}"
     return head
+
+
+def safe_signal_line(rec: dict, env=None) -> str:
+    """출력 직전 안전 한 줄 — 개인정보(기본 규칙 + JARVIS_PII_DENYLIST)로 보이는 값이 있으면 본문을 숨긴다."""
+    line = render_signal_line(rec)
+    if pii_guard.scan_text(line, denylist=pii_guard.load_denylist(env), source="signal-line"):
+        return f"[{rec.get('category')}] 개인정보로 보일 수 있는 값이 있어 표시하지 않았어요"
+    return line
 
 
 def render_report(snapshot: dict, *, now: datetime | None = None, env=None) -> str:

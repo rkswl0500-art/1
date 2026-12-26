@@ -115,7 +115,8 @@ def _shift_line(s: dict) -> str:
 
 def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
                  coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
-                 sample_sources: list[str] | None = None, show_titles: bool = False) -> dict:
+                 sample_sources: list[str] | None = None, show_titles: bool = False,
+                 signals=None, free_plan=None, signals_error: str | None = None, env=None) -> dict:
     """주간 요약을 한 통으로 조립한다(네트워크 0).
 
     usage_rows=None 은 '토큰 사용 로그 파일 없음'을 뜻한다(0회로 지어내지 않는다).
@@ -192,6 +193,29 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         api_lines += api["warnings"] + api["lines"]
         warnings += list(api["warnings"])
     sections.append({"id": "api", "title": "예산 (오늘 기준)", "lines": api_lines})
+
+    # ③-b 시그널 (v22) — 일요일 21:00 투자 브리핑 연계: 신선·검증 항목만 + 출처 링크 + 주의 문구
+    sig_block = None
+    if signals is not None or signals_error:
+        sig_block = daily_digest.signal_lines(signals, now, limit=8, env=env, signals_error=signals_error)
+        sig_lines = sig_block["lines"] + ["⚠ 신선도·형식 검증은 자동 검사 기준 — 출처 내용의 사실 여부는 직접 확인하세요"]
+        sections.append({"id": "signals", "title": "환율·반도체·정책 시그널 (투자 브리핑)", "lines": sig_lines})
+        warnings += list(sig_block["warnings"])
+
+    # ③-c Slack 무료 플랜 상태 줄 (v22)
+    if free_plan is not None:
+        fp_lines: list[str] = []
+        if free_plan.get("transitioned"):
+            fp_lines.append(f"이미 무료 플랜으로 전환됨 · 전환일 {str(free_plan.get('transition'))[:10]} · "
+                            f"90일 경계 {str(free_plan.get('boundary'))[:10]}")
+        elif free_plan.get("days_left") is not None:
+            fp_lines.append(f"D-{free_plan['days_left']} · 전환 {str(free_plan.get('transition'))[:10]} 00:00 KST · "
+                            f"90일 경계 {str(free_plan.get('boundary'))[:10]} (그 전 메시지는 로컬 아카이브에만)")
+        else:
+            fp_lines.append("무료 플랜 전환일 미지정 (SLACK_FREE_PLAN_DATE)")
+        for warning in (free_plan.get("warnings") or [])[:2]:
+            fp_lines.append(f"⚠ {warning}")
+        sections.append({"id": "free_plan", "title": "Slack 무료 플랜", "lines": fp_lines})
 
     # ④ 다음 주 3교대 (향후 7일) — 조회 범위가 7일을 다 덮을 때만 합계를 낸다
     next_lines = []

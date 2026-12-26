@@ -85,6 +85,9 @@ def priority(job: dict) -> str:
     if notice == "budget":
         return "P1"
     if notice in {"breaker", "recovery", "proactive", "weekly_brief"}:
+        # v22 — 능동 트리거가 지정한 우선순위가 있으면 그대로 쓴다(시그널 alert → P0, 기본은 P1).
+        if notice == "proactive" and job.get("priority") in {"P0", "P1"}:
+            return job["priority"]
         return "P1"
     if job.get("urgent"):
         return "P0"

@@ -134,3 +134,18 @@ Stop-ScheduledTask -TaskName jarvis-daemon; & .\.venv\Scripts\python.exe -m deba
 - 공개 Git 저장소에 `.env` · `state\` · `logs\` · `archive\` · `reports\` · `downloads\`(실데이터)를 **절대 커밋하지 않습니다**.
 - 무료 플랜 전환(2027-01-02) 전에는 `--archive` → `scripts\free-plan-prep.ps1` → `SLACK_FREE_PLAN=1`.
 - 한 state 는 한 주체만: PC↔클라우드를 옮길 때는 먼저 실행 중인 쪽을 끄고 `--set-owner-mode` 로 바꿉니다.
+
+## 4단계(선택) — 지능형 코어 v20~v22 (`SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` **기본 OFF**)
+
+v20 시그널 수집기 · v21 대화형 봇 · v22 브리핑 연계는 모두 **기본 꺼짐**이며, 켜지 않아도 기존 동작은 그대로입니다.
+
+- **시그널 수집(읽기 전용 · 유료 호출 0)** — 오프라인 픽스처로 먼저 확인:
+  - `--collect-signals --signals-fixture examples\signals\raw-signals.example.json --signals-dry-run`
+  - 저장: `--collect-signals --signals-fixture <파일> --signals-out state\snapshots` → `--validate-signals state\snapshots\signals.json`
+  - 실공개 피드 수집은 `.env` 에 `SIGNALS_ENABLED=1` + `--collect-signals --signals-url https://... --signals-live` 일 때만(공개 https 호스트만 · DNS 공인 IP 확인 · 429/5xx 백오프 · 회로 차단기 · 실패 시 기존 스냅샷 유지). 단위·범위·신선도는 `SIGNALS_FX_RULES` 등으로 조절하며, **알려진 지표의 단위는 고정**입니다.
+  - 한계: `verified=true` 는 **형식·신선도 검증** 통과일 뿐 출처 내용의 사실 검증이 아닙니다.
+- **대화형 봇(읽기 전용 · 외부 호출 0)** — 로컬 테스트 `--ask "상태"` · `--ask "시그널"` · `--ask "근무"` (명령: 상태·근무·카드·시그널·브리핑·주간·무료전환·도움말).
+  Slack 응답은 `.env` 에 `BOT_COMMANDS_ENABLED=1` 일 때만 켜지며, `BOT_ALLOWED_USERS`·`BOT_ALLOWED_CHANNELS` 를 **설정하면 목록 밖은 전부 차단**(빈 값이면 전부 차단). `--bot-dry-run event.json` 으로 페이로드 한 건을 게시 없이 확인합니다.
+- **브리핑·능동 연계** — `state\snapshots\signals.json` 이 있으면 통합 브리핑·주간 브리핑(일요일 21:00)에 시그널 절이 붙고, FX 단계 돌파와 뉴스 alert 가 능동 트리거가 됩니다. 외부 피드 시그널은 **기본 전부 P1**(조용한 시간 보류)이고, 조용한 시간·수면 시간에도 보내려면 `.env` 에 `PROACTIVE_SIGNAL_P0=1` 을 명시적으로 켜야 alert 만 P0 가 됩니다. 본문에는 "자동 형식·신선도 검증만 통과(사실 미검증)" 문구가 붙고, 개인정보가 섞인 피드 항목은 수집 단계에서 격리됩니다.
+- **통합 리허설**: `--replay-v22` (오프라인 · 실제 외부 HTTP 0 · 유료 0) — 신선/오래됨/형식오류/모순 피드 · 중복 · 허용목록 차단 · 429·회로 차단기 · 조용한 시간 · 파이프라인 통합 · XSS/PII.
+- 롤백: `.env` 에서 두 줄을 지우거나 `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` · `PROACTIVE_SIGNAL_P0=0` 으로 되돌리고 재시작하면 됩니다.

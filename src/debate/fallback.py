@@ -413,7 +413,8 @@ class FallbackNotifier:
     def _queue(self, channel: str, text: str, thread_ts: str | None, now: datetime, error=None, *,
                ambiguous=False, key: str | None = None, entry_id: str | None = None,
                blocks: list | None = None, fallback_text: str | None = None,
-               priority: str | None = None, expires: str | None = None) -> dict:
+               priority: str | None = None, expires: str | None = None,
+               proactive_digest: str | None = None) -> dict:
         content = hashlib.sha256(f"{channel}|{thread_ts or ''}|{text}".encode()).hexdigest()[:12]
         reason = redact(f"{type(error).__name__}: {error}")[:300] if isinstance(error, Exception) else (redact(str(error))[:300] if error else None)
         key_id = hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12] if key else None
@@ -451,6 +452,8 @@ class FallbackNotifier:
             entry["priority"] = priority                 # 복구(flush) 때 조용한 시간 정책을 다시 적용한다
         if expires:
             entry["expires"] = expires                   # 기한(ISO)이 지나면 보내지 않고 만료 처리
+        if proactive_digest:
+            entry["proactive_digest"] = proactive_digest   # 발송 직전 내용 지문 대조(바뀌면 취소)
         self._write_email(entry, now)
         self.entries.append(entry)
         self._save_queue()
@@ -641,7 +644,8 @@ class FallbackNotifier:
     # ── 게시 ────────────────────────────────────────────────────────────────
     async def post(self, channel: str, text: str, *, thread_ts: str | None = None, key: str | None = None,
                    blocks: list | None = None, fallback_text: str | None = None,
-                   priority: str | None = None, expires: str | None = None) -> dict:
+                   priority: str | None = None, expires: str | None = None,
+                   proactive_digest: str | None = None) -> dict:
         """Slack 게시를 시도한다. 안 되면 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다.
 
         key: 업무별 고유 키(예: 잡 키 ts). 같은 키면 메시지 ID 로 써서 재시도·이력 대조에 쓴다.
@@ -711,7 +715,7 @@ class FallbackNotifier:
                 self.record_failure("post", exc, now)
                 entry = self._queue(channel, text, thread_ts, now, exc, ambiguous=ambiguous, key=key,
                                     entry_id=entry_id, blocks=blocks, fallback_text=fallback_text,
-                                    priority=priority, expires=expires)
+                                    priority=priority, expires=expires, proactive_digest=proactive_digest)
                 if was_active:
                     st["next_probe_at"] = (now + timedelta(seconds=self.cooldown_s)).isoformat()
                     self._save_state()
@@ -734,7 +738,7 @@ class FallbackNotifier:
         if self._expired_key(blocked_key):
             return {"ts": None, "fallback": True, "queued_id": blocked_key, "fallback_file": None, "skipped": True}
         entry = self._queue(channel, text, thread_ts, now, key=key, blocks=blocks, fallback_text=fallback_text,
-                            priority=priority, expires=expires)
+                            priority=priority, expires=expires, proactive_digest=proactive_digest)
         return {"ts": None, "fallback": True, "queued_id": entry["id"],
                 "fallback_file": entry.get("payload_file"), "skipped": True}
 
