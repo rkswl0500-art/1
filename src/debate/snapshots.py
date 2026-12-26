@@ -22,12 +22,16 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import archive, daily_digest
+from . import archive, daily_digest, signals
 from .watchers.calendar import KST, PAST_DAYS, SHIFT
 
 SCHEMA = 1
-RAW_FILES = {"calendar": "raw-calendar.json", "cards": "raw-cards.json", "budget": "raw-budget.json"}
-SNAPSHOT_FILES = {"calendar": "calendar.json", "cards": "cards.json", "budget": "budget.json"}
+RAW_FILES = {"calendar": "raw-calendar.json", "cards": "raw-cards.json", "budget": "raw-budget.json",
+             "signals": "raw-signals.json"}
+SNAPSHOT_FILES = {"calendar": "calendar.json", "cards": "cards.json", "budget": "budget.json",
+                 "signals": "signals.json"}
+#: v20 — 있으면 검증하는 선택 스냅샷(없어도 오류·missing 아님).
+OPTIONAL_SNAPSHOTS = ("signals",)
 CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far", "deadline")
 FIXED_KEYS = ("name", "amount", "due", "autopay")
 BUDGET_KEYS = ("day", "tokens", "limit_tokens", "usd", "limit_usd", "paused")
@@ -338,6 +342,31 @@ def validate_budget(snapshot, *, now: datetime | None = None) -> dict:
     return {"warnings": sec["warnings"]}
 
 
+# ── 시그널 (v20) ──────────────────────────────────────────────────────────────
+def sanitize_signals(raw, *, now: datetime | None = None, env=None,
+                     previous: dict | None = None) -> tuple[dict, list[str]]:
+    """원본 시그널 피드(raw-signals.json 모양) → 검증된 signals 스냅샷(신선·검증 레코드만).
+
+    오래됨·형식 오류·출처/URL 없음·모순 항목은 signals 가 아니라 quarantined 로 가고 버린 목록으로 보고한다.
+    """
+    now = _now(now)
+    try:
+        snap = signals.build_snapshot([("fixture", raw)], now=now, env=env, previous=previous)
+    except signals.SignalError as exc:
+        raise SnapshotError(f"signals: {exc}") from None
+    dropped = [f"{q.get('id') or q.get('index')}:{q.get('reason')}" for q in snap.get("quarantined") or []]
+    return snap, dropped
+
+
+def validate_signals_snapshot(data, *, now: datetime | None = None, env=None) -> dict:
+    """signals.json 검증 — 구조 오류는 SnapshotError, 오래된 레코드는 경고로 남긴다."""
+    now = _now(now)
+    try:
+        return signals.validate_signals(data, now=now, env=env)
+    except signals.SignalError as exc:
+        raise SnapshotError(f"signals: {exc}") from None
+
+
 # ── 읽기·쓰기·검증 ────────────────────────────────────────────────────────────
 def _read(path: Path, label: str):
     try:
@@ -359,23 +388,27 @@ def _write(path: Path, data) -> None:
     archive._atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def validate_snapshots(directory: Path | str, *, now: datetime | None = None) -> dict:
-    """폴더의 calendar.json·cards.json·budget.json 을 읽어 검증한다(없는 파일은 건너뜀)."""
+def validate_snapshots(directory: Path | str, *, now: datetime | None = None, env=None) -> dict:
+    """폴더의 calendar.json·cards.json·budget.json(+선택 signals.json)을 읽어 검증한다(없는 파일은 건너뜀)."""
     now = _now(now)
     base = Path(directory)
     if not base.is_dir():
         raise SnapshotError(f"스냅샷 폴더가 없습니다: {base}")
     report: dict = {"ok": True, "dir": str(base), "now": now.isoformat(), "checked": [], "missing": [],
                     "errors": [], "warnings": [], "summaries": {}}
-    validators = {"calendar": validate_calendar, "cards": validate_cards, "budget": validate_budget}
+    validators = {"calendar": validate_calendar, "cards": validate_cards, "budget": validate_budget,
+                  "signals": validate_signals_snapshot}
     for name, filename in SNAPSHOT_FILES.items():
         path = base / filename
         if not path.is_file():
+            if name in OPTIONAL_SNAPSHOTS:            # signals.json 은 없어도 'missing' 으로 세지 않는다
+                continue
             report["missing"].append(filename)
             continue
         try:
             data = _read(path, filename)
-            summary = validators[name](data, now=now)
+            summary = (validators[name](data, now=now, env=env) if name in OPTIONAL_SNAPSHOTS
+                       else validators[name](data, now=now))
             report["checked"].append(filename)
             report["summaries"][name] = summary
             report["warnings"] += summary.get("warnings", [])
@@ -389,7 +422,8 @@ def validate_snapshots(directory: Path | str, *, now: datetime | None = None) ->
 
 
 def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime | None = None,
-                    limit_tokens=None, limit_usd=None, calendar_window_hours: int | None = None) -> dict:
+                    limit_tokens=None, limit_usd=None, calendar_window_hours: int | None = None,
+                    env=None) -> dict:
     """raw-*.json → 스냅샷 JSON. **모든 입력을 먼저 검증**하고, 오류가 하나라도 있으면 하나도 쓰지 않는다.
 
     기존 스냅샷 파일은 전부 통과했을 때만 원자적으로 교체된다 — 부분 저장으로 기존 파일이 바뀌지 않는다.
@@ -413,10 +447,23 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
             elif name == "cards":
                 data, dropped_fields = sanitize_cards(raw)
                 validator = validate_cards
+            elif name == "signals":
+                previous = None
+                existing = out / SNAPSHOT_FILES["signals"]
+                if existing.is_file():
+                    try:
+                        previous = signals.read_snapshot(existing)   # 델타 계산용 — 깨졌으면 쓰지 않음
+                    except signals.SignalError:
+                        previous = None
+                data, dropped_fields = sanitize_signals(raw, now=now, env=env, previous=previous)
+                validator = validate_signals_snapshot
             else:
                 data, dropped_fields = sanitize_budget(raw, limit_tokens=limit_tokens, limit_usd=limit_usd)
                 validator = validate_budget
-            validator(data, now=now)                     # 쓰기 전에 전부 검증
+            if name == "signals":
+                validator(data, now=now, env=env)        # 쓰기 전에 전부 검증
+            else:
+                validator(data, now=now)
             pending[name] = data
             dropped[name] = dropped_fields
         except (SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
@@ -434,7 +481,10 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
             if not existing.is_file():
                 continue
             try:
-                validators[name](_read(existing, filename), now=now)
+                if name == "signals":
+                    validators[name](_read(existing, filename), now=now, env=env)
+                else:
+                    validators[name](_read(existing, filename), now=now)
             except (SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
                 errors.append(f"{filename}(기존 파일): {exc} — 쓰지 않고 기존 스냅샷을 그대로 둡니다")
     if not errors:
@@ -461,11 +511,11 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
     report = {"ok": not errors, "src": str(src), "out": str(out), "built": built, "files": files,
               "partial_write": partial, "dropped_fields": dropped, "errors": errors, "validation": None}
     if built:
-        validation = validate_snapshots(out, now=now)
+        validation = validate_snapshots(out, now=now, env=env)
         report["validation"] = validation
         report["ok"] = report["ok"] and validation["ok"]
     if not pending and not errors:
-        errors.append(f"원본 파일이 없습니다: {src} 에 raw-calendar.json / raw-cards.json / raw-budget.json 중 하나 이상 필요")
+        errors.append(f"원본 파일이 없습니다: {src} 에 raw-calendar.json / raw-cards.json / raw-budget.json / raw-signals.json 중 하나 이상 필요")
         report["ok"] = False
     return report
 

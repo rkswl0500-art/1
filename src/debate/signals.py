@@ -1,0 +1,1356 @@
+"""v20 — 반도체·환율·뉴스 시그널 자동 수집기 (읽기 전용 · 유료 호출 0 · 기본은 로컬 픽스처).
+
+무엇을 하나
+  - **환율 신호(FX)**: `USD/KRW` · `JPY/100KRW` 의 값·방향·델타를 읽고, 설정된 단계 구간
+    (staging zone)으로 `info` / `watch` / `alert` 를 매긴다. 기본 예시 기준은
+    JPY/100KRW 850 · 875 · 900 (위로 돌파할 때 단계가 올라간다). 기준은 환경변수
+    `SIGNALS_FX_RULES` JSON 으로 바꾼다 — 개인 잔고 같은 값은 코드·설정에 두지 않는다.
+  - **반도체·정책/뉴스 신호**: 공개 RSS/Atom 또는 JSON 피드에서 제목·링크·발행 시각만 꺼내
+    키워드(수출통제·ASML·Samsung·SK Hynix·SOX 등)로 주제를 고르고 `info`/`watch`/`alert` 를 매긴다.
+  - **자산/지수 신호(선택)**: SOX·GOLD 같은 읽기 전용 숫자 지표(검증된 출처가 줄 때만).
+
+원칙 (모든 레코드 공통)
+  - 레코드마다 `source` · `observed_at` · `published_at` · `url` · `freshness` · `stale` · `verified`
+    를 반드시 담는다. **없는 숫자·시각·출처를 지어내지 않는다.**
+  - 오래됨(stale) · 형식 오류(malformed) · 출처/URL 없음(unverifiable) · 서로 모순(contradictory)인
+    항목은 `signals` 가 아니라 `quarantined` 로 보내고 사유 코드를 남기며 경고를 올린다.
+  - 스냅샷에는 **신선하고 검증된 레코드만** `signals` 에 들어간다(`validate_signals` 가 거부).
+  - 쓰기는 `archive.ensure_safe_out` (Git 저장소 안이면 무시된 경로만) + 0600 원자적 쓰기.
+
+실네트워크 수집(live)
+  - `PublicFetcher` 만 바깥으로 나간다: https 공개 호스트만(사설·루프백·링크로컬·userinfo·443 외 포트 거부),
+    타임아웃 · 응답 크기 상한(기본 512KB) · 호스트별 최소 간격 · 429/5xx 백오프 재시도 · 리다이렉트
+    최대 3회(매 홉 URL 재검증) · 회로 차단기 재사용(`breaker.Breaker`) · XML DOCTYPE/ENTITY 거부.
+  - live 수집은 `.env` `SIGNALS_ENABLED=1` 이고 CLI `--signals-live` 를 명시할 때만 실행한다(기본 OFF).
+    유료 API 호출은 없다.
+
+CLI
+  python -m debate.jarvis --collect-signals --signals-fixture FILE [--signals-dry-run]
+  python -m debate.jarvis --collect-signals --signals-url URL --signals-live [--signals-out DIR]
+  python -m debate.jarvis --validate-signals PATH
+
+스냅샷 모양(signals.json):
+  {"schema": 1, "generated_at": ISO, "signals": [record...], "quarantined": [{index, id?, reason}...],
+   "stats": {...}, "sources": ["..."], "fetch_log": [{url, ok, error, items, attempts}...]?}
+"""
+
+from __future__ import annotations
+
+import copy
+import email.utils
+import hashlib
+import html
+import ipaddress
+import json
+import math
+import os
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from . import archive, breaker
+from .watchers.calendar import KST
+
+SIGNAL_SCHEMA = 1
+CATEGORIES = ("fx", "asset", "news")
+SEVERITIES = ("info", "watch", "alert")
+SEVERITY_RANK = {"alert": 0, "watch": 1, "info": 2}
+DIRECTIONS = ("above", "below")
+FRESHNESS = ("fresh", "stale")
+
+FX_MAX_AGE_HOURS = 24.0
+NEWS_MAX_AGE_HOURS = 72.0
+ASSET_MAX_AGE_HOURS = 24.0
+MAX_AGE_LIMITS_HOURS = 720.0
+FUTURE_SKEW_MINUTES = 5.0
+DELTA_MAX_AGE_HOURS = 168.0
+CONTRADICTION_WINDOW_MINUTES = 5.0
+CONTRADICTION_TOLERANCE_PCT = 0.5
+MAX_ITEMS = 200
+MAX_QUARANTINE = 400
+MAX_TITLE = 200
+MAX_URL = 2048
+MAX_SOURCE = 80
+MAX_LABEL = 80
+MAX_ID = 100
+MAX_FEED_BYTES = 512 * 1024
+MAX_REDIRECTS = 3
+MAX_ATTEMPTS = 3
+MAX_LIVE_URLS = 10
+
+DEFAULT_FX_RULES = {
+    "usd_krw": {"label": "USD/KRW", "unit": "원", "levels": [1400, 1450, 1500], "direction": "above"},
+    "jpy_100krw": {"label": "JPY/100KRW", "unit": "원", "levels": [850, 875, 900], "direction": "above"},
+}
+DEFAULT_ALERT_KEYWORDS = (
+    "export control", "export controls", "수출통제", "수출 통제", "entity list", "sanction", "제재",
+    "관세", "tariff", "수출 규제", "수출규제",
+)
+DEFAULT_WATCH_KEYWORDS = (
+    "asml", "samsung", "삼성전자", "sk hynix", "sk하이닉스", "hbm", "sox", "semiconductor", "반도체",
+    "euv", "파운드리", "foundry", "nap", "메모리",
+)
+DEFAULT_ASSET_SYMBOLS = ("SOX", "GOLD")
+
+RECORD_KEYS = (
+    "id", "category", "label", "value", "unit", "direction", "threshold", "level", "severity",
+    "delta", "delta_pct", "title", "url", "source", "published_at", "observed_at",
+    "freshness", "stale", "verified", "dedupe_key",
+)
+QUARANTINE_KEYS = ("index", "id", "reason")
+TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log")
+STAT_KEYS = ("received", "accepted", "quarantined", "deduped", "filtered", "superseded")
+FETCH_LOG_KEYS = ("url", "ok", "error", "items", "attempts")
+ALLOWED_CONTENT_TYPES = (
+    "application/rss+xml", "application/atom+xml", "application/xml", "text/xml",
+    "application/json", "application/feed+json", "application/x-feed+json",
+)
+_TRACKING_PARAMS = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref_src")
+_TAG_RE = re.compile(r"<[^>]*>")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+class SignalError(ValueError):
+    """시그널 입력·스냅샷이 규칙과 맞지 않을 때(노출 값 없이 사유만 담는다)."""
+
+
+class FetchError(Exception):
+    """공개 피드 가져오기 실패. kind 로 원인을 구분한다."""
+
+    def __init__(self, kind: str, detail: str = "", *, status: int | None = None):
+        self.kind = kind
+        self.status = status
+        super().__init__(detail or kind)
+
+
+def _kst(now: datetime | None) -> datetime:
+    now = now or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def _parse_iso(value) -> datetime | None:
+    """엄격한 ISO 시각 해석 — tz 없으면 KST 로 본다(코드베이스 공통 규칙). 깨진 값은 None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
+def _flag(value) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _clean_text(value, limit: int) -> str:
+    if value is None:
+        return ""
+    text = html.unescape(str(value))
+    text = _TAG_RE.sub(" ", text)
+    text = _CTRL_RE.sub(" ", text)
+    return " ".join(text.split())[:limit]
+
+
+def _finite(value) -> float | None:
+    """숫자만 인정한다(bool·NaN·Inf·'inf'·빈 문자열 거부). 문자열은 순수 십진수만 허용."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        raw = value.strip().replace(",", "")
+        if not _NUM_RE.match(raw):
+            return None
+        number = float(raw)
+    else:
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return number
+
+
+# ── 설정 ────────────────────────────────────────────────────────────────────
+def _normalize_pair(raw, *, per=None) -> tuple[str | None, str | None]:
+    """"USD/KRW" · "usd_krw" → usd_krw, "JPY/100KRW" → jpy_100krw. 모호하면 사유 코드를 돌려준다."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "unknown_pair"
+    compact = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    if compact == "USDKRW":
+        return "usd_krw", None
+    if compact in {"JPY100KRW", "JPY100"}:
+        return "jpy_100krw", None
+    if compact in {"JPYKRW", "JPY"}:
+        if per == 100 or str(per).strip() == "100":
+            return "jpy_100krw", None
+        return None, "ambiguous_pair"
+    return None, "unknown_pair"
+
+
+def _sanitize_fx_rule(pair: str, rule) -> dict:
+    if not isinstance(rule, dict):
+        raise SignalError(f"SIGNALS_FX_RULES.{pair}: 객체가 필요합니다")
+    direction = str(rule.get("direction") or "above").strip().lower()
+    if direction not in DIRECTIONS:
+        raise SignalError(f"SIGNALS_FX_RULES.{pair}.direction: above 또는 below 만 허용합니다")
+    levels_raw = rule.get("levels")
+    if not isinstance(levels_raw, list) or not 1 <= len(levels_raw) <= 6:
+        raise SignalError(f"SIGNALS_FX_RULES.{pair}.levels: 1~6개 숫자 목록이 필요합니다")
+    levels: list[float] = []
+    for item in levels_raw:
+        number = _finite(item)
+        if number is None or number <= 0:
+            raise SignalError(f"SIGNALS_FX_RULES.{pair}.levels: 0 보다 큰 숫자만 허용합니다")
+        if number in levels:
+            raise SignalError(f"SIGNALS_FX_RULES.{pair}.levels: 중복 기준이 있습니다")
+        levels.append(number)
+    default_label = DEFAULT_FX_RULES.get(pair, {}).get("label", pair.upper())
+    label = _clean_text(rule.get("label") or default_label, MAX_LABEL) or default_label
+    unit = _clean_text(rule.get("unit") if rule.get("unit") is not None
+                       else DEFAULT_FX_RULES.get(pair, {}).get("unit", "원"), 12)
+    return {"label": label, "unit": unit, "levels": sorted(levels), "direction": direction}
+
+
+def _parse_keywords(raw) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        parts = raw.replace("\n", ",").split(",")
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        raise SignalError("SIGNALS_*_KEYWORDS: 쉼표로 구분한 문자열이 필요합니다")
+    out: list[str] = []
+    for part in parts:
+        word = _clean_text(part, 60).lower()
+        if word and word not in out:
+            out.append(word)
+    if len(out) > 50:
+        raise SignalError("SIGNALS_*_KEYWORDS: 키워드가 너무 많습니다(최대 50)")
+    return tuple(out)
+
+
+def load_config(env=None) -> dict:
+    """환경변수 → 시그널 설정. 잘못된 값은 SignalError(조용히 기본값으로 바꾸지 않는다)."""
+    env = dict(os.environ) if env is None else dict(env)
+    rules = copy.deepcopy(DEFAULT_FX_RULES)
+    if "SIGNALS_FX_RULES" in env and str(env.get("SIGNALS_FX_RULES") or "").strip():
+        try:
+            raw = json.loads(env["SIGNALS_FX_RULES"])
+        except ValueError:
+            raise SignalError("SIGNALS_FX_RULES: JSON 이 아닙니다") from None
+        if not isinstance(raw, dict):
+            raise SignalError("SIGNALS_FX_RULES: 객체가 필요합니다")
+        for key, rule in raw.items():
+            pair, why = _normalize_pair(key)
+            if pair is None or pair not in DEFAULT_FX_RULES:
+                raise SignalError(f"SIGNALS_FX_RULES: 모르는 통화쌍({why or 'unknown'})")
+            rules[pair] = _sanitize_fx_rule(pair, rule)
+    alert_kw = (_parse_keywords(env.get("SIGNALS_ALERT_KEYWORDS"))
+                if "SIGNALS_ALERT_KEYWORDS" in env else tuple(DEFAULT_ALERT_KEYWORDS))
+    watch_kw = (_parse_keywords(env.get("SIGNALS_WATCH_KEYWORDS"))
+                if "SIGNALS_WATCH_KEYWORDS" in env else tuple(DEFAULT_WATCH_KEYWORDS))
+    symbols = tuple(s.strip().upper() for s in DEFAULT_ASSET_SYMBOLS)
+    if "SIGNALS_ASSET_SYMBOLS" in env:
+        symbols = tuple(sorted({_clean_text(s, 24).upper() for s in str(env["SIGNALS_ASSET_SYMBOLS"]).split(",")
+                                if _clean_text(s, 24)}))
+    asset_rules: dict[str, dict] = {}
+    if str(env.get("SIGNALS_ASSET_RULES") or "").strip():
+        try:
+            raw = json.loads(env["SIGNALS_ASSET_RULES"])
+        except ValueError:
+            raise SignalError("SIGNALS_ASSET_RULES: JSON 이 아닙니다") from None
+        if not isinstance(raw, dict):
+            raise SignalError("SIGNALS_ASSET_RULES: 객체가 필요합니다")
+        for key, rule in raw.items():
+            sym = _clean_text(key, 24).upper()
+            if sym not in symbols:
+                raise SignalError("SIGNALS_ASSET_RULES: SIGNALS_ASSET_SYMBOLS 에 없는 기호입니다")
+            asset_rules[sym] = _sanitize_fx_rule(sym, rule)
+
+    def max_age(name: str, default: float) -> float:
+        raw = env.get(name)
+        if raw is None or str(raw).strip() == "":
+            return default
+        number = _finite(raw)
+        if number is None or not 1 <= number <= MAX_AGE_LIMITS_HOURS:
+            raise SignalError(f"{name}: 1~{int(MAX_AGE_LIMITS_HOURS)} 시간 숫자가 필요합니다")
+        return number
+
+    return {
+        "fx_rules": rules,
+        "alert_keywords": alert_kw,
+        "watch_keywords": watch_kw,
+        "asset_symbols": symbols,
+        "asset_rules": asset_rules,
+        "max_age": {
+            "fx": max_age("SIGNALS_FX_MAX_AGE_HOURS", FX_MAX_AGE_HOURS),
+            "news": max_age("SIGNALS_NEWS_MAX_AGE_HOURS", NEWS_MAX_AGE_HOURS),
+            "asset": max_age("SIGNALS_ASSET_MAX_AGE_HOURS", ASSET_MAX_AGE_HOURS),
+        },
+    }
+
+
+# ── URL 안전 검증 ────────────────────────────────────────────────────────────
+def _host_is_public(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host or host == "localhost":
+        return False
+    if host.endswith((".localhost", ".local", ".internal", ".home.arpa", ".lan")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # IP 처럼 숫자로 끝나는 이름(a.127.0.0.1 · 2130706433 같은 변형)은 거부한다.
+        if not re.search(r"[a-z]", host) or host.split(".")[-1].isdigit():
+            return False
+        return "." in host
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified)
+
+
+def validate_public_url(url) -> str:
+    """공개 https URL 만 허용한다. 아니면 SignalError('unsafe_url...') — 값은 메시지에 넣지 않는다."""
+    if not isinstance(url, str) or not url or url != url.strip():
+        raise SignalError("unsafe_url")
+    if len(url) > MAX_URL or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        raise SignalError("unsafe_url")
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise SignalError("unsafe_url") from None
+    if parts.scheme != "https" or not parts.hostname:
+        raise SignalError("unsafe_url")
+    if parts.username is not None or parts.password is not None:
+        raise SignalError("unsafe_url")
+    if port not in (None, 443):
+        raise SignalError("unsafe_url")
+    if not _host_is_public(parts.hostname):
+        raise SignalError("unsafe_url")
+    return url
+
+
+def _normalize_news_url(url: str) -> str:
+    """뉴스 중복 판정용 URL — 추적 파라미터를 떼고 조각(fragment)을 버린다."""
+    parts = urlsplit(url)
+    query = "&".join(
+        piece for piece in parts.query.split("&")
+        if piece and not piece.split("=", 1)[0].lower().startswith(_TRACKING_PARAMS)
+    )
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", query, ""))
+
+
+# ── 개별 항목 정규화 ──────────────────────────────────────────────────────────
+def _severity_from_level(level: int) -> str:
+    if level <= 0:
+        return "info"
+    if level == 1:
+        return "watch"
+    return "alert"
+
+
+def _staging(rule: dict, value: float) -> tuple[float | None, int, str]:
+    """단계 구간 판정 — (마지막으로 넘은 기준, 단계 수, 방향).
+
+    위로 돌파는 낮은 기준부터, 아래로 돌파는 높은 기준부터 차례로 넘는다.
+    """
+    levels = list(rule["levels"])
+    direction = rule["direction"]
+    if direction == "above":
+        crossed = [lv for lv in levels if value >= lv]          # 오름차순 — 마지막이 가장 최근 돌파
+    else:
+        crossed = [lv for lv in reversed(levels) if value <= lv]  # 내림차순 — 마지막이 가장 최근 돌파
+    threshold = crossed[-1] if crossed else None
+    return threshold, len(crossed), direction
+
+
+def _categorize(item: dict) -> str | None:
+    raw = str(item.get("category") or item.get("type") or "").strip().lower()
+    if raw in {"fx", "asset", "news"}:
+        return raw
+    if raw in {"index", "quote"} and item.get("symbol") is not None:
+        return "asset"
+    if item.get("pair") is not None:
+        return "fx"
+    if item.get("symbol") is not None and item.get("title") is None:
+        return "asset"
+    if item.get("title") is not None:
+        return "news"
+    return None
+
+
+def _news_severity(title_lower: str, explicit, cfg: dict) -> str | None:
+    """키워드로 매긴 심각도와 피드가 명시한 심각도 중 더 높은(무거운) 쪽. 주제가 아니면 None."""
+    severity = None
+    if any(word in title_lower for word in cfg["alert_keywords"]):
+        severity = "alert"
+    elif any(word in title_lower for word in cfg["watch_keywords"]):
+        severity = "watch"
+    if isinstance(explicit, str) and explicit.strip().lower() in SEVERITIES:
+        given = explicit.strip().lower()
+        if severity is None or SEVERITY_RANK[given] < SEVERITY_RANK[severity]:
+            severity = given
+    return severity
+
+
+def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_source: str,
+                    default_observed: datetime | None) -> tuple[dict | None, str | None, str]:
+    """원본 항목 하나 → (레코드, 격리 사유 코드, 상태 'accepted'|'quarantined'|'filtered')."""
+    if not isinstance(item, dict):
+        return None, "malformed", "quarantined"
+    category = _categorize(item)
+    if category is None:
+        return None, "malformed", "quarantined"
+
+    # 관측 시각 — 항목에 없으면 피드 봉투(envelope)의 관측 시각만 쓴다. 둘 다 없으면 격리(지어내지 않음).
+    observed_raw = item.get("observed_at")
+    if observed_raw is not None:
+        observed = _parse_iso(observed_raw)
+        if observed is None:
+            return None, "invalid_timestamp", "quarantined"
+    elif default_observed is not None:
+        observed = default_observed
+    else:
+        return None, "missing_timestamp", "quarantined"
+    if observed > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+        return None, "future_timestamp", "quarantined"
+
+    published = None
+    if item.get("published_at") is not None:
+        published = _parse_iso(item.get("published_at"))
+        if published is None:
+            return None, "invalid_timestamp", "quarantined"
+        if published > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            return None, "future_timestamp", "quarantined"
+
+    # URL · 출처
+    url_raw = item.get("url") if item.get("url") is not None else item.get("link")
+    if url_raw is None or (isinstance(url_raw, str) and not url_raw.strip()):
+        return None, "missing_url", "quarantined"
+    try:
+        url = validate_public_url(url_raw if isinstance(url_raw, str) else None)
+    except SignalError:
+        return None, "unsafe_url", "quarantined"
+
+    source_raw = item.get("source") if item.get("source") is not None else default_source
+    source = _clean_text(source_raw, MAX_SOURCE)
+    if not source:
+        return None, "missing_source", "quarantined"
+
+    base = {
+        "category": category, "value": None, "unit": "", "direction": None, "threshold": None,
+        "level": None, "severity": "info", "delta": None, "delta_pct": None, "title": None,
+        "url": url, "source": source, "published_at": published.isoformat() if published else None,
+        "observed_at": observed.isoformat(), "freshness": "fresh", "stale": False, "verified": True,
+    }
+
+    if category in {"fx", "asset"}:
+        if category == "fx":
+            pair = item.get("pair") if item.get("pair") is not None else item.get("id")
+            if isinstance(pair, str) and pair.lower().startswith("fx:"):
+                pair = pair[3:]
+            canonical, why = _normalize_pair(pair, per=item.get("per"))
+            if canonical is None or canonical not in cfg["fx_rules"]:
+                return None, why or "unknown_pair", "quarantined"
+            rule = cfg["fx_rules"][canonical]
+            sid = f"fx:{canonical}"
+            label, unit = rule["label"], rule["unit"]
+            title = None
+        else:
+            symbol = _clean_text(item.get("symbol"), 24).upper()
+            if not symbol or symbol not in cfg["asset_symbols"]:
+                return None, "unknown_symbol", "quarantined"
+            sid = f"asset:{symbol.lower()}"
+            rule = cfg["asset_rules"].get(symbol)
+            label, unit = symbol, _clean_text(item.get("unit") if item.get("unit") is not None else "", 12)
+            title = None
+        value = _finite(item.get("value"))
+        if value is None or value <= 0 or value >= 1e9:
+            return None, "invalid_value", "quarantined"
+        if rule:
+            threshold, level, direction = _staging(rule, value)
+            severity = _severity_from_level(level)
+        else:
+            threshold, level, direction, severity = None, None, None, "info"
+        base.update({"id": sid, "label": label, "value": value, "unit": unit, "direction": direction,
+                     "threshold": threshold, "level": level, "severity": severity,
+                     "dedupe_key": sid})
+        return base, None, "accepted"
+
+    # news
+    title = _clean_text(item.get("title"), MAX_TITLE)
+    if not title:
+        return None, "missing_title", "quarantined"
+    severity = _news_severity(title.lower(), item.get("severity"), cfg)
+    if severity is None:
+        return None, None, "filtered"
+    normalized_url = _normalize_news_url(url)
+    digest = hashlib.sha256(normalized_url.encode("utf8")).hexdigest()[:16]
+    dedupe_key = f"news:{digest}"
+    base.update({"id": dedupe_key, "label": "뉴스", "value": None, "unit": "", "direction": None,
+                 "threshold": None, "level": None, "severity": severity, "title": title,
+                 "dedupe_key": dedupe_key})
+    return base, None, "accepted"
+
+
+def _freshness_ref(record: dict) -> datetime:
+    """신선도 기준 시각 — 뉴스는 발행 시각(있으면), 환율·자산은 관측 시각."""
+    if record["category"] == "news" and record.get("published_at"):
+        published = _parse_iso(record["published_at"])
+        if published is not None:
+            return published
+    observed = _parse_iso(record.get("observed_at"))
+    return observed or datetime.min.replace(tzinfo=KST)
+
+
+def _is_stale(record: dict, now: datetime, cfg: dict) -> bool:
+    ref = _freshness_ref(record)
+    return (now - ref) > timedelta(hours=cfg["max_age"][record["category"]])
+
+
+def _previous_value(previous, sid: str) -> tuple[float, datetime] | None:
+    """이전 스냅샷에서 같은 id 의 값과 관측 시각(신선·검증 레코드만)."""
+    if previous is None:
+        return None
+    records = previous.get("signals") if isinstance(previous, dict) else previous
+    if not isinstance(records, list):
+        return None
+    for rec in records:
+        if not isinstance(rec, dict) or rec.get("id") != sid:
+            continue
+        if rec.get("verified") is not True or rec.get("stale") is not False:
+            continue
+        value = _finite(rec.get("value"))
+        observed = _parse_iso(rec.get("observed_at"))
+        if value is not None and observed is not None:
+            return value, observed
+    return None
+
+
+def collect_payloads(payloads, *, now: datetime | None = None, env=None, previous=None,
+                     fetch_log=None) -> dict:
+    """원본 항목 묶음 → 신선·검증 레코드와 격리 목록. 네트워크를 쓰지 않는다(순수 함수).
+
+    payloads: (source_name, data) 목록. data 는 항목 list 또는 {"signals": [...]} / {"items": [...]}.
+    previous: 이전 signals 스냅샷(델타 계산용 — 168시간 안의 같은 id 값만 쓴다).
+    """
+    now = _kst(now)
+    cfg = load_config(env)
+    quarantined: list[dict] = []
+    candidates: list[dict] = []
+    filtered = deduped = 0
+    index = 0
+    total = 0
+    for source_name, data in payloads:
+        if isinstance(data, dict):
+            envelope_observed = _parse_iso(data.get("observed_at") or data.get("as_of"))
+            items = None
+            for key in ("signals", "items", "results"):
+                if key in data:
+                    if not isinstance(data[key], list):
+                        raise SignalError(f"payload.{key}: 목록이 필요합니다")   # 망가진 봉투는 조용히 넘기지 않는다
+                    items = data[key]
+                    break
+            if items is None:
+                if data.get("type") or data.get("category") or data.get("pair"):
+                    items = [data]                     # 항목 하나를 그대로 온 dict
+                else:
+                    raise SignalError("payload: 목록 또는 {signals: [...]} 객체가 필요합니다")
+        elif isinstance(data, list):
+            items, envelope_observed = data, None
+        else:
+            raise SignalError("payload: 목록 또는 객체가 필요합니다")
+        default_observed = envelope_observed
+        if default_observed is not None and default_observed > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            for _ in items[:MAX_ITEMS * 4]:
+                quarantined.append({"index": index, "reason": "future_timestamp"})
+                total += 1
+                index += 1
+            continue
+        for item in items:
+            if total >= MAX_ITEMS * 4:
+                break
+            record, reason, status = _normalize_item(
+                item, index, now=now, cfg=cfg, default_source=str(source_name or ""),
+                default_observed=default_observed,
+            )
+            total += 1
+            if status == "accepted":
+                candidates.append(record)
+            elif status == "filtered":
+                filtered += 1
+            else:
+                entry = {"index": index, "reason": reason or "malformed"}
+                if isinstance(item, dict):
+                    raw_id = item.get("id") or item.get("pair") or item.get("symbol")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        entry["id"] = _clean_text(raw_id, MAX_ID)
+                quarantined.append(entry)
+            index += 1
+
+    # ── 같은 id(환율·자산) 묶기: 모순 → 격리 / 최신 관측 → 레코드(델타 계산) ─────────
+    by_id: dict[str, list[dict]] = {}
+    news: dict[str, dict] = {}
+    for rec in candidates:
+        if rec["category"] == "news":
+            prev = news.get(rec["dedupe_key"])
+            if prev is None:
+                news[rec["dedupe_key"]] = rec
+            else:
+                deduped += 1
+                # 같은 URL — 더 무거운 심각도(동률이면 더 최신 발행)를 남긴다.
+                old_rank, new_rank = SEVERITY_RANK[prev["severity"]], SEVERITY_RANK[rec["severity"]]
+                if new_rank < old_rank or (new_rank == old_rank and rec["published_at"]
+                                           and (not prev["published_at"] or rec["published_at"] > prev["published_at"])):
+                    news[rec["dedupe_key"]] = rec
+        else:
+            by_id.setdefault(rec["id"], []).append(rec)
+
+    accepted: list[dict] = []
+    for sid, group in sorted(by_id.items()):
+        group.sort(key=lambda r: r["observed_at"])
+        contradiction = False
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                ta, tb = _parse_iso(a["observed_at"]), _parse_iso(b["observed_at"])
+                if ta is None or tb is None:
+                    continue
+                if abs((ta - tb).total_seconds()) <= CONTRADICTION_WINDOW_MINUTES * 60:
+                    base_value = max(abs(a["value"]), abs(b["value"]), 1e-9)
+                    if abs(a["value"] - b["value"]) / base_value * 100 > CONTRADICTION_TOLERANCE_PCT:
+                        contradiction = True
+                        break
+            if contradiction:
+                break
+        if contradiction:
+            for rec in group:
+                quarantined.append({"index": index, "id": rec["id"], "reason": "contradictory"})
+                index += 1
+            continue
+        latest = dict(group[-1])
+        if len(group) > 1:
+            deduped += len(group) - 1
+        # 델타 — 같은 묶음의 직전 관측 또는 이전 스냅샷(168시간 안)만. 없으면 비워 둔다(지어내지 않음).
+        ref_unit = None
+        if len(group) > 1:
+            ref_unit = (group[-2]["value"], _parse_iso(group[-2]["observed_at"]))
+        else:
+            ref_unit = _previous_value(previous, sid)
+            if ref_unit is not None and len(group) > 0:
+                # 이전 스냅샷 값이 이번 관측보다 뒤(미래)면 쓰지 않는다.
+                if ref_unit[1] >= _parse_iso(latest["observed_at"]):
+                    ref_unit = None
+        if ref_unit is not None and ref_unit[0] and ref_unit[1] is not None:
+            if (_parse_iso(latest["observed_at"]) - ref_unit[1]) <= timedelta(hours=DELTA_MAX_AGE_HOURS):
+                delta = latest["value"] - ref_unit[0]
+                latest["delta"] = round(delta, 6)
+                latest["delta_pct"] = round(delta / abs(ref_unit[0]) * 100, 2)
+        if _is_stale(latest, now, cfg):
+            quarantined.append({"index": index, "id": latest["id"], "reason": "stale"})
+            index += 1
+            continue
+        accepted.append(latest)
+
+    for rec in news.values():
+        if _is_stale(rec, now, cfg):
+            quarantined.append({"index": index, "id": rec["id"], "reason": "stale"})
+            index += 1
+            continue
+        accepted.append(rec)
+
+    accepted.sort(key=lambda r: (SEVERITY_RANK[r["severity"]], CATEGORIES.index(r["category"]), r["id"]))
+    accepted = accepted[:MAX_ITEMS]
+    if len(quarantined) > MAX_QUARANTINE:
+        quarantined = quarantined[:MAX_QUARANTINE]
+
+    reasons: dict[str, int] = {}
+    for q in quarantined:
+        reasons[q["reason"]] = reasons.get(q["reason"], 0) + 1
+    warnings = []
+    if quarantined:
+        detail = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
+        warnings.append(f"시그널 {len(quarantined)}건을 검증에서 제외했어요 ({detail})")
+    if not accepted:
+        warnings.append("신선하고 검증된 시그널이 없습니다")
+    sources = sorted({r["source"] for r in accepted} | {str(name) for name, _ in payloads if name})
+
+    snapshot = {
+        "schema": SIGNAL_SCHEMA,
+        "generated_at": now.isoformat(),
+        "signals": accepted,
+        "quarantined": quarantined,
+        "stats": {
+            "received": total, "accepted": len(accepted), "quarantined": len(quarantined),
+            "deduped": deduped, "filtered": filtered, "superseded": 0,
+        },
+        "sources": [s for s in sources if s][:50],
+    }
+    if fetch_log is not None:
+        snapshot["fetch_log"] = fetch_log[:MAX_LIVE_URLS]
+    snapshot["_warnings"] = warnings          # 내부용 — 스냅샷에 저장하지 않는다
+    return snapshot
+
+
+def build_snapshot(payloads, *, now: datetime | None = None, env=None, previous=None,
+                   fetch_log=None) -> dict:
+    """collect_payloads 결과에서 저장용 스냅샷만 꺼낸다(_warnings 제거)."""
+    snap = collect_payloads(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
+    snap.pop("_warnings", None)
+    return snap
+
+
+# ── 피드 파서 (RSS/Atom XML · JSON) ───────────────────────────────────────────
+def _local(tag) -> str:
+    return str(tag).rsplit("}", 1)[-1].lower()
+
+
+def _rss_date(raw) -> str | None:
+    if not raw or not str(raw).strip():
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(str(raw).strip())
+    except (TypeError, ValueError, IndexError):
+        dt = _parse_iso(str(raw))
+        return dt.isoformat() if dt else None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST).isoformat()
+
+
+def parse_feed(raw, *, now: datetime | None = None, source_url: str = "",
+               source_name: str = "rss") -> list[dict]:
+    """RSS 2.0 / Atom XML → 뉴스 원본 항목 목록. DOCTYPE·ENTITY 가 있으면 거부한다."""
+    now = _kst(now)
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise SignalError("feed: UTF-8 이 아닙니다") from None
+    elif isinstance(raw, str):
+        text = raw.lstrip("\ufeff")
+    else:
+        raise SignalError("feed: 문자열 또는 바이트가 필요합니다")
+    if len(text.encode("utf8", "ignore")) > MAX_FEED_BYTES:
+        raise SignalError("feed: 응답이 너무 큽니다")
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.IGNORECASE):
+        raise SignalError("feed: DOCTYPE/ENTITY 금지(XML 안전)")
+    try:
+        root = ET.fromstring(text)            # noqa: S314 - DOCTYPE·ENTITY 를 위에서 이미 거부
+    except ET.ParseError:
+        raise SignalError("feed: XML 형식이 아닙니다") from None
+
+    observed = now.isoformat()
+    items: list[dict] = []
+    root_name = _local(root.tag)
+    nodes = []
+    if root_name == "rss":
+        for child in root:
+            if _local(child.tag) == "channel":
+                nodes = [n for n in child if _local(n.tag) == "item"]
+                break
+    elif root_name == "feed":
+        nodes = [n for n in root if _local(n.tag) == "entry"]
+    elif root_name == "rdf":
+        nodes = [n for n in root if _local(n.tag) == "item"]
+    if not nodes:
+        return []
+
+    for node in nodes[:MAX_ITEMS]:
+        title = None
+        link = None
+        published = None
+        for field in node:
+            name = _local(field.tag)
+            if name == "title" and title is None:
+                title = "".join(field.itertext())
+            elif name == "link" and link is None:
+                href = field.get("href")
+                if href and (field.get("rel") in (None, "alternate")):
+                    link = href
+                elif field.text and field.text.strip():
+                    link = field.text.strip()
+            elif name in {"pubdate", "published", "updated", "date"} and published is None:
+                raw_date = (field.text or "").strip()
+                if name == "pubdate":
+                    published = _rss_date(raw_date)
+                else:
+                    dt = _parse_iso(raw_date)
+                    published = dt.isoformat() if dt else None
+        if not title or not link:
+            # 제목·링크가 없는 항목은 원본 그대로 넘겨 정규화 단계에서 격리되게 한다.
+            items.append({"type": "news", "title": title, "url": link, "published_at": published,
+                          "observed_at": observed, "source": source_name})
+            continue
+        items.append({"type": "news", "title": title, "url": link, "published_at": published,
+                      "observed_at": observed, "source": source_name})
+    return items
+
+
+def parse_json_feed(data, *, now: datetime | None = None, source_url: str = "",
+                    source_name: str = "json") -> list[dict]:
+    """JSON 피드({"signals"|"items"|"results": [...]} 또는 목록) → 원본 항목 목록."""
+    now = _kst(now)
+    envelope_observed = None
+    if isinstance(data, dict):
+        for key in ("observed_at", "as_of"):
+            parsed = _parse_iso(data.get(key))
+            if parsed is not None:
+                envelope_observed = parsed
+                break
+        items = None
+        for key in ("signals", "items", "results"):
+            if key in data:
+                items = data.get(key)
+                break
+        if not isinstance(items, list):
+            raise SignalError("json feed: signals/items/results 목록이 필요합니다")
+    elif isinstance(data, list):
+        items = data
+    else:
+        raise SignalError("json feed: 목록 또는 객체가 필요합니다")
+    out: list[dict] = []
+    for item in items[:MAX_ITEMS]:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        copied = dict(item)
+        if copied.get("source") in (None, ""):
+            copied["source"] = source_name
+        if copied.get("url") in (None, "") and source_url:
+            copied["url"] = source_url
+        if copied.get("observed_at") in (None, "") and envelope_observed is not None:
+            copied["observed_at"] = envelope_observed.isoformat()
+        out.append(copied)
+    return out
+
+
+# ── 공개 피드 가져오기 (live-safe) ─────────────────────────────────────────────
+def _default_http_get(url: str, timeout_s: float, max_bytes: int, extra_headers: dict | None = None):
+    """httpx 동기 스트리밍 GET — 리다이렉트 자동 추적 없음, 응답 크기 상한."""
+    import httpx
+
+    headers = {"User-Agent": "jarvis-daemon-signals/20 (read-only)", "Accept": "application/json, application/xml, "
+                                                                               "application/rss+xml, application/atom+xml, text/xml;q=0.9"}
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        with httpx.Client(follow_redirects=False, timeout=timeout_s) as client:
+            with client.stream("GET", url, headers=headers) as resp:
+                merged = {k.lower(): v for k, v in resp.headers.items()}
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise FetchError("size")
+                    chunks.append(chunk)
+                return resp.status_code, merged, b"".join(chunks)
+    except httpx.TimeoutException:
+        raise FetchError("timeout") from None
+    except httpx.HTTPError:
+        raise FetchError("network") from None
+
+
+def _retry_after_seconds(value, default: float) -> float:
+    if value is None:
+        return default
+    text = str(value).strip()
+    if text.isdigit():
+        return max(0.0, min(60.0, float(text)))
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return default
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    wait = (dt - datetime.now(KST)).total_seconds()
+    return max(0.0, min(60.0, wait))
+
+
+class PublicFetcher:
+    """공개 https 피드 하나를 안전하게 읽는 도구(타임아웃·크기 상한·백오프·회로 차단기·호스트 간격)."""
+
+    def __init__(self, *, breaker_path: Path | str | None = None, timeout_s: float = 10.0,
+                 max_bytes: int = MAX_FEED_BYTES, max_attempts: int = MAX_ATTEMPTS,
+                 backoff_s: float = 1.0, max_backoff_s: float = 30.0, min_interval_s: float = 1.0,
+                 max_redirects: int = MAX_REDIRECTS, http_get=None, sleep=time.sleep,
+                 monotonic=time.monotonic):
+        if not 1 <= max_attempts <= 5 or max_redirects < 0 or max_redirects > 5:
+            raise ValueError("fetcher config")
+        if min_interval_s < 0 or backoff_s < 0:
+            raise ValueError("fetcher config")
+        self.breaker = breaker.Breaker(Path(breaker_path), threshold=3, cooldown_s=600) if breaker_path else None
+        self.timeout_s, self.max_bytes = float(timeout_s), int(max_bytes)
+        self.max_attempts, self.backoff_s, self.max_backoff_s = int(max_attempts), float(backoff_s), float(max_backoff_s)
+        self.min_interval_s, self.max_redirects = float(min_interval_s), int(max_redirects)
+        self.http_get = http_get or (lambda url, timeout_s, max_bytes: _default_http_get(url, timeout_s, max_bytes))
+        self.sleep, self.monotonic = sleep, monotonic
+        self._last: dict[str, float] = {}
+        self.calls = 0
+
+    def _throttle(self, host: str) -> None:
+        if self.min_interval_s <= 0:
+            return
+        current = self.monotonic()
+        last = self._last.get(host)
+        if last is not None:
+            wait = self.min_interval_s - (current - last)
+            if wait > 0:
+                self.sleep(wait)
+        self._last[host] = self.monotonic()
+
+    def _provider(self, host: str) -> str:
+        return f"signals:{host}"
+
+    def _fail(self, provider: str, host: str, now: datetime, kind: str, *, status=None, count=True) -> FetchError:
+        if self.breaker is not None and count:
+            self.breaker.record_failure(provider, now, error=kind)
+        return FetchError(kind, status=status)
+
+    def fetch(self, url: str, *, now: datetime | None = None) -> dict:
+        now = _kst(now)
+        try:
+            current = validate_public_url(url)
+        except SignalError:
+            raise FetchError("unsafe_url") from None
+        host = (urlsplit(current).hostname or "").lower()
+        provider = self._provider(host)
+        if self.breaker is not None and self.breaker.is_open(provider, now):
+            raise FetchError("circuit_open")
+        self._throttle(host)
+        attempts = redirects = 0
+        last_error = "network"
+        while attempts < self.max_attempts:
+            attempts += 1
+            self.calls += 1
+            try:
+                status, headers, body = self.http_get(current, self.timeout_s, self.max_bytes)
+            except FetchError as exc:
+                last_error = exc.kind
+                if exc.kind == "size":
+                    raise self._fail(provider, host, now, "size", count=False) from None
+                if attempts < self.max_attempts:
+                    self.sleep(min(self.backoff_s * (2 ** (attempts - 1)), self.max_backoff_s))
+                    continue
+                raise self._fail(provider, host, now, last_error) from None
+            except (TimeoutError, OSError):
+                last_error = "timeout"
+                if attempts < self.max_attempts:
+                    self.sleep(min(self.backoff_s * (2 ** (attempts - 1)), self.max_backoff_s))
+                    continue
+                raise self._fail(provider, host, now, last_error) from None
+            if not isinstance(headers, dict):
+                headers = {}
+
+            if status in (301, 302, 303, 307, 308):
+                location = headers.get("location") or headers.get("Location")
+                if not location or redirects >= self.max_redirects:
+                    raise self._fail(provider, host, now, "redirect", count=False)
+                nxt = urljoin(current, str(location))
+                try:
+                    nxt = validate_public_url(nxt)
+                except SignalError:
+                    raise self._fail(provider, host, now, "unsafe_redirect", count=False) from None
+                redirects += 1
+                attempts -= 1                       # 리다이렉트는 재시도 횟수를 쓰지 않는다
+                current = nxt
+                new_host = (urlsplit(current).hostname or "").lower()
+                if new_host != host:
+                    host = new_host
+                    provider = self._provider(host)
+                    self._throttle(host)
+                continue
+
+            if status == 429:
+                if attempts < self.max_attempts:
+                    wait = _retry_after_seconds(headers.get("retry-after") or headers.get("Retry-After"),
+                                                min(self.backoff_s * 2 ** (attempts - 1), self.max_backoff_s))
+                    self.sleep(wait)
+                    continue
+                raise self._fail(provider, host, now, "rate_limited", status=429) from None
+            if 500 <= status <= 599:
+                if attempts < self.max_attempts:
+                    self.sleep(min(self.backoff_s * 2 ** (attempts - 1), self.max_backoff_s))
+                    continue
+                raise self._fail(provider, host, now, "server_error", status=status) from None
+            if status != 200:
+                raise self._fail(provider, host, now, "http_error", status=status) from None
+            content_type = str(headers.get("content-type") or headers.get("Content-Type") or "")
+            media = content_type.split(";")[0].strip().lower()
+            if media not in ALLOWED_CONTENT_TYPES:
+                raise self._fail(provider, host, now, "content_type", count=False)
+            if not body or len(body) > self.max_bytes:
+                raise self._fail(provider, host, now, "empty" if not body else "size", count=False)
+            if self.breaker is not None:
+                self.breaker.record_success(provider)
+            return {"url": url, "final_url": current, "status": 200, "content_type": media, "body": body,
+                    "attempts": attempts, "redirects": redirects}
+        raise self._fail(provider, host, now, last_error)
+
+
+def collect_live(urls, *, now: datetime | None = None, env=None, fetcher: PublicFetcher | None = None,
+                 previous=None) -> dict:
+    """공개 피드 URL 목록을 읽어 스냅샷으로 묶는다. `SIGNALS_ENABLED=1` 이 없으면 거부한다."""
+    now = _kst(now)
+    env = dict(os.environ) if env is None else dict(env)
+    if not _flag(env.get("SIGNALS_ENABLED", "0")):
+        raise PermissionError("SIGNALS_ENABLED=1 이 필요합니다 — 실네트워크 시그널 수집은 기본 꺼짐입니다")
+    if not isinstance(urls, (list, tuple)) or not urls:
+        raise SignalError("수집할 URL 이 없습니다")
+    if len(urls) > MAX_LIVE_URLS:
+        raise SignalError(f"한 번에 {MAX_LIVE_URLS}개 URL 까지만 수집합니다")
+    fetcher = fetcher or PublicFetcher()
+    payloads: list[tuple[str, list]] = []
+    fetch_log: list[dict] = []
+    for raw_url in urls:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            fetch_log.append({"url": "", "ok": False, "error": "unsafe_url", "items": 0, "attempts": 0})
+            continue
+        url = raw_url.strip()
+        try:
+            host = (urlsplit(validate_public_url(url)).hostname or "").lower()
+        except SignalError:
+            fetch_log.append({"url": url, "ok": False, "error": "unsafe_url", "items": 0, "attempts": 0})
+            continue
+        before_calls = fetcher.calls
+        try:
+            result = fetcher.fetch(url, now=now)
+        except FetchError as exc:
+            fetch_log.append({"url": url, "ok": False, "error": exc.kind, "items": 0,
+                              "attempts": fetcher.calls - before_calls})
+            continue
+        attempts = max(1, fetcher.calls - before_calls)
+        try:
+            text = result["body"].decode("utf-8-sig")
+        except UnicodeDecodeError:
+            fetch_log.append({"url": url, "ok": False, "error": "encoding", "items": 0, "attempts": attempts})
+            continue
+        try:
+            if result["content_type"].endswith("json"):
+                data = json.loads(text)
+                items = parse_json_feed(data, now=now, source_url=url, source_name=host)
+            else:
+                items = parse_feed(text, now=now, source_url=url, source_name=host)
+        except (SignalError, ValueError):
+            fetch_log.append({"url": url, "ok": False, "error": "parse", "items": 0, "attempts": attempts})
+            continue
+        payloads.append((host, items))
+        fetch_log.append({"url": url, "ok": True, "error": None, "items": len(items), "attempts": attempts})
+
+    snapshot = build_snapshot(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
+    snapshot["_warnings"] = _collection_warnings(snapshot, fetch_log)
+    return snapshot
+
+
+def _collection_warnings(snapshot: dict, fetch_log: list[dict]) -> list[str]:
+    warnings: list[str] = []
+    failed = [f["error"] for f in fetch_log if not f.get("ok")]
+    if failed:
+        counts: dict[str, int] = {}
+        for kind in failed:
+            counts[str(kind)] = counts.get(str(kind), 0) + 1
+        warnings.append("피드 수집 실패 " + ", ".join(f"{k} {v}건" for k, v in sorted(counts.items())))
+    reasons: dict[str, int] = {}
+    for q in snapshot.get("quarantined") or []:
+        reasons[q["reason"]] = reasons.get(q["reason"], 0) + 1
+    if reasons:
+        warnings.append("시그널 " + str(len(snapshot.get("quarantined") or [])) + "건을 검증에서 제외했어요 ("
+                        + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items())) + ")")
+    if not snapshot.get("signals"):
+        warnings.append("신선하고 검증된 시그널이 없습니다")
+    return warnings
+
+
+# ── 검증 ────────────────────────────────────────────────────────────────────
+def _check_record(rec, idx: int) -> None:
+    if not isinstance(rec, dict):
+        raise SignalError(f"signals[{idx}]: 객체가 필요합니다")
+    extra = sorted(k for k in rec if k not in RECORD_KEYS)
+    missing = [k for k in RECORD_KEYS if k not in rec]
+    if extra:
+        raise SignalError(f"signals[{idx}]: 화이트리스트 밖 필드 {', '.join(extra)}")
+    if missing:
+        raise SignalError(f"signals[{idx}]: 필수 필드 누락 {', '.join(missing)}")
+    for key, limit in (("id", MAX_ID), ("label", MAX_LABEL), ("source", MAX_SOURCE), ("dedupe_key", 120)):
+        value = rec.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            raise SignalError(f"signals[{idx}].{key}: 비어 있거나 너무 긴 문자열")
+    category = rec.get("category")
+    if category not in CATEGORIES:
+        raise SignalError(f"signals[{idx}].category: fx/asset/news 만 허용합니다")
+    prefix = {"fx": "fx:", "asset": "asset:", "news": "news:"}[category]
+    if not rec["id"].startswith(prefix):
+        raise SignalError(f"signals[{idx}].id: {prefix} 로 시작해야 합니다")
+    if rec.get("severity") not in SEVERITIES:
+        raise SignalError(f"signals[{idx}].severity: info/watch/alert 만 허용합니다")
+    if rec.get("freshness") != "fresh":
+        raise SignalError(f"signals[{idx}].freshness: 신선(fresh) 레코드만 signals 에 넣습니다")
+    if rec.get("stale") is not False:
+        raise SignalError(f"signals[{idx}].stale: 오래된 레코드는 quarantined 로 보내세요")
+    if rec.get("verified") is not True:
+        raise SignalError(f"signals[{idx}].verified: 검증된(true) 레코드만 signals 에 넣습니다")
+    try:
+        validate_public_url(rec.get("url"))
+    except SignalError:
+        raise SignalError(f"signals[{idx}].url: 공개 https URL 이 아닙니다") from None
+    for key in ("observed_at",):
+        if _parse_iso(rec.get(key)) is None:
+            raise SignalError(f"signals[{idx}].{key}: ISO 시각이 아닙니다")
+    if rec.get("published_at") is not None and _parse_iso(rec.get("published_at")) is None:
+        raise SignalError(f"signals[{idx}].published_at: ISO 시각이 아닙니다")
+    if not isinstance(rec.get("unit"), str) or len(rec["unit"]) > 12:
+        raise SignalError(f"signals[{idx}].unit: 짧은 문자열이 필요합니다")
+    delta, delta_pct = rec.get("delta"), rec.get("delta_pct")
+    if (delta is None) != (delta_pct is None):
+        raise SignalError(f"signals[{idx}]: delta 와 delta_pct 는 함께 있거나 함께 없어야 합니다")
+    for key, value in (("delta", delta), ("delta_pct", delta_pct)):
+        if value is not None and _finite(value) is None:
+            raise SignalError(f"signals[{idx}].{key}: 유한한 숫자 또는 null")
+    if category in {"fx", "asset"}:
+        value = _finite(rec.get("value"))
+        if value is None or value <= 0 or value >= 1e9:
+            raise SignalError(f"signals[{idx}].value: 0 보다 큰 유한한 숫자가 필요합니다")
+        if rec.get("title") is not None:
+            raise SignalError(f"signals[{idx}].title: 환율·자산 레코드는 null 이어야 합니다")
+        if rec.get("direction") not in (None, *DIRECTIONS):
+            raise SignalError(f"signals[{idx}].direction: above/below/null 만 허용합니다")
+        if rec.get("threshold") is not None and _finite(rec["threshold"]) is None:
+            raise SignalError(f"signals[{idx}].threshold: 숫자 또는 null")
+        level = rec.get("level")
+        if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 0 or level > 10):
+            raise SignalError(f"signals[{idx}].level: 0~10 정수 또는 null")
+    else:  # news
+        title = rec.get("title")
+        if not isinstance(title, str) or not title.strip() or len(title) > MAX_TITLE:
+            raise SignalError(f"signals[{idx}].title: 뉴스 제목이 필요합니다")
+        if rec.get("value") is not None:
+            raise SignalError(f"signals[{idx}].value: 뉴스 레코드는 null 이어야 합니다")
+        for key in ("direction", "threshold", "level", "delta", "delta_pct"):
+            if rec.get(key) is not None:
+                raise SignalError(f"signals[{idx}].{key}: 뉴스 레코드는 null 이어야 합니다")
+
+
+def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
+    """signals.json 검증 + '지금' 기준 신선도 재계산. 구조 오류는 SignalError, 오래됨은 경고."""
+    now = _kst(now)
+    cfg = load_config(env)
+    if not isinstance(data, dict):
+        raise SignalError("signals: 객체가 필요합니다")
+    extra = sorted(k for k in data if k not in TOP_KEYS)
+    if extra:
+        raise SignalError(f"signals: 화이트리스트 밖 필드 {', '.join(extra)}")
+    if data.get("schema") != SIGNAL_SCHEMA:
+        raise SignalError("signals.schema: 1 이어야 합니다")
+    if _parse_iso(data.get("generated_at")) is None:
+        raise SignalError("signals.generated_at: ISO 시각이 아닙니다")
+    records = data.get("signals")
+    if not isinstance(records, list) or len(records) > MAX_ITEMS:
+        raise SignalError(f"signals.signals: 목록(최대 {MAX_ITEMS})이 필요합니다")
+    for idx, rec in enumerate(records):
+        _check_record(rec, idx)
+    quarantined = data.get("quarantined", [])
+    if not isinstance(quarantined, list) or len(quarantined) > MAX_QUARANTINE:
+        raise SignalError(f"signals.quarantined: 목록(최대 {MAX_QUARANTINE})이 필요합니다")
+    for idx, q in enumerate(quarantined):
+        if not isinstance(q, dict):
+            raise SignalError(f"quarantined[{idx}]: 객체가 필요합니다")
+        extra_q = sorted(k for k in q if k not in QUARANTINE_KEYS)
+        if extra_q:
+            raise SignalError(f"quarantined[{idx}]: 화이트리스트 밖 필드 {', '.join(extra_q)}")
+        reason = q.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 40:
+            raise SignalError(f"quarantined[{idx}].reason: 사유 코드가 필요합니다")
+        if "index" in q and (isinstance(q["index"], bool) or not isinstance(q["index"], int) or q["index"] < 0):
+            raise SignalError(f"quarantined[{idx}].index: 0 이상 정수")
+        if "id" in q and (not isinstance(q["id"], str) or len(q["id"]) > MAX_ID):
+            raise SignalError(f"quarantined[{idx}].id: 짧은 문자열")
+    stats = data.get("stats", {})
+    if not isinstance(stats, dict):
+        raise SignalError("signals.stats: 객체가 필요합니다")
+    for key, value in stats.items():
+        if key not in STAT_KEYS or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise SignalError(f"signals.stats.{key}: 알 수 없는 정수 항목")
+    sources = data.get("sources", [])
+    if not isinstance(sources, list) or len(sources) > 50:
+        raise SignalError("signals.sources: 문자열 목록(최대 50)")
+    for src in sources:
+        if not isinstance(src, str) or not src.strip() or len(src) > MAX_SOURCE:
+            raise SignalError("signals.sources: 비어 있지 않은 짧은 문자열만")
+    fetch_log = data.get("fetch_log")
+    if fetch_log is not None:
+        if not isinstance(fetch_log, list) or len(fetch_log) > MAX_LIVE_URLS:
+            raise SignalError("signals.fetch_log: 목록(최대 10)")
+        for idx, entry in enumerate(fetch_log):
+            if not isinstance(entry, dict):
+                raise SignalError(f"fetch_log[{idx}]: 객체가 필요합니다")
+            bad = sorted(k for k in entry if k not in FETCH_LOG_KEYS)
+            if bad:
+                raise SignalError(f"fetch_log[{idx}]: 화이트리스트 밖 필드 {', '.join(bad)}")
+            if entry.get("ok") is True:
+                try:
+                    validate_public_url(entry.get("url"))
+                except SignalError:
+                    raise SignalError(f"fetch_log[{idx}].url: 공개 https URL 이 아닙니다") from None
+            if not isinstance(entry.get("items", 0), int) or isinstance(entry.get("items", 0), bool):
+                raise SignalError(f"fetch_log[{idx}].items: 정수")
+            if entry.get("error") is not None and (not isinstance(entry["error"], str) or len(entry["error"]) > 40):
+                raise SignalError(f"fetch_log[{idx}].error: 짧은 문자열 또는 null")
+            if "attempts" in entry and (not isinstance(entry["attempts"], int) or isinstance(entry["attempts"], bool)
+                                        or entry["attempts"] < 0):
+                raise SignalError(f"fetch_log[{idx}].attempts: 0 이상 정수")
+
+    fresh = stale = future = 0
+    for idx, rec in enumerate(records):
+        ref = _freshness_ref(rec)
+        if ref > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            future += 1
+            continue
+        if (now - ref) > timedelta(hours=cfg["max_age"][rec["category"]]):
+            stale += 1
+        else:
+            fresh += 1
+    warnings: list[str] = []
+    if stale:
+        warnings.append(f"시그널 스냅샷에 오래된 항목 {stale}건이 있습니다 — 쓰지 마세요(다시 수집)")
+    if future:
+        warnings.append(f"시그널 스냅샷에 미래 시각 항목 {future}건이 있습니다 — 검증할 수 없어 제외합니다")
+    return {"signals": len(records), "fresh": fresh, "stale": stale, "future": future,
+            "quarantined": len(quarantined), "warnings": warnings}
+
+
+def usable_signals(data, *, now: datetime | None = None, env=None) -> list[dict]:
+    """지금 쓸 수 있는(검증됨 · 신선 · 미래 아님) 레코드만 — 검증 실패는 SignalError."""
+    now = _kst(now)
+    validate_signals(data, now=now, env=env)
+    cfg = load_config(env)
+    out = []
+    for rec in data.get("signals") or []:
+        ref = _freshness_ref(rec)
+        if ref > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+            continue
+        if (now - ref) > timedelta(hours=cfg["max_age"][rec["category"]]):
+            continue
+        out.append(rec)
+    return out
+
+
+def stale_count(data, *, now: datetime | None = None, env=None) -> int:
+    """스냅샷에서 지금 기준으로 오래된 신호 수(검증 실패는 SignalError)."""
+    return validate_signals(data, now=now, env=env)["stale"]
+
+
+# ── 읽기 · 쓰기 · 사람용 요약 ─────────────────────────────────────────────────
+def read_snapshot(path: Path | str) -> dict:
+    """signals.json (또는 그 폴더) 읽기 — 없거나 깨졌으면 SignalError."""
+    p = Path(path)
+    if p.is_dir():
+        p = p / "signals.json"
+    try:
+        raw = p.read_text(encoding="utf8")
+    except OSError:
+        raise SignalError("signals.json: 읽을 수 없습니다") from None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise SignalError("signals.json: JSON 이 아닙니다") from None
+    if not isinstance(data, dict):
+        raise SignalError("signals.json: 객체가 필요합니다")
+    return data
+
+
+def read_fixture(path: Path | str):
+    """로컬 픽스처(JSON) 읽기 — 파일 경로·형식 오류는 SignalError."""
+    p = Path(path)
+    try:
+        raw = p.read_text(encoding="utf8")
+    except OSError:
+        raise SignalError("fixture: 파일을 읽을 수 없습니다") from None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise SignalError("fixture: JSON 이 아닙니다") from None
+
+
+def write_snapshot(snapshot: dict, out_dir: Path | str) -> Path:
+    """signals.json 저장 — Git 저장소 안이면 무시된 경로만 · 0600 원자적 쓰기."""
+    data = {k: v for k, v in snapshot.items() if not k.startswith("_")}
+    out = archive.ensure_safe_out(out_dir)
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        out.chmod(0o700)
+    except OSError:
+        pass
+    target = out / "signals.json"
+    if target.is_symlink() or target.is_dir():
+        raise ValueError("signals.json 경로가 심볼릭 링크이거나 폴더입니다")
+    archive._atomic_text(target, json.dumps(data, ensure_ascii=False, indent=2))
+    return target
+
+
+def render_signal_line(rec: dict) -> str:
+    """레코드 한 줄 요약(사람용 · 이스케이프 전 원문 — 출력 직전에 escape 할 것)."""
+    sev = {"alert": "‼", "watch": "!", "info": "·"}.get(rec["severity"], "·")
+    when = rec.get("published_at") or rec.get("observed_at") or "-"
+    if rec["category"] in {"fx", "asset"}:
+        value = rec["value"]
+        number = str(int(value)) if float(value).is_integer() else f"{value:g}"
+        head = f"[{sev} {rec['severity']}] {rec['label']} {number}{rec.get('unit') or ''}"
+        if rec.get("threshold") is not None:
+            head += f" · 기준 {rec['threshold']:g} 돌파(레벨 {rec.get('level')})"
+        if rec.get("delta") is not None:
+            sign = "+" if rec["delta"] >= 0 else ""
+            head += f" · 변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%)"
+    else:
+        head = f"[{sev} {rec['severity']}] {rec.get('title') or '(제목 없음)'}"
+    head += f" · 출처 {rec['source']} · {str(when)[:16].replace('T', ' ')} · {rec['url']}"
+    return head
+
+
+def render_report(snapshot: dict, *, now: datetime | None = None, env=None) -> str:
+    """수집·검증 결과 사람용 요약 (외부 호출 0)."""
+    now = _kst(now)
+    lines = [f"시그널 수집 결과 — 기준 {now:%Y-%m-%d %H:%M} KST"]
+    for warning in snapshot.get("_warnings") or []:
+        lines.append(f"- ⚠ {warning}")
+    stats = snapshot.get("stats") or {}
+    lines.append(f"- 받은 항목 {stats.get('received', 0)} · 신선·검증 {stats.get('accepted', len(snapshot.get('signals') or []))} · "
+                 f"격리 {stats.get('quarantined', len(snapshot.get('quarantined') or []))} · "
+                 f"중복 {stats.get('deduped', 0)} · 주제 아님 {stats.get('filtered', 0)}")
+    signals = snapshot.get("signals") or []
+    if signals:
+        lines.append("- 검증된 시그널:")
+        for rec in signals:
+            lines.append(f"  · {render_signal_line(rec)}")
+    else:
+        lines.append("- 신선하고 검증된 시그널이 없습니다.")
+    quarantined = snapshot.get("quarantined") or []
+    if quarantined:
+        counts: dict[str, int] = {}
+        for q in quarantined:
+            counts[str(q.get("reason"))] = counts.get(str(q.get("reason")), 0) + 1
+        lines.append("- 검증에서 제외(quarantine): " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    fetch_log = snapshot.get("fetch_log") or []
+    if fetch_log:
+        lines.append("- 피드:")
+        for entry in fetch_log:
+            state = "성공" if entry.get("ok") else f"실패({entry.get('error')})"
+            lines.append(f"  · {entry.get('url') or '-'} — {state} · 항목 {entry.get('items', 0)}")
+    if now is not None and signals:
+        try:
+            summary = validate_signals(snapshot, now=now, env=env)
+            for warning in summary.get("warnings") or []:
+                lines.append(f"  · ⚠ {warning}")
+        except SignalError:
+            pass
+    lines.append("- 외부 유료 호출 0회")
+    return "\n".join(lines)
