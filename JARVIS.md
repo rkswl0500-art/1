@@ -385,7 +385,7 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **live-safe 공개 피드 가져오기 (`PublicFetcher`)** — https 공개 호스트만(사설·루프백·링크로컬·userinfo·443 외 포트·단일 라벨 호스트 거부) · 타임아웃 · 응답 크기 상한 512KB · 호스트별 최소 간격 1초 · 429(`Retry-After` 0~60초)·5xx 지수 백오프 재시도(최대 3회) · 리다이렉트 최대 3회(매 홉 URL 재검증, 비 https·사설 호스트로 튀면 `unsafe_redirect`) · **회로 차단기 재사용**(`breaker.Breaker`, 3회 실패 → 600초 열림) · XML `DOCTYPE/ENTITY` 거부 · Content-Type 화이트리스트(rss/atom/xml/json). **live 수집은 `.env` `SIGNALS_ENABLED=1` + CLI `--signals-live` 를 둘 다 명시할 때만** 실행한다(기본 OFF, 픽스처는 오프라인).
 - **스냅샷 연동** — `raw-signals.json` → `signals.json` (`snapshots.sanitize_signals`/`validate_signals_snapshot`). `--build-snapshots` 가 다른 스냅샷과 함께 **전부 아니면 전무**로 쓰고(오류 하나라도 있으면 기존 파일 유지), `--validate-snapshots` 는 `signals.json` 이 있으면 함께 검증한다(없어도 `missing` 으로 세지 않음 — 선택 스냅샷). 오래된 항목은 경고로 남긴다.
 - **CLI** — `--collect-signals --signals-fixture FILE [--signals-dry-run] [--signals-out DIR] [--signals-now ISO]` · `--collect-signals --signals-url URL --signals-live` · `--validate-signals PATH`.
-- **`tests/test_jarvis_v20.py` (62건)** — FX 단계 구간/방향/커스텀 규칙 · 단위 충돌·범위 밖 값 격리 · 델타(이전 스냅샷·같은 묶음·168시간 초과 시 null) · 모순 격리 · 뉴스 키워드/중복 URL 정규화 · 발행일 없는 뉴스 격리 · 격리 사유 · 자산 임계치·단위 고정 · 잘못된 설정 fail-closed · 스냅샷 화이트리스트/정직성 검증 · 시간 경과 후 stale 경고·usable 필터 · 원자적 0600 쓰기 · 스냅샷 빌드/검증 연동(전부 아니면 전무 포함) · RSS/Atom 파서·DOCTYPE 거부 · PublicFetcher(안전 URL·DNS 사설 IP 차단·핀 고정 IP 연결·429 백오프·회로 열림·타임아웃·5xx·리다이렉트·Content-Type·크기·호스트 간격) · fetch_log 마스킹·검증 · live 수집 플래그·부분 실패 계속·전체 실패 시 기존 스냅샷 보존 · CLI.
+- **`tests/test_jarvis_v20.py` (63건)** — FX 단계 구간/방향/커스텀 규칙 · 단위 충돌·범위 밖 값 격리 · 델타(이전 스냅샷·같은 묶음·168시간 초과 시 null) · 모순 격리 · 뉴스 키워드/중복 URL 정규화 · 발행일 없는 뉴스 격리 · 격리 사유 · 자산 임계치·단위 고정 · 잘못된 설정 fail-closed · 스냅샷 화이트리스트/정직성 검증 · 시간 경과 후 stale 경고·usable 필터 · 원자적 0600 쓰기 · 스냅샷 빌드/검증 연동(전부 아니면 전무 포함) · RSS/Atom 파서·DOCTYPE 거부 · PublicFetcher(안전 URL·DNS 사설 IP 차단·핀 고정 IP 연결·429 백오프·회로 열림·타임아웃·5xx·리다이렉트·Content-Type·크기·호스트 간격) · fetch_log 마스킹·검증 · live 수집 플래그·부분 실패 계속·전체 실패 시 기존 스냅샷 보존 · CLI.
 - **v20 리뷰 보강 (아스트라 5건 + CLI 2건)** —
   ① **SSRF/DNS 재바인딩**: `resolve_public_ips` 가 매 요청·리다이렉트마다 호스트를 풀어 **공인 IP 만** 통과시키고(사설·루프백·링크로컬·멀티캐스트·`::1`·`fe80::`·예약 대역, 하나라도 섞이면 거부), `_PinnedHTTPSConnection` 으로 **그 IP 에 직접 연결**(TLS SNI·인증서 검증은 호스트 이름) — 연결 직전 DNS 가 바뀌어도 사설 IP 로 못 간다. 환경 프록시(`http_proxy` 등) 무시(httpx 제거, 표준 라이브러리 소켓).
   ② **민감정보**: `redact_url` 로 `fetch_log` 에서 userinfo·쿼리·조각을 지운 `https://host/path` 만 저장, 검증도 그 모양만 허용(`?token=` 같은 민감 쿼리 URL 은 `validate_public_url` 에서 `unsafe_url`).
@@ -406,6 +406,10 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
   ② **델타 정직성**: 이전 스냅샷은 `_valid_previous` 로 구조·단위·범위·단계를 지금 규칙으로 온전히 검증한 것만 쓴다(같은 id·분류만) — 잘못된 이전 값(1 같은 값)·다른 단위면 델타 `null` + 경고.
   ③ **미래 시각 재검증**: `validate_signals`·`usable_signals` 가 `observed_at` 과 `published_at` **둘 다** 미래(5분 초과)인지 본다 — 발행 시각이 정상이어도 관측 시각이 미래면 제외.
   ④ **피드 구조 검증**: RSS/Atom(`rss`/`feed`/`rdf`) 이 아닌 XML(예: `<error>not a feed</error>`)은 파싱 실패로 분류해 `fetch_log` 실패·`_all_failed` 로 처리. 구조가 맞는 빈 피드는 정상(항목 0).
+
+- **v20 리뷰 보강 4 (아스트라 경계 조건 2건)** —
+  ① **델타 시각 경계**: 델타는 **엄격하게 이전 시각**(`observed_at` < 최신)의 관측만 쓴다 — 같은 시각의 중복 관측(880·882)은 변동률을 만들지 않는다(이전 스냅샷도 같은/뒤 시각이면 무시).
+  ② **XML 필수 구조**: RSS 는 `channel` 이 있어야(`<rss><error>…</error></rss>` 거부), Atom 은 `id`/`title` 이 있어야(RDF 는 `channel`), 그 밖의 루트는 파싱 실패. 구조가 맞는 빈 피드만 정상(항목 0)으로 본다.
 
 ## v21 — 대화형 봇 명령 라우터 (`src/debate/bot_commands.py`)
 

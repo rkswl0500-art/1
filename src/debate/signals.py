@@ -830,18 +830,20 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
         latest = dict(group[-1])
         if len(group) > 1:
             deduped += len(group) - 1
-        # 델타 — 같은 묶음의 직전 관측 또는 이전 스냅샷(168시간 안)만. 없으면 비워 둔다(지어내지 않음).
+        latest_time = _parse_iso(latest["observed_at"])
+        # 델타 — **엄격하게 이전 시각**의 관측만 쓴다(같은 시각의 중복 관측은 가격 변동이 아니다).
         ref_unit = None
-        if len(group) > 1:
-            ref_unit = (group[-2]["value"], _parse_iso(group[-2]["observed_at"]))
-        else:
+        for rec in reversed(group[:-1]):
+            rec_time = _parse_iso(rec["observed_at"])
+            if latest_time is not None and rec_time is not None and rec_time < latest_time:
+                ref_unit = (rec["value"], rec_time)
+                break
+        if ref_unit is None:
             ref_unit = _previous_value(previous, sid, latest["category"])
-            if ref_unit is not None and len(group) > 0:
-                # 이전 스냅샷 값이 이번 관측보다 뒤(미래)면 쓰지 않는다.
-                if ref_unit[1] >= _parse_iso(latest["observed_at"]):
-                    ref_unit = None
+            if ref_unit is not None and latest_time is not None and ref_unit[1] >= latest_time:
+                ref_unit = None                    # 이전 스냅샷 값이 같거나 뒤 시각이면 쓰지 않는다
         if ref_unit is not None and ref_unit[0] and ref_unit[1] is not None:
-            if (_parse_iso(latest["observed_at"]) - ref_unit[1]) <= timedelta(hours=DELTA_MAX_AGE_HOURS):
+            if (latest_time - ref_unit[1]) <= timedelta(hours=DELTA_MAX_AGE_HOURS):
                 delta = latest["value"] - ref_unit[0]
                 latest["delta"] = round(delta, 6)
                 latest["delta_pct"] = round(delta / abs(ref_unit[0]) * 100, 2)
@@ -946,15 +948,19 @@ def parse_feed(raw, *, now: datetime | None = None, source_url: str = "",
     root_name = _local(root.tag)
     nodes = []
     if root_name == "rss":
-        for child in root:
-            if _local(child.tag) == "channel":
-                nodes = [n for n in child if _local(n.tag) == "item"]
-                break
+        channel = next((child for child in root if _local(child.tag) == "channel"), None)
+        if channel is None:
+            raise SignalError("feed: RSS channel 이 없습니다")     # <rss><error>…</error></rss> 같은 오류 응답
+        nodes = [n for n in channel if _local(n.tag) == "item"]
     elif root_name == "feed":
+        if not any(_local(child.tag) in {"id", "title"} for child in root):
+            raise SignalError("feed: Atom 필수 구조(id/title)가 없습니다")
         nodes = [n for n in root if _local(n.tag) == "entry"]
     elif root_name == "rdf":
+        if not any(_local(child.tag) == "channel" for child in root):
+            raise SignalError("feed: RSS channel 이 없습니다")
         nodes = [n for n in root if _local(n.tag) == "item"]
-    if root_name not in {"rss", "feed", "rdf"}:
+    else:
         raise SignalError("feed: 지원하지 않는 XML 구조입니다 (RSS/Atom 만)")     # <error> 등은 실패로 본다
     if not nodes:
         return []

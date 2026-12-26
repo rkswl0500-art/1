@@ -150,6 +150,24 @@ def test_delta_ignores_invalid_previous_snapshot():
     assert collected2["signals"][0]["delta"] is None
 
 
+def test_delta_requires_strictly_earlier_observation():
+    """같은 시각의 관측값 여럿은 실제 가격 변동이 아니다 — 엄격히 이전 시각만 델타에 쓴다(리뷰 4)."""
+    t = NOW - timedelta(hours=1)
+    same_time = _snap([_fx("JPY/100KRW", 880.0, t), _fx("JPY/100KRW", 882.0, t)])
+    rec = same_time["signals"][0]
+    assert rec["value"] == 882.0 and rec["delta"] is None and rec["delta_pct"] is None
+    assert same_time["stats"]["deduped"] == 1
+    # 더 이른 관측이 있으면 그것을 기준으로
+    earlier = _snap([_fx("JPY/100KRW", 875.0, t - timedelta(hours=2)),
+                     _fx("JPY/100KRW", 880.0, t), _fx("JPY/100KRW", 882.0, t)])
+    rec2 = earlier["signals"][0]
+    assert rec2["value"] == 882.0 and rec2["delta"] == 7.0
+    # 이전 스냅샷 관측 시각이 같으면(동시각) 델타 없음
+    prev_same = _snap([_fx("JPY/100KRW", 870.0, t)])
+    snap = _snap([_fx("JPY/100KRW", 882.0, t)], previous=prev_same)
+    assert snap["signals"][0]["delta"] is None
+
+
 def test_contradictory_fx_feeds_same_time_quarantined():
     t = NOW - timedelta(hours=1)
     snap = _snap([_fx("USD/KRW", 1455.0, t, source="a"), _fx("USD/KRW", 1480.0, t, source="b")])
@@ -481,7 +499,7 @@ def test_parse_atom_separates_published_from_updated():
     # updated 가 published 보다 먼저 나와도 발행 시각은 published — 30일 전 뉴스가 신선해지면 안 된다(리뷰 2)
     old = NOW - timedelta(days=30)
     atom = ("<?xml version='1.0' encoding='utf-8'?>"
-            "<feed xmlns='http://www.w3.org/2005/Atom'>"
+            "<feed xmlns='http://www.w3.org/2005/Atom'><title>t</title>"
             f"<entry><title>ASML EUV 수출통제</title><link rel='alternate' href='https://example.com/old'/>"
             f"<updated>{_iso(NOW - timedelta(hours=1))}</updated><published>{_iso(old)}</published></entry>"
             "<entry><title>SK하이닉스 HBM</title><link href='https://example.com/only-updated'/>"
@@ -505,6 +523,13 @@ def test_parse_feed_rejects_doctype_entity_and_unsupported_structure():
         signals.parse_feed("<error>not a feed</error>", now=NOW)
     # 구조가 맞는 빈 피드는 오류가 아니라 정상적으로 빈 목록
     assert signals.parse_feed("<rss version='2.0'><channel><title>x</title></channel></rss>", now=NOW) == []
+    # 필수 구조가 빠진 RSS/Atom 는 가짜 빈 피드로 통과시키지 않는다(리뷰 4)
+    for bad_xml in ("<rss><error>upstream failed</error></rss>",
+                    "<rss version='2.0'></rss>",
+                    "<feed xmlns='http://www.w3.org/2005/Atom'><error/></feed>",
+                    "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'></rdf:RDF>"):
+        with pytest.raises(signals.SignalError, match="feed:"):
+            signals.parse_feed(bad_xml, now=NOW)
 
 
 def test_collect_live_non_feed_xml_marks_failure_and_all_failed():
@@ -519,6 +544,11 @@ def test_collect_live_non_feed_xml_marks_failure_and_all_failed():
     snap2 = signals.collect_live(["https://example.com/empty.xml"], now=NOW, env={"SIGNALS_ENABLED": "1"},
                                  fetcher=_fetcher(http_get=empty))
     assert snap2["fetch_log"][0]["ok"] is True and snap2["_all_failed"] is False
+    # <rss><error>…</error></rss> 도 실패 — 기존 스냅샷을 덮어쓰지 않는다
+    http2 = StubHTTP([_resp(body=b"<rss><error>upstream failed</error></rss>", ctype="text/xml")])
+    snap3 = signals.collect_live(["https://example.com/bad2.xml"], now=NOW, env={"SIGNALS_ENABLED": "1"},
+                                 fetcher=_fetcher(http_get=http2))
+    assert snap3["_all_failed"] is True and snap3["fetch_log"][0]["error"] == "parse"
 
 
 def test_parse_json_feed_envelope_and_defaults():
