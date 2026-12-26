@@ -544,6 +544,14 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **CLI 출력** — 비밀값·원문 없이 결과만(사용액·목표·남은 실적·as_of·검증 통과 여부).
 - **`tests/test_jarvis_v25.py` (16건)** — `.env` 점검(빈 환경·정상·형식 오류·자리표시자·주의 항목·BOM/권한)·비밀값 미노출 · 템플릿 0600·덮어쓰기 거부 · `first-run.ps1` BOM/CRLF · 카드 갱신(기존·신규·보존·브리핑 반영·raw 동반) · 카드번호/PII 별칭 거부 · 손상 스냅샷 불변 · 예산 갱신·state 연동·거부 · CLI 종료 코드·`--validate-snapshots` 연계.
 
+### v25 리뷰 1 보강 (아스트라 5건)
+- **P0 카드 최신성 왜곡** — 카드·고정비 항목별 `observed_at` 추가(화이트리스트 키). `update_card` 는 갱신한 카드만 `observed_at=now`, 나머지 카드·고정비는 관측 시각이 없으면 옛 `as_of` 로 고정한다. `daily_digest.card_summary` 가 항목별 관측 시각(없으면 as_of)으로 48시간 초과를 `observed_stale` 경고·줄 표시로 내고, 데몬 `_proactive_cards` 는 관측 오래된 카드·고정비를 빼고 최신 항목만 능동 알림에 쓴다.
+- **P0 예산 거짓 정상 판정** — `update_budget` 은 tokens·usd·limit_tokens·limit_usd·paused 를 모두 명시값(인자 또는 **같은 날짜**의 state/budget.json)으로 받는다. state 날짜가 다르면 사용량을 옮기지 않고(`state_note`), 빠진 값이 있으면 오류로 멈춘다(0·중지 해제로 지어내지 않음). paused 는 bool 만.
+- **P0 민감정보 보호** — `parse_target_channels` 오류 메시지에서 입력 값 echo 제거. `validate_card_alias(env=…)` 가 `JARVIS_PII_DENYLIST` 를 적용하고 CLI 가 env 를 넘긴다.
+- **P1 부분 저장 방지·드라이런** — 모든 대상(raw 포함) 검증을 쓰기 전에 마치고, 쓰기 실패 시 이미 저장된 파일을 밝힌 오류. `update_card/update_budget(dry_run=True)`·CLI `--dry-run` 은 아무 파일도 쓰지 않는다.
+- **P1 온보딩 정확성** — `RATES` 숫자 검증(비숫자 거부), `JARVIS_ROLE=pc|cloud` 필수 점검(템플릿에 `JARVIS_ROLE=pc`), `deploy/first-run.ps1` 는 `--replay-v22`·`START-HERE.md` 만 안내하고 자동 시작 등록(register.ps1)은 운영자 승인 뒤로 분리.
+- v24 리뷰 정책에 맞춰 v19 테스트의 제한·증분 사슬 기대값 갱신(사슬 유효는 `backup_status(require_full=False)` 로 확인, 무료 전환 준비는 exit 2 + "제한·증분 백업" 사유). `tests/test_jarvis_v25.py` 22건.
+
 ## v26 — 귀가 즉시 퀵스타트(`TONIGHT-START.md`) & 통합 스트레스 리플레이(`--replay-v26`)
 
 - **`TONIGHT-START.md`** — 집에 오자마자 3분 안에 켜는 1페이지 한국어 체크리스트: ① pull·설치·`--init-env-check` 3명령(없으면 `deploy/first-run.ps1` 마법사) ② `.env` 8개 키 표 ③ 카드 실적 10초 갱신(`--update-card --card-alias "신한 B.Big" --spent 247990 --target 270000`)·`--update-budget` ④ `--archive-all` 다채널 아카이브 ⑤ 1단계 스위치 `DIGEST_BRIEFING=1`(+`WATCH_CALENDAR=1`)와 미리보기 ⑥ 한 줄 롤백(`DIGEST_BRIEFING=0`)·데몬 중지. 모든 단계가 오프라인이며 실제 게시는 ⑤ 뿐임을 명시.

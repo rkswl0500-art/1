@@ -29,7 +29,7 @@ if ($code -eq 0) {
     Write-Host ""
     Write-Host "[4/4] 준비 완료! 다음 순서:"
     Write-Host "  1) python -m debate.jarvis --replay-v26        (오프라인 리허설)"
-    Write-Host "  2) .\scripts\register.ps1                      (작업 등록)"
+    Write-Host "  2) 자동 시작 등록(.\scripts\register.ps1)은 운영자 승인 뒤에 - TONIGHT-START.md ② 참고"
     Write-Host "  자세한 순서: TONIGHT-START.md"
 } else {
     Write-Host ""
