@@ -1399,12 +1399,17 @@ def _checklist_from_env(env, out, manifest=None, now=None, archived_channels=Non
 
 
 def _resolve_archive_team(configured, actual):
-    """--archive 의 팀 ID 결정 — SLACK_TEAM_ID 가 있으면 실제 auth.test 팀 ID 와 같아야 한다(다르면 ValueError)."""
+    """--archive 의 팀 ID 결정 — **실제 auth.test 팀 ID 를 확인하지 못하면 아카이브를 중단**한다.
+
+    SLACK_TEAM_ID 가 있으면 실제 값과 같아야 한다(다르면 중단). 설정값만으로 통과하지 않는다.
+    """
     configured = (configured or "").strip()
     actual = (actual or "").strip()
-    if configured and actual and configured != actual:
+    if not actual:
+        raise ValueError("실제 워크스페이스 ID 확인 불가(auth.test 실패) — 아카이브를 중단합니다")
+    if configured and configured != actual:
         raise ValueError(f"SLACK_TEAM_ID({configured}) 와 실제 워크스페이스({actual})가 다릅니다")
-    return configured or actual or "default"
+    return configured or actual
 
 
 async def archive_cli(args):
@@ -1540,6 +1545,29 @@ def _free_plan_now(args):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=calendar.KST)
     return dt.astimezone(calendar.KST)
+
+
+def rollback_switches_cli(args):
+    """--rollback-switches: .env(--rollback-env PATH, 기본 ./.env)의 DIGEST_BRIEFING·PROACTIVE·WEEKLY_BRIEF 를 0 으로 되돌린다.
+
+    문자열 검색이 아니라 dotenv 파싱 결과로 세 스위치가 각각 정확히 0 인지 확인한다(외부 호출 0).
+    종료 코드: 0 세 스위치 모두 0 확인 · 1 미확인/오류(호출한 스크립트가 데몬을 재시작하지 않도록).
+    """
+    from . import switches
+
+    path = Path(args.rollback_env or ".env")
+    if not path.is_file() or path.is_symlink():
+        print(f"롤백 실패: .env 파일이 없거나 심볼릭 링크입니다 ({path})")
+        raise SystemExit(1)
+    try:
+        result = switches.rollback_file(path)
+    except (OSError, ValueError) as exc:
+        print(f"롤백 실패: {exc}")
+        raise SystemExit(1)
+    if result["active"] or not result["all_zero"]:
+        print(f"롤백 미확인 — 아직 활성: {', '.join(result['active']) or '없음'} · 세 스위치 모두 0 아님")
+        raise SystemExit(1)
+    print(f"롤백 완료: {path} — DIGEST_BRIEFING=0 · PROACTIVE=0 · WEEKLY_BRIEF=0 (dotenv 파싱 확인)")
 
 
 def free_plan_prep_cli(args):
@@ -2201,6 +2229,10 @@ def main():
                         help="v19 — 무료 플랜 전환 전 마무리: 아카이브 전체 재검증 + 채널별 최신 백업 점검 + 점검표 갱신 · 외부 호출 0")
     parser.add_argument("--free-plan-now", default=None, metavar="ISO",
                         help="--free-plan-prep/--free-plan-checklist 기준 시각(기본 지금 KST — 테스트·재현에서 시계 고정)")
+    parser.add_argument("--rollback-switches", action="store_true",
+                        help="v19 — .env 의 DIGEST_BRIEFING·PROACTIVE·WEEKLY_BRIEF 를 0 으로 되돌리고 dotenv 파싱으로 확인(재시작은 하지 않음 · 외부 호출 0)")
+    parser.add_argument("--rollback-env", default=None, metavar="PATH",
+                        help="--rollback-switches 대상 .env 경로(기본 ./.env)")
     parser.add_argument("--check-deploy", action="store_true",
                         help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
     parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,
@@ -2369,6 +2401,8 @@ def main():
         free_plan_checklist_cli(args)
     elif args.free_plan_prep:
         free_plan_prep_cli(args)
+    elif args.rollback_switches:
+        rollback_switches_cli(args)
     elif args.archive:
         asyncio.run(archive_cli(args))
     elif args.doctor:

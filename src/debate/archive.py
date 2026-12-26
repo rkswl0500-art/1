@@ -1280,8 +1280,8 @@ def _range_chain_ok(ch_runs: list[dict], latest: dict, team: str | None = None) 
             collected = run["manifest"].get("collected_range") if isinstance(run["manifest"].get("collected_range"), dict) else {}
             newest_raw = collected.get("newest_ts")
             newest_ts = _ts_value(newest_raw) if newest_raw not in (None, "") else None
-            if newest_ts is None or newest_ts < applied_ts - 1:
-                continue
+            if newest_ts is None or newest_ts < applied_ts:
+                continue                    # 정확한 범위 중첩 — 1초라도 공백이면 사슬로 인정하지 않는다
             older_applied = _oldest_applied_ts(run["manifest"])
             if older_applied is not None and older_applied >= applied_ts:
                 continue                    # 더 오래된 구간을 덮지 않는다

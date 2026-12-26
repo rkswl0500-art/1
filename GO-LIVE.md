@@ -112,13 +112,13 @@ Stop-ScheduledTask -TaskName jarvis-daemon; Start-ScheduledTask -TaskName jarvis
 - [ ] '지난 7일 근무시간(조회 범위 검증)' · '다음 주 3교대 합계' · `⚠ 근무 충돌` 줄 — 일반 일정 제목은 `일정` 으로 익명화돼 나오는지
 - [ ] 카드·예산 스냅샷이 오래됐으면 '없음 — 건너뜀'으로 솔직하게 나오는지(지어내지 않음)
 
-## 롤백 — 한 줄 (데몬 중지 → UTF-8 원자적 저장 → 확인 → 재시작)
+## 롤백 — 한 줄 (데몬 중지 → `--rollback-switches` → 0 확인 시에만 재시작)
 
-> Windows PowerShell 5.1 의 `Get-Content`/`Set-Content` 기본 인코딩은 UTF-8 `.env` 를 깨뜨릴 수 있어 쓰지 않습니다.
-> 아래 한 줄은 ① 데몬을 멈추고 ② UTF-8(무BOM) 로 임시 파일에 쓴 뒤 ③ 원자적으로 바꿔치기하고 ④ **세 스위치가 각각 정확히 `=0` 인지 검사**(`1`·`true`·`yes`·`on` 은 모두 `0` 으로 바꿉니다 — 데몬이 `true` 도 켜짐으로 읽기 때문)한 뒤 ⑤ **그럴 때만** 데몬을 다시 켭니다. 오류가 나거나 세 줄 중 하나라도 `=0` 이 아니면(줄이 없어도) **재시작을 막고** 중지 상태로 둡니다(종료 코드 1).
+> Windows PowerShell 5.1 의 `Get-Content`/`Set-Content` 는 UTF-8 `.env` 를 깨뜨릴 수 있고 문자열 검색은 `PROACTIVE = "true"` 같은 줄을 놓칩니다.
+> 그래서 롤백은 jarvis 자신(`--rollback-switches`)이 합니다: ① 데몬을 멈추고 ② `.env` 에서 세 스위치(`DIGEST_BRIEFING`·`PROACTIVE`·`WEEKLY_BRIEF`)의 **모든 줄**(공백·따옴표·중복 포함)을 지우고 각각 `KEY=0` 한 줄로 다시 써 UTF-8(무BOM) 로 원자적 저장 ③ **dotenv 파싱 결과**로 세 키가 각각 정확히 `0` 인지 확인(활성으로 읽히는 값 1·true·yes·on 이 하나라도 남으면 종료 코드 1) ④ **0 이 확인된 경우에만** 데몬을 다시 켭니다. 오류·미확인이면 **재시작하지 않고** 중지 상태로 둡니다.
 
 ```powershell
-$ErrorActionPreference='Stop'; Stop-ScheduledTask -TaskName jarvis-daemon; $p='.env'; $ok=$false; try { $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8) -replace '(?m)^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=(1|true|yes|on)\s*$','$1=0'; [IO.File]::WriteAllText("$p.tmp",$t,(New-Object Text.UTF8Encoding($false))); [IO.File]::Replace("$p.tmp",$p,$null); $bad=@('DIGEST_BRIEFING','PROACTIVE','WEEKLY_BRIEF') | Where-Object { -not (Select-String -Path $p -Pattern ('^' + $_ + '=0\s*$') -Quiet) }; if ($bad) { Write-Host ('[롤백 미확인] 0 이 아닌 스위치: ' + ($bad -join ', ')) -ForegroundColor Red } else { $ok=$true; (Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=').Line } } catch { Write-Host ('[롤백 오류] ' + $_.Exception.Message) -ForegroundColor Red }; if ($ok) { Start-ScheduledTask -TaskName jarvis-daemon; Write-Host '[롤백 완료] 세 스위치 모두 0 · 데몬 재시작' } else { Write-Host '[중지 상태 유지] 재시작하지 않았습니다 — .env 를 직접 확인하세요' -ForegroundColor Red; exit 1 }
+Stop-ScheduledTask -TaskName jarvis-daemon; &\.\.venv\Scripts\python.exe -m debate.jarvis --rollback-switches; if ($LASTEXITCODE -eq 0) { Start-ScheduledTask -TaskName jarvis-daemon; Write-Host '[롤백 완료] 세 스위치 0 확인 · 데몬 재시작' } else { Write-Host '[중지 상태 유지] 롤백 미확인 — .env 를 직접 확인하세요' -ForegroundColor Red; exit 1 }
 ```
 
 - 실패했을 때: `Start-ScheduledTask` 가 오류면 `.env` 를 열어(UTF-8) 위 세 줄을 손으로 `=0` 으로 바꾸고 다시 시작합니다.

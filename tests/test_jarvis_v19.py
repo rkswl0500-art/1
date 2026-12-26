@@ -296,20 +296,21 @@ def test_go_live_checklist_has_three_stages_execution_scope_and_safe_rollback():
     for needle in ("1단계", "2단계", "3단계", "DIGEST_BRIEFING=1", "PROACTIVE=1", "WEEKLY_BRIEF=1",
                    "롤백", "ALLOW_PAID_API=0", "--check-deploy", "--pipeline-dry-run", "--free-plan-prep",
                    "SLACK_FREE_PLAN=1", "읽기 전용이 아닙니다", "QUIET_START", "QUIET_AUTO",
-                   "[Text.Encoding]::UTF8", "UTF8Encoding", "[IO.File]::Replace"):
+                   "--rollback-switches", "dotenv 파싱"):
         assert needle in text, needle
     # --once 의 실제 실행 범위(게시·원장 쓰기)와 운영자 승인 조건이 적혀 있다
     assert "원장" in text and "승인" in text
     assert "## 1단계" in text and "## 2단계" in text and "## 3단계" in text
     assert text.index("## 1단계") < text.index("## 2단계") < text.index("## 3단계") < text.index("## 롤백")
-    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 세 스위치가 각각 정확히 =0 인지 검사 → 그럴 때만 재시작
+    # 롤백 한 줄: 데몬 중지 → jarvis --rollback-switches(dotenv 파싱으로 세 스위치=0 확인) → 0 일 때만 재시작
     rb = text[text.index("## 롤백"):]
-    assert rb.index("Stop-ScheduledTask") < rb.index("WriteAllText") < rb.index("[IO.File]::Replace")
-    assert "=(1|true|yes|on)" in rb                                  # true·yes·on 도 활성으로 읽는 데몬과 같은 규칙으로 되돌린다
-    assert rb.index("[IO.File]::Replace") < rb.index("Where-Object { -not (Select-String -Path $p -Pattern ('^' + $_ + '=0")
-    assert "if ($ok) { Start-ScheduledTask" in rb
-    assert "exit 1" in rb and "재시작하지 않았습니다" in rb       # 오류·스위치가 0 이 아님 → 재시작 차단
+    rb_line = next(line for line in rb.splitlines() if line.startswith("Stop-ScheduledTask -TaskName jarvis-daemon;"))
+    assert rb_line.index("Stop-ScheduledTask") < rb_line.index("--rollback-switches")
+    assert rb_line.index("--rollback-switches") < rb_line.index("if ($LASTEXITCODE -eq 0) { Start-ScheduledTask")
+    assert "exit 1" in rb and "재시작하지 않고" in rb and "롤백 미확인" in rb       # 오류·미확인 → 재시작 차단
     assert "Set-Content .env" not in rb and "Get-Content .env" not in rb      # 인코딩 깨질 수 있는 방식 금지
+    assert "Where-Object" not in rb and "-replace" not in rb      # 문자열 검색/치환으로 판정하지 않는다
+    assert "dotenv 파싱" in rb
     assert "SLACK_TARGET_CHANNELS" in text and "SLACK_TEAM_ID" in text
     env = (REPO / ".env.example").read_text(encoding="utf8")
     for line in ("DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0",
@@ -362,19 +363,86 @@ def test_backup_chain_rejects_empty_or_other_workspace_links():
     # 이전 백업의 newest 가 지금 백업의 조회 시작보다 오래됐으면(중간 미조회 구간) 거부
     gap = _run(t0, applied=None, newest="1733600000.0", old_ts="1733500000.0")
     assert archive._range_chain_ok([latest, gap], latest, "T")[0] is False
+    # 0.5초 공백도 인정하지 않는다 — 정확한 범위 중첩(newest_ts >= applied_ts)만 사슬
+    half = _run(t0, applied=None, newest="1733699999.5", old_ts="1733600000.0")
+    assert archive._range_chain_ok([latest, half], latest, "T")[0] is False
+    exact = _run(t0, applied=None, newest="1733700000.0", old_ts="1733600000.0")
+    assert archive._range_chain_ok([latest, exact], latest, "T")[0] is True
     # 무결성·완전성 없는 이전 백업도 거부
     bad = _run(t0, applied=None, newest="1733700000.0004", complete=False)
     assert archive._range_chain_ok([latest, bad], latest, "T")[0] is False
 
 
-def test_archive_team_id_must_match_configured_workspace():
+def test_archive_team_id_requires_actual_auth_test_and_matches_configured():
     from debate.jarvis import _resolve_archive_team
 
     assert _resolve_archive_team("", "T0ABC") == "T0ABC"
     assert _resolve_archive_team("T0ABC", "T0ABC") == "T0ABC"
-    assert _resolve_archive_team("", "") == "default"
+    for configured, actual in (("T0ABC", ""), ("", ""), ("T0ABC", "T0OTHER")):
+        try:
+            _resolve_archive_team(configured, actual)
+            raise AssertionError(f"({configured!r}, {actual!r}) 인데 통과했다")
+        except ValueError:
+            pass
     try:
         _resolve_archive_team("T0ABC", "T0OTHER")
-        raise AssertionError("다른 워크스페이스인데 통과했다")
     except ValueError as exc:
         assert "T0OTHER" in str(exc)
+
+
+def test_rollback_switches_uses_dotenv_parsing_for_duplicates_and_quotes(tmp_path):
+    from debate import switches
+
+    # 문자열 검색이면 놓치는 모양: PROACTIVE=0 뒤에 PROACTIVE = "true" 가 또 있는 .env
+    tricky = 'GEMINI_API_KEY=k\nDIGEST_BRIEFING=1\nPROACTIVE=0\nPROACTIVE = "true"\nWEEKLY_BRIEF = yes # 켜짐\nQUIET_START=23:00\n'
+    assert "PROACTIVE" in switches.active_switches(tricky) and "WEEKLY_BRIEF" in switches.active_switches(tricky)
+    assert "DIGEST_BRIEFING" in switches.active_switches(tricky)
+    assert switches.all_zero(tricky) is False
+    rolled = switches.rollback_env_text(tricky)
+    assert switches.active_switches(rolled) == [] and switches.all_zero(rolled) is True
+    assert rolled.count("PROACTIVE=") == 1 and '"true"' not in rolled and "yes" not in rolled
+    assert "GEMINI_API_KEY=k" in rolled and "QUIET_START=23:00" in rolled     # 다른 줄은 그대로
+    # 스위치가 아예 없던 .env 도 세 줄을 0 으로 추가한다
+    assert switches.all_zero(switches.rollback_env_text("FOO=bar\n")) is True
+    # idempotent
+    assert switches.rollback_env_text(rolled) == rolled
+    # 파일 롤백: UTF-8 무BOM 원자적 저장 · 결과 확인
+    env_file = tmp_path / ".env"
+    env_file.write_text(tricky, encoding="utf8")
+    result = switches.rollback_file(env_file)
+    assert result["active"] == [] and result["all_zero"] is True
+    saved = env_file.read_bytes()
+    assert not saved.startswith(b"\xef\xbb\xbf") and b"PROACTIVE = " not in saved
+    assert env_file.stat().st_mode & 0o777 == 0o600
+    # 심볼릭 링크 거부
+    link = tmp_path / "link.env"
+    link.symlink_to(env_file)
+    try:
+        switches.rollback_file(link)
+        raise AssertionError("심볼릭 링크인데 통과했다")
+    except ValueError:
+        pass
+
+
+def test_rollback_switches_cli_exit_codes(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text('DIGEST_BRIEFING=1\nPROACTIVE = "true"\nWEEKLY_BRIEF=on\n', encoding="utf8")
+    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--rollback-switches"], cwd=str(tmp_path),
+                          capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "롤백 완료" in proc.stdout
+    from debate import switches
+    assert switches.all_zero(env_file.read_text(encoding="utf8")) is True
+    # 파일이 없으면 1 (스크립트가 데몬을 재시작하지 않도록)
+    empty_dir = tmp_path / "nope"
+    empty_dir.mkdir()
+    missing = subprocess.run([sys.executable, "-m", "debate.jarvis", "--rollback-switches"],
+                             cwd=str(empty_dir), capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert missing.returncode == 1 and "롤백 실패" in (missing.stdout + missing.stderr)
+    # --rollback-env 로 다른 경로 지정
+    other = tmp_path / "other.env"
+    other.write_text("PROACTIVE=1\n", encoding="utf8")
+    proc2 = subprocess.run([sys.executable, "-m", "debate.jarvis", "--rollback-switches", "--rollback-env",
+                            str(other)], cwd=str(tmp_path), capture_output=True, text=True, encoding="utf8",
+                           timeout=120)
+    assert proc2.returncode == 0 and switches.all_zero(other.read_text(encoding="utf8")) is True
