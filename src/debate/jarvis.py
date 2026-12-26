@@ -2064,6 +2064,17 @@ def replay_v22_cli(args):
         raise SystemExit(1)
 
 
+def replay_v26_cli(args):
+    """v26 귀가 즉시 퀵스타트 통합 스트레스 리플레이 — 스프레드·재수집 폴백·archive-all·카드 갱신·env 점검(외부 요청 0 · 유료 0)."""
+    from . import replay_v26
+
+    report = replay_v26.run_replay_v26(Path(args.out) if args.out else None)
+    print(replay_v26.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def _digest_now(raw):
     """--digest-now / --snapshots-now 공통: ISO 시각(없으면 지금 KST). 잘못된 값은 SystemExit."""
     now = datetime.now(calendar.KST)
@@ -2719,6 +2730,8 @@ def main():
                         help="v16 7일(168시간) 3교대 카오스 & 풀스택 리플레이 (외부 요청 0 · 유료 0)")
     parser.add_argument("--replay-v22", action="store_true",
                         help="v22 지능형 코어 통합 E2E 리플레이 — 시그널·봇·조용한 시간·파이프라인 (외부 요청 0 · 유료 0)")
+    parser.add_argument("--replay-v26", action="store_true",
+                        help="v26 통합 스트레스 리플레이 — FX 스프레드·재수집 폴백·archive-all·update-card·init-env-check (외부 요청 0 · 유료 0)")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -2973,6 +2986,8 @@ def main():
         asyncio.run(replay_week_cli(args))
     elif args.replay_v22:
         replay_v22_cli(args)
+    elif args.replay_v26:
+        replay_v26_cli(args)
     else:
         asyncio.run(run(args))
 

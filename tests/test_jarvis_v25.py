@@ -493,8 +493,9 @@ def test_check_env_rejects_non_numeric_rates_and_missing_role(tmp_path):
 def test_first_run_ps1_has_no_v26_refs_and_separates_registration():
     raw = (REPO / "deploy" / "first-run.ps1").read_bytes()
     text = raw.decode("utf-8-sig")
-    assert "--replay-v26" not in text and "TONIGHT-START" not in text
-    assert "--replay-v22" in text and "START-HERE.md" in text
+    # v26 부터는 --replay-v26·TONIGHT-START.md 가 실제로 존재한다(v25 리뷰 권장에 따른 교체)
+    assert "--replay-v26" in text and "TONIGHT-START.md" in text
+    assert "--replay-v22" not in text
     assert "운영자 승인" in text and "register.ps1" in text
     assert not any(line.strip().startswith("Write-Host \"  ") and line.strip().endswith("(작업 등록)\"")
                    for line in text.splitlines())
