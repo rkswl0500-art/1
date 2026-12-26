@@ -1735,7 +1735,7 @@ async def archive_all_cli(args):
         except ValueError as exc:
             raise SystemExit(f"아카이브 중단: {exc}") from exc
         result = await archive.export_all(web, channels, out_root=out, team=team, free_plan=free_plan,
-                                          force=bool(args.archive_all_force), oldest=(env.get("OLDEST") or None))
+                                          force=bool(args.archive_all_force), incremental=False, oldest=None)
     finally:
         await web.aclose()
     print(archive.render_archive_all(result))
