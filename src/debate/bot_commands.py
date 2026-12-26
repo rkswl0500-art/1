@@ -523,7 +523,7 @@ def _signal_lines(ctx: dict) -> list[str]:
         lines.append("- 지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.")
         return lines
     for rec in usable[:6]:
-        lines.append(f"  · {signals.safe_signal_line(rec)}")
+        lines.append(f"  · {signals.safe_signal_line(rec, env=env)}")
     if len(usable) > 6:
         lines.append(f"  · 외 {len(usable) - 6}건")
     lines.append("(형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님)")

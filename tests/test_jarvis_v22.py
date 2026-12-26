@@ -602,3 +602,92 @@ async def test_daemon_digest_shows_signals_error_notice_when_snapshot_corrupt(tm
     # 파일 자체가 없으면 미수집(None, None) — 오류와 구분
     (tmp_path / "state" / "snapshots" / "signals.json").unlink()
     assert app._digest_signals_state(clock.now) == (None, None)
+
+
+# ── v22 리뷰 보강 2 (아스트라 폴백·재검증 경계 5건) ────────────────────────────
+def test_denylist_env_applies_to_feed_display_and_triggers():
+    word = "합성금지어"
+    env = {**ENV, "JARVIS_PII_DENYLIST": word}
+    items = _feed(news=False) + [{"type": "news", "title": f"수출통제 {word} 기사",
+                                  "published_at": _iso(NOW - timedelta(hours=1)),
+                                  "observed_at": _iso(NOW - timedelta(hours=1)), "source": "테스트 출처",
+                                  "url": "https://example.com/news/deny"}]
+    snap = _snap(items)                        # 기본 env 로 수집 (금지어 모름)
+    assert snap["stats"]["accepted"] == 3
+    # 금지어 env 를 주면 수집 단계에서 격리된다
+    denied = signals.build_snapshot([("테스트 피드", items)], now=NOW, env=env)
+    assert [q["reason"] for q in denied["quarantined"]] == ["pii"]
+    assert denied["stats"]["accepted"] == 2
+    # 기본 env 로 이미 들어온 스냅샷도 금지어 env 로 표시·트리거할 때 가려진다
+    tampered = _snap(_feed(news=False, usd=1390.0))
+    tampered["signals"].append({"category": "news", "title": f"수출통제 {word} 기사", "severity": "alert",
+                                "source": "s", "url": "https://example.com/n", "published_at": _iso(NOW - timedelta(hours=1)),
+                                "observed_at": _iso(NOW - timedelta(hours=1)), "verified": True, "stale": False,
+                                "freshness": "fresh", "value": None, "unit": "", "direction": None, "threshold": None,
+                                "level": None, "delta": None, "delta_pct": None, "id": "news:deny", "label": "뉴스",
+                                "dedupe_key": "news:deny", "verification": "format"})
+    out = "\n".join(daily_digest.signal_lines(tampered, NOW, env=env)["lines"])
+    assert word not in out and "표시하지 않았어요" in out
+    assert proactive.signal_feed_triggers(tampered, NOW, env=env) == []
+    model = status_page.collect_status(NOW, root=Path("/tmp/nonexistent-v22"), env=env, calendar_rows=None,
+                                       cards_snapshot=None, budget_snapshot=None, doctor_checks=[],
+                                       do_doctor=False, signals=tampered)
+    assert word not in status_page.render_html(model)
+
+
+def test_snapshot_shaped_with_broken_signals_struct_not_reinterpreted(tmp_path):
+    broken = {"schema": 99, "generated_at": _iso(NOW), "signals": {"nope": 1}}
+    assert signals.is_snapshot_shaped(broken) is True
+    assert signals.looks_like_signal_feed(broken) is False
+    assert signals.looks_like_snapshot(broken) is False
+    p = tmp_path / "broken.json"
+    p.write_text(json.dumps(broken), encoding="utf8")
+    src = _make_raw(tmp_path / "raw")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE,
+                          signals_path=p)
+    assert report["outcome"] == "failed" and report["stages"]["signals"]["ok"] is False
+    triggers = json.loads((Path(report["run_dir"]) / "proactive" / "proactive.json").read_text(encoding="utf8"))
+    assert not [t for t in triggers if t["type"] in {"signal_fx", "signal_news"}]
+
+
+def test_signal_trigger_expires_and_digest_are_stable_across_ticks():
+    snap = _snap()                                        # NOW 기준 관측값
+    first = {t["type"]: t for t in proactive.signal_feed_triggers(snap, NOW, env=ENV)}
+    later = {t["type"]: t for t in proactive.signal_feed_triggers(snap, NOW + timedelta(hours=2), env=ENV)}
+    assert first["signal_fx"]["expires"] == later["signal_fx"]["expires"]
+    assert proactive.trigger_digest(first["signal_fx"]) == proactive.trigger_digest(later["signal_fx"])
+    assert first["signal_news"]["expires"] == later["signal_news"]["expires"]
+    assert proactive.trigger_digest(first["signal_news"]) == proactive.trigger_digest(later["signal_news"])
+    # 만료는 관측 시각 + 24h — '지금+24h' 가 아니다
+    from datetime import datetime as _dt
+    obs = _dt.fromisoformat(first["signal_fx"]["expires"]) - timedelta(hours=24)
+    assert obs == NOW - timedelta(hours=1)
+
+
+async def test_daemon_priority_digest_expires_mismatch_cancels(tmp_path):
+    """폴백·대기 작업이 우선순위(P0 승인 철회)·지문·만료 중 하나라도 다르면 보내지 않는다."""
+    _write_daemon_snapshots(tmp_path, _snap(now=NOW))
+    app = Daemon(tmp_path, _RecWeb(), Demo(), _d_env(PROACTIVE="1"), True, calendar_source=_Calendar([]),
+                 clock=_Clock(NOW))
+    trigger = next(t for t in proactive.signal_feed_triggers(_snap(), QUIET, env={**ENV, "PROACTIVE_SIGNAL_P0": "1"})
+                   if t["type"] == "signal_news")
+    digest = proactive.trigger_digest(trigger)
+    app._proactive_valid = {trigger["id"]: digest}
+    app._proactive_meta = {trigger["id"]: {"digest": digest, "body": trigger["message"],
+                                           "priority": "P0", "expires": trigger["expires"], "dedupe_keys": []}}
+    app._proactive_dedupe = {trigger["id"]: []}
+    ok = app._proactive_job_state(trigger["id"], digest, trigger["message"], "P0", trigger["expires"])
+    assert ok == "send"
+    # 승인 설정이 꺼지면 지금 트리거의 우선순위가 P1 로 바뀌다 — 기존 P0 폴백 항목은 보내지 않는다
+    assert app._proactive_job_state(trigger["id"], digest, trigger["message"], "P1", trigger["expires"]) == "cancel"
+    app._proactive_meta[trigger["id"]]["priority"] = "P1"
+    assert app._proactive_entry_allowed({"key": f"proactive:{trigger['id']}#20261228T0030", "text": trigger["message"],
+                                         "priority": "P0", "expires": trigger["expires"],
+                                         "proactive_digest": digest}) is False
+    app._proactive_meta[trigger["id"]]["priority"] = "P0"
+    # 같은 우선순위·지문·본문·만료면 통과
+    assert app._proactive_entry_allowed({"key": f"proactive:{trigger['id']}#20261228T0030", "text": trigger["message"],
+                                         "priority": "P0", "expires": trigger["expires"],
+                                         "proactive_digest": digest}) is True
+    # 지문 일치해도 만료가 달라지면 취소
+    assert app._proactive_job_state(trigger["id"], digest, trigger["message"], "P0", "2099-01-01T00:00:00+09:00") == "cancel"

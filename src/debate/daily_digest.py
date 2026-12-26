@@ -451,7 +451,7 @@ def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None, signa
     if not usable:
         lines.append("지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.")
     for rec in usable[:limit]:
-        lines.append(signal_mod.safe_signal_line(rec))
+        lines.append(signal_mod.safe_signal_line(rec, env=env))
     if len(usable) > limit:
         lines.append(f"· 외 {len(usable) - limit}건")
     if summary["stale"]:

@@ -366,6 +366,7 @@ def load_config(env=None) -> dict:
         "watch_keywords": watch_kw,
         "asset_symbols": symbols,
         "asset_rules": asset_rules,
+        "denylist": pii_guard.load_denylist(env),          # JARVIS_PII_DENYLIST — 수집 단계 PII 검사에 같이 쓴다
         "max_age": {
             "fx": max_age("SIGNALS_FX_MAX_AGE_HOURS", FX_MAX_AGE_HOURS),
             "news": max_age("SIGNALS_NEWS_MAX_AGE_HOURS", NEWS_MAX_AGE_HOURS),
@@ -585,7 +586,7 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
         return None, "missing_source", "quarantined"
     # 외부 피드 텍스트에 개인정보가 섞여 있으면 받지 않는다 — 발송 경로(브리핑·능동 알림)로 새지 않게
     raw_text = " ".join(str(item.get(k) or "") for k in ("title", "summary", "url", "link", "source"))
-    if pii_guard.scan_text(raw_text + " " + url, source="signal-feed"):
+    if pii_guard.scan_text(raw_text + " " + url, denylist=cfg.get("denylist") or (), source="signal-feed"):
         return None, "pii", "quarantined"
 
     base = {
@@ -1579,11 +1580,11 @@ def stale_count(data, *, now: datetime | None = None, env=None) -> int:
 
 # ── 읽기 · 쓰기 · 사람용 요약 ─────────────────────────────────────────────────
 def is_snapshot_shaped(data) -> bool:
-    """스냅샷 형태인가(스키마가 올바른지와 무관) — 이런 입력은 스냅샷으로만 검증하고 다른 유형으로 재해석하지 않는다.
+    """스냅샷 형태인가(스키마·구조가 올바른지와 무관) — 이런 입력은 스냅샷으로만 검증하고 다른 유형으로 재해석하지 않는다.
 
-    예: schema 를 99 로 바꾼 스냅샷을 원본 피드로 다시 읽어 통과시키는 우회 방지.
+    예: schema 를 99 로 바꿨거나 signals 가 객체인 손상 스냅샷을 원본 피드·기존 임계치로 다시 읽어 통과시키는 우회 방지.
     """
-    if not isinstance(data, dict) or not isinstance(data.get("signals"), list):
+    if not isinstance(data, dict):
         return False
     return any(key in data for key in ("schema", "generated_at", "quarantined", "stats"))
 
@@ -1691,10 +1692,10 @@ def render_signal_line(rec: dict) -> str:
     return head
 
 
-def safe_signal_line(rec: dict) -> str:
-    """출력 직전 안전 한 줄 — 개인정보로 보이는 값이 있으면 본문을 숨긴다(방어 이중화)."""
+def safe_signal_line(rec: dict, env=None) -> str:
+    """출력 직전 안전 한 줄 — 개인정보(기본 규칙 + JARVIS_PII_DENYLIST)로 보이는 값이 있으면 본문을 숨긴다."""
     line = render_signal_line(rec)
-    if pii_guard.scan_text(line, source="signal-line"):
+    if pii_guard.scan_text(line, denylist=pii_guard.load_denylist(env), source="signal-line"):
         return f"[{rec.get('category')}] 개인정보로 보일 수 있는 값이 있어 표시하지 않았어요"
     return line
 

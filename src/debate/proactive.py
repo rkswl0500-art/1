@@ -313,6 +313,7 @@ def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
         return []
     # P0(수면 시간 통과)는 별도 승인 설정이 있을 때만 — 외부 피드가 스스로 alert 라 적었다고 조용한 시간을 뚫지 않는다(기본 P1)
     p0_allowed = _truthy((env or {}).get(SIGNAL_P0_ENV))
+    denylist = pii_guard.load_denylist(env)
     out: list[dict] = []
     day = now.date().isoformat()
     for rec in usable:
@@ -336,24 +337,27 @@ def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
                 message += f"변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%). "
             message += (f"출처 {rec.get('source')} · {str(rec.get('observed_at'))[:16].replace('T', ' ')} "
                         "· 자동 형식·신선도 검증만 통과(사실 미검증)")
-            if pii_guard.scan_text(title + "\n" + message, source="signal-trigger"):
+            if pii_guard.scan_text(title + "\n" + message, denylist=denylist, source="signal-trigger"):
                 continue                                        # 개인정보 의심 값이 섞이면 트리거하지 않는다
             tid = f"signal:{rec['id']}:l{rec['level']}"
+            # 만료는 '지금+24h'가 아니라 원본 관측 시각 기준으로 고정 — 같은 데이터면 매 틱 지문이 같다
+            observed = _parse_iso(rec.get("observed_at")) or now
             out.append(_trigger(
                 tid, "signal_fx", 66 + min(rec["level"] * 6, 18), title,
-                message, cooldown=FX_SIGNAL_COOLDOWN_HOURS, expires=now + timedelta(hours=24),
+                message, cooldown=FX_SIGNAL_COOLDOWN_HOURS, expires=observed + timedelta(hours=24),
                 dedupe_keys=[f"signal:{rec['id']}:l{rec['level']}:{day}"], source="signals", priority=priority,
             ))
         elif rec.get("category") == "news" and severity == "alert":
             dedupe = rec.get("dedupe_key") or rec.get("id")
             message = (f"{rec.get('title')} · 출처 {rec.get('source')} · "
                        f"{str(rec.get('published_at'))[:16].replace('T', ' ')} · 자동 형식·신선도 검증만 통과(사실 미검증)")
-            if pii_guard.scan_text(message, source="signal-trigger"):
+            if pii_guard.scan_text(message, denylist=denylist, source="signal-trigger"):
                 continue
+            published = _parse_iso(rec.get("published_at")) or now
             out.append(_trigger(
                 f"news_alert:{dedupe}", "signal_news", 85, "반도체·정책 경보",
                 message,
-                cooldown=NEWS_ALERT_COOLDOWN_HOURS, expires=now + timedelta(hours=72),
+                cooldown=NEWS_ALERT_COOLDOWN_HOURS, expires=published + timedelta(hours=72),
                 dedupe_keys=[f"news_alert:{dedupe}"], source="signals", priority=priority,
             ))
     return out

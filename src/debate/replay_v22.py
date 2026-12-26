@@ -714,7 +714,7 @@ async def _replay_daemon(rp, work: Path) -> dict:
     _report_check(rp, "재시작 뒤(tick)에도 같은 날 같은 FX 단계 중복 게시 0",
                   len(web2.posts) == 0 and len(_proactive_jobs(app2)) == 0, f"posts={len(web2.posts)}")
 
-    # 다음 날 10:00 — 새 날짜 키. Slack 장애 → 폴백 보관(이력 기록) → 복구되면 전달, 뉴스는 같은 기사라 재발화 없음
+    # 다음 날 10:00 — 새 날짜 키. Slack 장애 → 폴백 보관(이력 기록) → 값이 바뀌면 취소·얹제 해제·새 회차 → 복구 전달
     t5 = datetime(2026, 12, 29, 10, 0, tzinfo=KST)
     _write_daemon_root(root, t5, usd=1435.0)
     clock2.now = t5
@@ -722,19 +722,32 @@ async def _replay_daemon(rp, work: Path) -> dict:
     await app2.tick()
     fb_entries = [e for e in app2.notifier.entries if str(e.get("key") or "").startswith("proactive:")]
     day2_key = "signal:fx:usd_krw:l1:2026-12-29"
-    _report_check(rp, "다음 날(12/29) 새 날짜 키로 1회만 시도 · Slack 장애 → 폴백 보관 · 뉴스는 같은 기사라 재발화 0",
+    _report_check(rp, "다음 날(12/29) 새 날짜 키로 1회만 시도 · Slack 장애 → 폴백 보관(지문·얶제 키 기록) · 뉴스는 같은 기사라 재발화 0",
                   len(fb_entries) == 1 and "1435" in str(fb_entries[0].get("text") or "")
-                  and day2_key in (app2.state.get("alert_keys") or {}) and len(web2.posts) == 0,
-                  f"fb={len(fb_entries)}")
-    clock2.now = t5 + timedelta(minutes=30)
+                  and fb_entries[0].get("proactive_digest") and day2_key in (app2.state.get("alert_keys") or {})
+                  and len(web2.posts) == 0, f"fb={len(fb_entries)}")
+
+    # 폴백 보관 중 환율이 1435→1440 으로 바뀜 — 확정 미전송 항목은 취소 · 얶제 키 해제 · 바뀐 값의 새 회차
+    t6 = t5 + timedelta(minutes=10)
+    clock2.now = t6
+    _write_daemon_root(root, t6, usd=1440.0)
+    await app2.tick()
+    entries_now = [e for e in app2.notifier.entries if str(e.get("key") or "").startswith("proactive:")]
+    old_entry = next((e for e in entries_now if "1435" in str(e.get("text") or "")), None)
+    new_entry = next((e for e in entries_now if e is not old_entry and "1440" in str(e.get("text") or "")), None)
+    _report_check(rp, "폴백 보관 중 값 변경 → 옛 1435 항목 취소 · 얶제 키 해제 뒤 1440 새 회차가 다시 보관",
+                  old_entry is not None and old_entry.get("status") == "cancelled"
+                  and new_entry is not None and new_entry.get("status") == "queued"
+                  and day2_key in (app2.state.get("alert_keys") or {}), f"old={old_entry and old_entry.get('status')}")
+    clock2.now = t6 + timedelta(minutes=20)
     web2.fail = False
     await app2.tick()
     delivered = [e for e in app2.notifier.entries if e.get("status") == "delivered" and str(e.get("key") or "").startswith("proactive:")]
     fx_posts = [p for p in web2.posts if "USD/KRW" in p["text"]]
-    _report_check(rp, "복구 뒤 폴백 큐에서 그 1건이 전달된다(복구 안내 포함 1회)",
-                  len(delivered) == 1 and len(fx_posts) == 1 and "1435" in fx_posts[0]["text"],
+    _report_check(rp, "복구 뒤 폴백 큐에서 그 1건(1440)이 전달된다(복구 안내 포함 1회)",
+                  len(delivered) == 1 and len(fx_posts) == 1 and "1440" in fx_posts[0]["text"],
                   f"delivered={len(delivered)} fx_posts={len(fx_posts)}")
-    clock2.now = t5 + timedelta(minutes=45)
+    clock2.now = t6 + timedelta(minutes=35)
     await app2.tick()
     _report_check(rp, "폴백 전달 뒤 재틱에도 중복 없음",
                   len([p for p in web2.posts if "USD/KRW" in p["text"]]) == 1,
@@ -751,9 +764,31 @@ def _new_run_dir(out: Path) -> Path:
     raise RuntimeError("실행 폴더 이름을 만들지 못했습니다")
 
 
+def _paid_usage_lines(work: Path) -> list[str]:
+    """작업 폴더의 실제 사용 로그에서 유료 호출 흔적(토큰·USD > 0)을 찾는다 — 리플레이 거짓 PASS 방지."""
+    hits: list[str] = []
+    for path in work.rglob("token_usage.jsonl"):
+        for line in path.read_text(encoding="utf8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                hits.append(f"{path.name}: bad line")
+                continue
+            if (row.get("tokens") or row.get("input_tokens") or row.get("output_tokens")
+                    or float(row.get("usd") or 0) > 0):
+                hits.append(f"{path.name}: {str(row)[:80]}")
+    for path in work.rglob("*.jsonl"):
+        if path.name == "token_usage.jsonl":
+            continue
+        for line in path.read_text(encoding="utf8").splitlines():
+            if any(k in line for k in ("\"provider_call\"", "\"paid\": true")):
+                hits.append(f"{path.name}: provider call")
+    return hits
+
+
 def run_replay_v22(out_dir: Path | str | None = None) -> dict:
     """v22 통합 리플레이 한 번 — 결과는 파일로도 저장하고 정직한 판정을 돌려준다."""
-    net = {"blocked": 0}
+    net = {"blocked": 0, "httpx_blocked": 0, "seed": 7}
     original_get = signals._default_http_get
     original_resolver = signals._default_resolver
 
@@ -767,6 +802,24 @@ def run_replay_v22(out_dir: Path | str | None = None) -> dict:
 
     signals._default_http_get = blocked_get
     signals._default_resolver = blocked_resolver
+    transport_patches = []
+    try:
+        import httpx
+    except Exception:  # noqa: BLE001
+        httpx = None
+    if httpx is not None:
+        async def _blocked_async_send(self, request, *args, **kwargs):
+            net["httpx_blocked"] += 1
+            raise RuntimeError(f"external httpx call blocked in replay-v22: {request.method} {request.url}")
+
+        def _blocked_sync_send(self, request, *args, **kwargs):
+            net["httpx_blocked"] += 1
+            raise RuntimeError(f"external httpx call blocked in replay-v22: {request.method} {request.url}")
+
+        transport_patches = [(httpx.AsyncClient, "send", httpx.AsyncClient.send, _blocked_async_send),
+                             (httpx.Client, "send", httpx.Client.send, _blocked_sync_send)]
+        for cls, name, _old, new in transport_patches:
+            setattr(cls, name, new)
     try:
         out = Path(out_dir) if out_dir is not None else Path("reports") / f"replay-v22-{NOW:%Y-%m-%d}"
         if out.is_symlink():
@@ -784,14 +837,26 @@ def run_replay_v22(out_dir: Path | str | None = None) -> dict:
         daemon_info = asyncio.run(_replay_daemon(rp, work))
         _report_check(rp, "리플레이 중 실제 외부 HTTP·DNS 호출 0회", net["blocked"] == 0,
                       f"blocked={net['blocked']} · 가짜 전송 호출={net_info['stub_calls']}")
-        _report_check(rp, "ALLOW_PAID_API=0 · 유료 호출 0회",
-                      BASE_ENV["ALLOW_PAID_API"] == "0" and True)
+        _report_check(rp, "httpx 외부 호출 경로 차단·계측 — 도중 호출 0회(httpx 차단 계수 포함)",
+                      net["httpx_blocked"] == 0, f"httpx_blocked={net['httpx_blocked']}")
+        usage_lines = _paid_usage_lines(work)
+        budget_file = work / "daemon-root" / "state" / "budget.json"
+        budget_now = json.loads(budget_file.read_text(encoding="utf8")) if budget_file.is_file() else {}
+        pipe_report = json.loads((Path(pipe_info["run_dir"]) / "pipeline-report.json").read_text(encoding="utf8"))
+        paid_ok = (usage_lines == [] and int(budget_now.get("tokens") or 0) == 0
+                   and str(budget_now.get("usd") or "0") in {"0", "0.0"}
+                   and pipe_report.get("paid_allowed") is False
+                   and pipe_report.get("external", {}).get("paid_api_calls") == 0)
+        _report_check(rp, "ALLOW_PAID_API=0 · 실제 사용 로그·예산 잔량·파이프라인 보고서로 유료 호출 0 확인",
+                      paid_ok, f"usage_hits={len(usage_lines)} tokens={budget_now.get('tokens')} "
+                               f"usd={budget_now.get('usd')} paid_allowed={pipe_report.get('paid_allowed')}")
         passed = sum(1 for a in rp if a["ok"])
         report = {
             "version": "22", "generated_at": NOW.isoformat(), "replay_at": datetime.now().isoformat(),
             "result": {"ok": passed == len(rp), "passed": passed, "total": len(rp)},
-            "network": {"real_external_calls_blocked": net["blocked"], "stub_http_calls": net_info["stub_calls"]},
-            "external": {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0},
+            "network": {"real_external_calls_blocked": net["blocked"],
+                        "httpx_calls_blocked": net["httpx_blocked"], "stub_http_calls": net_info["stub_calls"]},
+            "external": {"paid_api_calls": len(usage_lines), "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0},
             "scenarios": {
                 "feeds": {"fresh": len(feeds["fresh"]["signals"]),
                           "quarantined": len(feeds["fresh"]["quarantined"])},
@@ -808,6 +873,8 @@ def run_replay_v22(out_dir: Path | str | None = None) -> dict:
     finally:
         signals._default_http_get = original_get
         signals._default_resolver = original_resolver
+        for cls, name, old, _new in transport_patches:
+            setattr(cls, name, old)
 
 
 def render_markdown(report: dict) -> str:

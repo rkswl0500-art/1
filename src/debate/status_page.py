@@ -326,7 +326,7 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
         try:
             summary = signals_mod.validate_signals(sig_data, now=now, env=env)
             usable = signals_mod.usable_signals(sig_data, now=now, env=env)
-            signal_model["fresh"] = [{"line": signals_mod.safe_signal_line(rec), "severity": rec.get("severity"),
+            signal_model["fresh"] = [{"line": signals_mod.safe_signal_line(rec, env=env), "severity": rec.get("severity"),
                                       "category": rec.get("category")} for rec in usable[:8]]
             signal_model["stale"] = summary["stale"]
             signal_model["future"] = summary["future"]
