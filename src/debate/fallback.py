@@ -111,9 +111,14 @@ def is_ambiguous(exc: BaseException | str | None) -> bool:
     return any(k in text for k in ("시간 초과", "timeout", "timed out", "json 이 아닌 응답"))
 
 
+def _display_text(entry: dict) -> str:
+    """사람이 읽는 본문 — fallback_text(Markdown 등)가 있으면 그것, 없으면 Slack text."""
+    return str(entry.get("fallback_text") or entry.get("text") or "")
+
+
 def email_draft(entry: dict, to: str, *, date: datetime | None = None) -> str:
     """실제로 보내지 않는 이메일 초안(.eml 텍스트). 헤더 줄바꿈 주입을 막는다."""
-    subject = " ".join(str(entry.get("text") or "").split())[:60] or "(제목 없음)"
+    subject = " ".join(_display_text(entry).split())[:60] or "(제목 없음)"
     subject = subject.replace("\r", " ").replace("\n", " ")
     to = " ".join(str(to or "").split()) or "owner@example.invalid"
     stamp = date or _parse_iso(entry.get("created_at")) or datetime.now(KST)
@@ -128,7 +133,7 @@ def email_draft(entry: dict, to: str, *, date: datetime | None = None) -> str:
         f"X-Jarvis-Channel: {entry.get('channel') or ''}",
         f"X-Jarvis-Thread: {entry.get('thread_ts') or ''}",
         "",
-        str(entry.get("text") or ""),
+        _display_text(entry),
         "",
         "— 이 초안은 실제로 발송되지 않았습니다. Slack 대신 로컬에 보관된 알림입니다.",
     ]
@@ -245,7 +250,7 @@ class FallbackNotifier:
         if not queued and not ambiguous:
             lines.append("- 없음")
         for i, e in enumerate(queued + ambiguous, 1):
-            first = " ".join(e["text"].split())[:90]
+            first = " ".join(_display_text(e).split())[:90]
             where = f"채널 `{e.get('channel')}`" + (f" · thread {e.get('thread_ts')}" if e.get("thread_ts") else "")
             mark = " [게시 여부 불명 — 복구 시 이력에서 확인]" if e.get("status") == "ambiguous" else ""
             lines.append(f"{i}. [{str(e.get('created_at'))[:16].replace('T', ' ')}] id `{e.get('id')}` · {where} — {first}{mark}")
@@ -254,7 +259,7 @@ class FallbackNotifier:
             lines += ["", f"## 실패(dead) 알림 ({len(dead)}건)"]
             for e in dead:
                 lines.append(f"- [{str(e.get('created_at'))[:16].replace('T', ' ')}] id {e.get('id')} · 시도 {e.get('attempts', 0)}회 — "
-                             f"{' '.join(e['text'].split())[:80]}")
+                             f"{' '.join(_display_text(e).split())[:80]}")
         path = self.summary_path(now)
         _atomic_text(path, "\n".join(lines) + "\n")
         return path
@@ -267,7 +272,7 @@ class FallbackNotifier:
         _atomic_text(eml, email_draft(entry, self.to, date=now))
         body = {
             "schema": SCHEMA, "id": entry["id"], "created_at": entry["created_at"], "to": self.to,
-            "subject": " ".join(entry["text"].split())[:60], "text": entry["text"],
+            "subject": " ".join(_display_text(entry).split())[:60], "text": _display_text(entry),
             "channel": entry.get("channel"), "thread_ts": entry.get("thread_ts"),
             "attempts": entry.get("attempts", 0), "status": entry.get("status"),
             "note": "draft only — 실제로 발송되지 않았습니다.",
@@ -343,7 +348,8 @@ class FallbackNotifier:
 
     # ── 큐 ───────────────────────────────────────────────────────────────────
     def _queue(self, channel: str, text: str, thread_ts: str | None, now: datetime, error=None, *,
-               ambiguous=False, key: str | None = None, entry_id: str | None = None) -> dict:
+               ambiguous=False, key: str | None = None, entry_id: str | None = None,
+               blocks: list | None = None, fallback_text: str | None = None) -> dict:
         content = hashlib.sha256(f"{channel}|{thread_ts or ''}|{text}".encode()).hexdigest()[:12]
         reason = redact(f"{type(error).__name__}: {error}")[:300] if isinstance(error, Exception) else (redact(str(error))[:300] if error else None)
         key_id = hashlib.sha256(f"key|{key}".encode()).hexdigest()[:12] if key else None
@@ -354,6 +360,12 @@ class FallbackNotifier:
             ):
                 if reason:
                     e["last_error"] = reason
+                if e.get("status") == "queued":
+                    # 아직 Slack 에 나가지 않은 항목만 페이로드를 맞춘다 — ambiguous/dead 는 이미 보냈을 수 있어 불변.
+                    if blocks:
+                        e["blocks"] = blocks
+                    if fallback_text:
+                        e["fallback_text"] = fallback_text
                 if ambiguous and e.get("status") == "queued":
                     e["status"] = "ambiguous"
                 self._save_queue()
@@ -371,28 +383,36 @@ class FallbackNotifier:
             "text": text, "attempts": 0, "status": "ambiguous" if ambiguous else "queued",
             "last_error": reason, "delivered_at": None, "ts": None, "email_file": None, "payload_file": None,
         }
+        if blocks:
+            # Slack Block Kit 블록 — 복구 뒤에도 같은 모양으로 다시 보낸다(텍스트는 Markdown 폴백).
+            entry["blocks"] = blocks
+        if fallback_text:
+            entry["fallback_text"] = fallback_text
         self._write_email(entry, now)
         self.entries.append(entry)
         self._save_queue()
         self._write_summary(now)
         return entry
 
-    def _send_kwargs(self, thread_ts: str | None, entry_id: str) -> dict:
-        """SlackWeb 처럼 client_msg_id·metadata 를 받는 web 이면 함께 보낸다. 모르는 스텁은 기존 서명으로."""
+    def _send_kwargs(self, thread_ts: str | None, entry_id: str, blocks: list | None = None) -> dict:
+        """SlackWeb 처럼 client_msg_id·metadata·blocks 를 받는 web 이면 함께 보낸다. 모르는 스텁은 기존 서명으로."""
         kwargs: dict = {"thread_ts": thread_ts}
         try:
             params = inspect.signature(self.web.post).parameters
         except (TypeError, ValueError):
             params = {}
-        accepts = "client_msg_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts:
+        var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "client_msg_id" in params or var_kw:
             kwargs["client_msg_id"] = client_msg_id(entry_id)
             kwargs["metadata"] = {"event_type": "jarvis_alert", "event_payload": {"id": entry_id}}
+        if blocks and ("blocks" in params or var_kw):
+            kwargs["blocks"] = blocks
         return kwargs
 
-    async def _send(self, channel: str, text: str, thread_ts: str | None, entry_id: str) -> dict:
+    async def _send(self, channel: str, text: str, thread_ts: str | None, entry_id: str,
+                    blocks: list | None = None) -> dict:
         self.slack_calls += 1
-        return await self.web.post(channel, text, **self._send_kwargs(thread_ts, entry_id))
+        return await self.web.post(channel, text, **self._send_kwargs(thread_ts, entry_id, blocks))
 
     async def _reconcile(self, entry: dict) -> tuple[str, str | None]:
         """게시 여부 불명 항목을 채널 이력에서 같은 ID(metadata)로 찾는다.
@@ -451,17 +471,18 @@ class FallbackNotifier:
             target = e.get("channel") or channel
             thread = e.get("thread_ts")
             body = e["text"]
+            blocks = e.get("blocks")
             try:
                 if thread:
                     # 원래 스레드를 유지해 회신한다. 부모가 없으면 채널로 내려보낸다.
                     try:
-                        res = await self._send(target, body, thread, e["id"])
+                        res = await self._send(target, body, thread, e["id"], blocks)
                     except Exception as exc:  # noqa: BLE001
                         if "thread_not_found" not in str(exc):
                             raise
-                        res = await self._send(target, f"↪ (원래 thread {thread} 회신)\n{body}", None, e["id"])
+                        res = await self._send(target, f"↪ (원래 thread {thread} 회신)\n{body}", None, e["id"], blocks)
                 else:
-                    res = await self._send(target, body, None, e["id"])
+                    res = await self._send(target, body, None, e["id"], blocks)
             except Exception as exc:  # noqa: BLE001 - 다시 실패하면 폴백 모드로 되돌아간다
                 message = redact(f"{type(exc).__name__}: {exc}")[:300]
                 e["attempts"] = int(e.get("attempts") or 0) + 1
@@ -545,10 +566,14 @@ class FallbackNotifier:
         return None
 
     # ── 게시 ────────────────────────────────────────────────────────────────
-    async def post(self, channel: str, text: str, *, thread_ts: str | None = None, key: str | None = None) -> dict:
+    async def post(self, channel: str, text: str, *, thread_ts: str | None = None, key: str | None = None,
+                   blocks: list | None = None, fallback_text: str | None = None) -> dict:
         """Slack 게시를 시도한다. 안 되면 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다.
 
         key: 업무별 고유 키(예: 잡 키 ts). 같은 키면 메시지 ID 로 써서 재시도·이력 대조에 쓴다.
+        blocks: 선택. 주면 Slack Block Kit 블록으로 보내고, 폴백 큐에 함께 보관해 복구 뒤에도 같은 블록으로 보낸다.
+        fallback_text: 선택. 폴백 요약·이메일 초안에 쓸 사람이 읽는 본문(Markdown). 없으면 text 를 쓴다.
+        실패 시 text·blocks·fallback_text·메시지 ID·channel·thread_ts 를 그대로 큐에 고정해 두고 재렌더링하지 않는다.
         반환: Slack 성공 시 Slack 응답(dict, ts 포함) · 폴백 시
         {"ts": None, "fallback": True, "queued_id": … , "fallback_file": "logs/fallback/…json", "ambiguous": bool}.
         """
@@ -581,13 +606,13 @@ class FallbackNotifier:
                 # found → 위에서 처리. 그 밖의 결과는 없으므로 여기 도달하지 않는다.
             entry_id = prior["id"] if prior else (key_id or uuid.uuid4().hex[:12])
             try:
-                reply = await self._send(channel, text, thread_ts, entry_id)
+                reply = await self._send(channel, text, thread_ts, entry_id, blocks)
             except Exception as exc:  # noqa: BLE001 - Slack 장애는 폴백으로 흡수한다
                 was_active = active
                 ambiguous = is_ambiguous(exc)
                 self.record_failure("post", exc, now)
                 entry = self._queue(channel, text, thread_ts, now, exc, ambiguous=ambiguous, key=key,
-                                    entry_id=entry_id)
+                                    entry_id=entry_id, blocks=blocks, fallback_text=fallback_text)
                 if was_active:
                     st["next_probe_at"] = (now + timedelta(seconds=self.cooldown_s)).isoformat()
                     self._save_state()
@@ -606,7 +631,7 @@ class FallbackNotifier:
                 await self._flush(channel, now)
             return reply if isinstance(reply, dict) else {"ok": True, "ts": None}
         # 폴백 모드이고 아직 시도할 때가 아니다 — Slack 을 부르지 않고 로컬에 쌓는다
-        entry = self._queue(channel, text, thread_ts, now, key=key)
+        entry = self._queue(channel, text, thread_ts, now, key=key, blocks=blocks, fallback_text=fallback_text)
         return {"ts": None, "fallback": True, "queued_id": entry["id"],
                 "fallback_file": entry.get("payload_file"), "skipped": True}
 

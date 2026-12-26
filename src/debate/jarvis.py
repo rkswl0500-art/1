@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, fallback, lease, monitor, notify, status
+from . import archive, breaker, briefing, daily_digest, fallback, lease, monitor, notify, status
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -127,6 +127,14 @@ def _positive_int(raw, name):
     return value
 
 
+def _flag(env, name, default="0"):
+    """1/0/true/false 스위치. 잘못된 값은 ValueError(name)."""
+    value = (env.get(name) or default).strip().lower()
+    if value not in {"1", "0", "true", "false"}:
+        raise ValueError(name)
+    return value in {"1", "true"}
+
+
 class Daemon:
     def __init__(
         self, root, web, ledger, env, fake=False, *, calendar_source=None, gmail_source=None, local_filter=None,
@@ -135,6 +143,12 @@ class Daemon:
         self.lead = int(env.get("BRIEFING_MINUTES", "60"))
         if not 1 <= self.lead <= 1440:
             raise ValueError("BRIEFING_MINUTES")
+        # v11: 출근 60분 전 브리핑을 v10 통합 브리핑(daily_digest)으로 보낼지 (기본 0 = 기존 동작)
+        self.digest_briefing = _flag(env, "DIGEST_BRIEFING", "0")
+        snapshot_dir = (env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip()
+        snapshot_path = Path(snapshot_dir)
+        self.digest_dir = snapshot_path if snapshot_path.is_absolute() else Path(root) / snapshot_path
+        self.digest_last_error = None
         self.watch_slack = enabled(env, "slack", "1")
         self.calendar = (calendar_source or calendar.GogCalendar()) if enabled(env, "calendar") else None
         self.gmail = (gmail_source or gmail.GogGmail()) if enabled(env, "gmail") else None
@@ -165,6 +179,7 @@ class Daemon:
         self.cloud_candidates = []
         self.held_models = []
         allow_paid = (env.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
+        self.paid_allowed = allow_paid
         try:
             declared = json.loads(env.get("RATES", "{}"))
         except ValueError:
@@ -368,9 +383,102 @@ class Daemon:
             raise RuntimeError("incomplete debate")
         action(job, ts, result.result.consensus, self.channel, self.allowed)
 
-    async def post(self, channel, text, *, thread_ts=None, key=None):
-        """Slack 게시. 실패하면 FallbackNotifier 가 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다."""
-        return await self.notifier.post(channel, text, thread_ts=thread_ts, key=key)
+    async def post(self, channel, text, *, thread_ts=None, key=None, blocks=None, fallback_text=None):
+        """Slack 게시. 실패하면 FallbackNotifier 가 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다.
+
+        blocks 는 선택(Block Kit) — 폴백 큐에도 함께 보관돼 복구 뒤 같은 블록으로 전송된다.
+        fallback_text 는 폴백 요약·이메일 초안에만 쓰는 본문(Markdown).
+        """
+        return await self.notifier.post(channel, text, thread_ts=thread_ts, key=key, blocks=blocks,
+                                        fallback_text=fallback_text)
+
+    # ── v11: 통합 출근 브리핑(daily_digest) 자동 배선 ───────────────────────────
+    def _digest_snapshot(self, name):
+        """DIGEST_SNAPSHOT_DIR/<name>.json — 없으면 None, 깨졌으면 daily_digest.DigestInputError."""
+        path = self.digest_dir / f"{name}.json"
+        if not path.is_file():
+            return None
+        return daily_digest.load_json(path)
+
+    def _live_budget_snapshot(self):
+        """예산 스냅샷 파일이 없으면 지금 데몬의 실시간 예산 상태를 같은 모양으로 쓴다."""
+        d = self.budget.data
+        return {"day": d.get("day"), "tokens": d.get("tokens", 0), "limit_tokens": self.budget.limit[0],
+                "usd": str(d.get("usd", "0")), "limit_usd": str(self.budget.limit[1]),
+                "paused": bool(d.get("paused"))}
+
+    def _digest_deferred(self):
+        """조용한 시간 동안 보류된 알림(v5)을 통합 브리핑의 '보류 알림' 줄로 넘긴다."""
+        out = []
+        for job in (self.state.get("jobs") or {}).values():
+            if job.get("deferred"):
+                text = " ".join(str(job.get("body") or job.get("topic") or "").split())
+                out.append({"kind": job.get("notice") or "알림", "summary": text[:200]})
+        return out
+
+    @staticmethod
+    def _digest_agenda(events, now):
+        out = []
+        for start, end, title, _shift, _row in events:
+            if end <= now or start >= now + timedelta(hours=24):
+                continue
+            out.append(f"{start:%m/%d %H:%M}~{end:%m/%d %H:%M} {title[:80]}")
+        return out[:5]
+
+    def compose_digest_briefing(self, now, calendar_rows, events=(), mail=None):
+        """통합 브리핑 → (Markdown 본문, Slack Block Kit 페이로드). 입력 오류는 DigestInputError.
+
+        데이터 우선순위: 예산은 지금 데몬의 live 상태가 우선(스냅샷 예산은 보조 — live 값이 유효하지 않을 때만),
+        카드·고정비는 DIGEST_SNAPSHOT_DIR/cards.json, 출근 판정은 실시간 캘린더(watcher)만 쓴다.
+        """
+        cards = self._digest_snapshot("cards")
+        budget = self._digest_budget()
+        mail_subjects = [m for m in (mail or []) if m not in {"조회 실패", "감지 꺼짐"}]
+        digest = daily_digest.build_digest(
+            now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget,
+            deferred=self._digest_deferred(), cost_line=monitor.usage_line(self.root, self.budget, now),
+            fallback_status=self.notifier.status_line(), paid_allowed=self.paid_allowed,
+            lead_minutes=self.lead, agenda=self._digest_agenda(events, now), mail=mail_subjects or None,
+        )
+        return daily_digest.render_markdown(digest), daily_digest.render_slack_blocks(digest)
+
+    def _digest_budget(self):
+        """예산 스냅샷 — 데몬의 live 예산이 우선, 그 값이 검증을 못 넘으면 스냅샷 파일을 보조로 본다."""
+        live = self._live_budget_snapshot()
+        try:
+            daily_digest.api_section(live, None)
+            return live
+        except daily_digest.DigestInputError:
+            snap = self._digest_snapshot("budget")
+            if snap is not None:
+                return snap
+            raise
+
+    def queue_digest_briefing(self, now, key, next_shift, calendar_rows, events, mail):
+        """통합 브리핑 작업을 state.jobs 에 넣는다. 스냅샷이 깨졌으면 기본 출근 브리핑으로 대체한다.
+
+        키는 기존 출근 브리핑과 같은 `briefing:날짜:교대` — 같은 근무에 두 번 게시하지 않는다.
+        job.body 는 Slack 최상위 text(알림 미리보기용 평문), job.fallback_text 는 Markdown 전문,
+        job.blocks 는 Block Kit 블록 목록이다. 셋을 한 번에 고정해 두고 게시·복구 어디에서도 다시 그리지 않는다.
+        """
+        s = self.state
+        work = (next_shift["start"], next_shift["end"], next_shift["kind"])
+        try:
+            markdown, payload = self.compose_digest_briefing(now, calendar_rows, events, mail)
+            self.digest_last_error = None
+            s["jobs"][key] = dict(notice="digest_briefing", thread=None, body=payload["text"],
+                                  blocks=payload["blocks"], fallback_text=markdown)
+        except daily_digest.DigestInputError as exc:
+            # 스냅샷이 깨졌다 — 필드 경로만 담긴 안전한 이유를 남기고 기존 브리핑으로 계속한다.
+            self.digest_last_error = str(exc)[:160]
+            body = briefing.render(
+                work, events, now, mail or ["감지 꺼짐"], self.budget,
+                shifts=notify.normalize_shifts(notify.shifts_from_state(s)),
+                cost=monitor.usage_line(self.root, self.budget, now), processed=len(s["done"]),
+            )
+            body += f"\n⚠ 통합 브리핑 입력 오류({self.digest_last_error}) — 기본 출근 브리핑으로 대체"
+            s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+        self.save()
 
     def _sync_pending_ledger(self, errors):
         """폴백으로 보관됐다가 Slack 에 전달된 글의 원장 동기화를 마져 한다.
@@ -453,7 +561,8 @@ class Daemon:
         if "posted" not in job:
             job["sending"] = True
             self.save()
-            reply = await self.post(self.channel, job["body"], thread_ts=job["thread"], key=ts)
+            reply = await self.post(self.channel, job["body"], thread_ts=job["thread"], key=ts,
+                                    blocks=job.get("blocks"), fallback_text=job.get("fallback_text"))
             if reply.get("fallback"):
                 # Slack 에 못 보냈지만 폴백 큐에 보관됐다 — 게시된 것으로 처리하고 posted 는 비워 둔다.
                 job["posted"] = None
@@ -627,6 +736,7 @@ class Daemon:
         seen = set(s["done"]) | set(s["jobs"])
         # 캘린더를 못 읽어도 마지막으로 확인된 근무 일정으로 조용한 시간을 판정한다.
         shifts = notify.normalize_shifts(notify.shifts_from_state(s))
+        calendar_rows = None
         for name, source in (("slack", self.watch_slack), ("calendar", self.calendar), ("gmail", self.gmail)):
             if not source:
                 continue
@@ -649,6 +759,7 @@ class Daemon:
                 elif name == "calendar":
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                     rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
+                    calendar_rows = rows
                     events = briefing.schedule(rows)
                     shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
                     s["last_shifts"] = notify.shifts_to_state(shifts)
@@ -706,17 +817,31 @@ class Daemon:
                             await self.process(key, job, now)
                         except Exception as exc:
                             errors.append((key, type(exc).__name__))
-        for key, work in briefing.due(events, now, self.lead):
-            if key not in seen:
-                seen.add(key)
-                body = briefing.render(
-                    work, events, now, mail, self.budget,
-                    shifts=shifts,
-                    cost=monitor.usage_line(self.root, self.budget, now),
-                    processed=len(s["done"]),
-                )
-                s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
-                self.save()
+        if self.digest_briefing:
+            # v11: 통합 브리핑 — 출근 판정은 실시간 캘린더(watcher)로만 한다.
+            # 조회에 실패했으면(calendar_rows None) 이번 틱은 건너뛰고, 오래된 스냅샷으로 자동 발송하지 않는다.
+            due_list = []
+            if calendar_rows is not None:
+                try:
+                    due_list = daily_digest.due_keys(calendar_rows, now, lead_minutes=self.lead)
+                except daily_digest.DigestInputError as exc:
+                    self.digest_last_error = str(exc)[:160]
+            for key, next_shift in due_list:
+                if key not in seen:
+                    seen.add(key)
+                    self.queue_digest_briefing(now, key, next_shift, calendar_rows, events, mail)
+        else:
+            for key, work in briefing.due(events, now, self.lead):
+                if key not in seen:
+                    seen.add(key)
+                    body = briefing.render(
+                        work, events, now, mail, self.budget,
+                        shifts=shifts,
+                        cost=monitor.usage_line(self.root, self.budget, now),
+                        processed=len(s["done"]),
+                    )
+                    s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+                    self.save()
         self.queue_budget_alerts(now)
         await self.alert()
         quiet = notify.evaluate(now, shifts, self.quiet)
@@ -1060,11 +1185,30 @@ async def replay_v10_cli(args):
         raise SystemExit(1)
 
 
+async def replay_v11_cli(args):
+    """v11 통합 E2E — v10 리포트 + 통합 출근 브리핑 자동 배선 검증 리포트."""
+    from . import replay_v11
+
+    report = await replay_v11.run_replay_v11(Path(args.out) if args.out else None)
+    print(replay_v11.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
 
     now = datetime.now(calendar.KST)
+    if args.digest_now:
+        try:
+            now = datetime.fromisoformat(args.digest_now.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise SystemExit("--digest-now: ISO 시각이 아닙니다 (예: 2026-12-28T07:00:00+09:00)") from None
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=calendar.KST)
+        now = now.astimezone(calendar.KST)
     if (Path.cwd() / ".env").exists():
         load_dotenv(".env", encoding="utf-8-sig")
     paid_allowed = (os.environ.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
@@ -1130,6 +1274,8 @@ def main():
                         help="게시 여부 불명(ambiguous) 폴백 항목을 사람이 대조한 뒤 다시 보내도록 승인합니다")
     parser.add_argument("--replay-v10", action="store_true",
                         help="v10 통합 E2E 리플레이 — 24시간 리플레이 + 무료 전환·폴백·preflight·통합 브리핑 검증(외부 요청 0)")
+    parser.add_argument("--replay-v11", action="store_true",
+                        help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
                         help="출근 60분 전 통합 브리핑(3교대·카드·API 경고)을 로컬에서 조립해 출력(외부 호출 0)")
     parser.add_argument("--digest-calendar", default=None, metavar="FILE",
@@ -1138,6 +1284,8 @@ def main():
                         help="--digest 카드·고정비 스냅샷 JSON (없으면 샘플)")
     parser.add_argument("--digest-budget", default=None, metavar="FILE",
                         help="--digest 예산 스냅샷 JSON (없으면 샘플)")
+    parser.add_argument("--digest-now", default=None, metavar="ISO",
+                        help="--digest 기준 시각을 지정 (예: 2026-12-28T07:00:00+09:00, 리허설·미리보기용)")
     args = parser.parse_args()
     if args.digest:
         digest_cli(args)
@@ -1176,6 +1324,8 @@ def main():
         asyncio.run(replay_cli(args))
     elif args.replay_v10:
         asyncio.run(replay_v10_cli(args))
+    elif args.replay_v11:
+        asyncio.run(replay_v11_cli(args))
     else:
         asyncio.run(run(args))
 

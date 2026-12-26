@@ -137,6 +137,19 @@ def shift_plan(calendar_rows, now: datetime, *, lead_minutes: int = SHIFT_LEAD_M
     }
 
 
+def due_keys(calendar_rows, now: datetime, *, lead_minutes: int = SHIFT_LEAD_MINUTES) -> list[tuple[str, dict]]:
+    """출근 `lead_minutes` 분 전 창에 들어온 근무의 브리핑 키와 근무 정보.
+
+    키 형식은 v3 `briefing.due()` 와 같은 `briefing:YYYY-MM-DD:<교대>` 다 — 같은 근무에 대해
+    기존 출근 브리핑과 통합 브리핑이 따로 게시되지 않는다(상태의 done/jobs 가 같은 키로 막는다).
+    """
+    plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes)
+    nxt = plan.get("next")
+    if not plan.get("due") or not nxt:
+        return []
+    return [(f"briefing:{nxt['start'].date().isoformat()}:{nxt['kind']}", nxt)]
+
+
 def _shift_lines(plan: dict) -> list[str]:
     if not plan.get("provided"):
         return ["캘린더 스냅샷 없음 — 근무 일정은 건너뜀"]

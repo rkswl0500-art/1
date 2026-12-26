@@ -458,9 +458,11 @@ class SlackWeb:
         return [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
 
     async def post(self, channel: str, text: str, *, thread_ts: str | None = None,
-                   client_msg_id: str | None = None, metadata: dict | None = None) -> dict:
+                   client_msg_id: str | None = None, metadata: dict | None = None,
+                   blocks: list | None = None) -> dict:
         """메시지 게시. client_msg_id 는 같은 값으로 다시 보내면 Slack 이 중복 게시를 거절한다.
-        metadata.event_payload.id 는 복구 후 채널 이력에서 같은 메시지를 찾는 표식이다."""
+        metadata.event_payload.id 는 복구 후 채널 이력에서 같은 메시지를 찾는 표식이다.
+        blocks 는 선택 — 주면 Slack Block Kit 블록도 함께 보내고(text 는 알림 미리보기·폴백)."""
         payload: dict[str, Any] = {
             "channel": channel,
             "text": text,
@@ -474,6 +476,8 @@ class SlackWeb:
             payload["client_msg_id"] = client_msg_id
         if metadata:
             payload["metadata"] = metadata
+        if blocks:
+            payload["blocks"] = blocks
         return await self._call("chat.postMessage", payload)
 
     async def aclose(self) -> None:
