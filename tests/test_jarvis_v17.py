@@ -605,7 +605,7 @@ async def test_token_log_keys_are_not_revalidated_as_calendar_and_watch_off_hold
 
 
 async def test_fallback_queued_imminent_alert_resurfaces_after_temporary_resolution(tmp_path):
-    """Slack 503 → 큐 보관 → 충돌 해소(일시적) → 일정 임박 → P0 임박 알림 1회 전달."""
+    """Slack 503 → 큐 보관 → 충돌 해소(일시적) → 일정 임박 → P0 전달 1회 → 그 응답까지 유실돼도 이력 대조로 delivered."""
     base = datetime(2026, 12, 29, 8, 0, tzinfo=KST)             # 데이 08:00~20:00
     shift = _row("데이", base, 12, rid="sh1", updated="u1")
     meeting = _row("회의", base + timedelta(hours=2, minutes=30), 1, rid="ev1", updated="u1")   # 10:30~11:30
@@ -621,11 +621,16 @@ async def test_fallback_queued_imminent_alert_resurfaces_after_temporary_resolut
         def __init__(self):
             super().__init__()
             self.fail = True
+            self.timeout = False
 
         async def post(self, channel, text, **kwargs):
             if self.fail:
                 self.attempts.append({"text": text})
                 raise RuntimeError("Slack 503 service unavailable")
+            if self.timeout:
+                # 게시는 됐는데 응답만 유실 — 같은 메시지 ID(metadata)로 남는다
+                await super().post(channel, text, **kwargs)
+                raise TimeoutError("read timed out")
             return await super().post(channel, text, **kwargs)
 
     key = "calendar:ev1:u1"
@@ -637,18 +642,31 @@ async def test_fallback_queued_imminent_alert_resurfaces_after_temporary_resolut
                  calendar_source=source, clock=clock)
     await app.tick()
     assert key in app.state["done"] and key not in app.state["jobs"]       # P1 을 폴백 큐에 보관하고 키를 done 에
-    entry = next(e for e in app.notifier.entries if e.get("key") == key)
-    assert entry["status"] == "queued" and web.posts == []
+    first_entry = next(e for e in app.notifier.entries if e.get("key") == key)
+    assert first_entry["status"] == "queued" and web.posts == []
     # 근무가 잠깐 바뀌어 충돌이 해소 → 큐 항목은 취소되지만 일정은 살아있으므로 done 에서도 빼야 한다
     clock.now = base + timedelta(minutes=5)
     source.rows = [meeting]
     await app.tick()
-    assert entry["status"] == "cancelled"
+    assert first_entry["status"] == "cancelled"
     assert key not in app.state["done"]
-    # 일정이 임박하면 같은 키로 P0 임박 알림이 실제로 나간다(Slack 복구)
+    assert app.state["calendar_rounds"][key] == 2                        # 다음 회차 메시지 키(#r2) 확정
+    # 일정이 임박하면 같은 논리 키로 P0 임박 알림이 나간다 — 응답까지 유실돼도 새 회차 ID 라 이력 대조가 찾는다
     web.fail = False
+    web.timeout = True
     clock.now = base + timedelta(minutes=45)                     # 08:45 — 10:30 은 1시간 45분 뒤
     source.rows = [shift, meeting]
     await app.tick()
     urgent_posts = [p for p in web.posts if "임박 일정 알림" in (p["text"] or "") and "회의" in (p["text"] or "")]
     assert len(urgent_posts) == 1
+    new_id = (urgent_posts[0].get("metadata") or {}).get("event_payload", {}).get("id")
+    assert new_id and new_id != first_entry["id"]                        # 취소된 회차의 메시지 ID 와 다르다
+    amb = [e for e in app.notifier.entries if e.get("status") == "ambiguous"]
+    assert len(amb) == 1 and amb[0]["id"] == new_id                      # 폴백 큐에도 같은 새 회차 ID
+    # 다음 틱: 이력 대조로 delivered 처리(재전송 0)
+    web.timeout = False
+    clock.now = base + timedelta(minutes=50)
+    await app.tick()
+    assert amb[0]["status"] == "delivered"
+    assert len([p for p in web.posts if "임박 일정 알림" in (p["text"] or "")]) == 1
+    assert key in app.state["done"]

@@ -757,6 +757,10 @@ class Daemon:
             permanent = parent not in ends or end is None or end <= now
             if permanent:
                 s["done"].append(key)
+            else:
+                # 재활성화하면 새 회차로 알린다 — 취소된 회차의 메시지 ID 와 겹치지 않게.
+                rounds = s.setdefault("calendar_rounds", {})
+                rounds[parent] = max(1, int(rounds.get(parent, 1) or 1)) + 1
             log = s.setdefault("calendar_cancelled", [])
             log.append({"key": key[:160], "at": now.isoformat(), "permanent": bool(permanent)})
             s["calendar_cancelled"] = log[-50:]
@@ -785,6 +789,14 @@ class Daemon:
             for k in {key, parent}:
                 while k in done_now:
                     done_now.remove(k)
+            # 재활성화하면 새 회차 메시지 키(#r2…)로 게시한다 — 취소된 회차의 메시지 ID 와 충돌하면
+            # 응답 유실 때 이력 대조(metadata id)가 그 글을 찾지 못해 영원히 ambiguous 로 남는다.
+            rounds = s.setdefault("calendar_rounds", {})
+            rounds[parent] = max(1, int(rounds.get(parent, 1) or 1)) + 1
+            # 취소된 회차의 pending_ledger(원장 동기화 대기)도 정리한다.
+            ledger_pending = s.get("pending_ledger") or {}
+            for qid in [q for q in ledger_pending if q == entry.get("id")]:
+                ledger_pending.pop(qid, None)
             released.append(parent)
             log = s.setdefault("calendar_cancelled", [])
             log.append({"key": str(key)[:160], "at": now.isoformat(), "permanent": False})
@@ -924,7 +936,8 @@ class Daemon:
         if "posted" not in job:
             job["sending"] = True
             self.save()
-            reply = await self.post(self.channel, job["body"], thread_ts=job["thread"], key=ts,
+            reply = await self.post(self.channel, job["body"], thread_ts=job["thread"],
+                                    key=job.get("msg_key") or ts,
                                     blocks=job.get("blocks"), fallback_text=job.get("fallback_text"),
                                     priority=notify.priority(job), expires=job.get("expires"))
             if reply.get("fallback"):
@@ -953,7 +966,8 @@ class Daemon:
             # 규칙 알림을 먼저 보낸 뒤, 대응안 논의는 그 알림의 스레드에 별도 작업으로 붙인다.
             job["debate_queued"] = True
             self.state["jobs"]["debate:" + ts] = dict(
-                topic=job["topic"], user="", thread=job.get("posted"), expires=job.get("expires")
+                topic=job["topic"], user="", thread=job.get("posted"), expires=job.get("expires"),
+                **(({"msg_key": "debate:" + job["msg_key"]}) if job.get("msg_key") else {}),
             )
             self.save()
         if not job.get("notice") and job.get("posted"):
@@ -1199,6 +1213,12 @@ class Daemon:
                             continue
                         accepted.add(key)
                         job = dict(topic=topic, user="", thread=None)
+                    if name == "calendar":
+                        # v17 보강 4 — 일시적 해소로 취소된 뒤 재활성화한 일정은 같은 논리 키를 쓰되
+                        # **회차별 메시지 키**를 첫 게시 시도 전에 확정한다(취소된 회차의 메시지 ID 와 충돌하지 않게).
+                        rnd = int((s.get("calendar_rounds") or {}).get(key, 1) or 1)
+                        if rnd > 1:
+                            job["msg_key"] = f"{key}#r{rnd}"
                     s["jobs"][key] = job
                     if name == "gmail":
                         self.save()
