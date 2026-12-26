@@ -874,7 +874,8 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
         else:
             notices.append("기존 운영 스냅샷 없음 — 변경 0")
         if check_briefing:
-            result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env)
+            result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env, registry=registry,
+                                                   check_registry=True)
         return result
     view = _existing_view(out_dir, now, env, registry=registry, check_registry=True)
     if result["written"]:
