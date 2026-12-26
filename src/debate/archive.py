@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1559,12 +1560,18 @@ def parse_target_channels(raw) -> list[str]:
     return out
 
 
-def next_archive_plan(out_root: Path | str, channel: str, *, team: str | None = None) -> dict:
+def next_archive_plan(out_root: Path | str, channel: str, *, team: str | None = None,
+                      allow_incremental: bool = False) -> dict:
     """다음 아카이브를 증분(incremental)으로 할지 전체(full)로 할지 정한다.
 
-    그 채널의 **검증(무결성)·완전(complete)·누락 없음** 백업 중 조회 범위 사슬이 전체 조회까지 이어질 때만
-    증분으로 보고, 가장 마지막 수집 지점(collected_range.newest_ts) 이후만 받는다. 아니면 전체 재수집.
+    **기본은 전체 재수집(full)** — 증분(`oldest=newest_ts`)은 conversations.history 가 최상위 메시지만 주므로
+    이전에 백업한 메시지에 새로 달린 스레드 답글(conversations.replies)을 놓쳐도 complete=True 가 되는
+    유실 위험이 있다. 증분은 `allow_incremental=True` 를 명시할 때만 고르며, 그때도 그 채널의
+    **검증(무결성)·완전(complete)·누락 없음** 백업 중 조회 범위 사슬이 전체 조회까지 이어질 때만 증분으로 본다.
     """
+    if not allow_incremental:
+        return {"mode": "full", "oldest": None,
+                "reason": "스레드 새 답글 누락 방지 — 전체 재수집(기본)"}
     runs = _manifest_runs(out_root)
     ch_runs = [r for r in runs
                if r["channel"] == channel and r["verify"].get("ok") and r["verify"].get("complete") is True
@@ -1597,6 +1604,7 @@ async def export_all(
     free_plan: bool = False,
     force: bool = False,
     oldest: str | None = None,
+    incremental: bool = False,
     max_age_hours: float = BACKUP_MAX_AGE_HOURS,
     sleep=asyncio.sleep,
     backoff_s: float = 5.0,
@@ -1633,7 +1641,7 @@ async def export_all(
                               "reason": f"이미 최신 검증 백업 있음({info.get('age_hours')}h 전) — 건너뜀"})
                 results.append(entry)
                 continue
-        plan = next_archive_plan(safe_root, channel, team=team)
+        plan = next_archive_plan(safe_root, channel, team=team, allow_incremental=incremental)
         chosen = oldest if oldest else plan["oldest"]
         entry["mode"] = "explicit" if oldest else plan["mode"]
         try:
@@ -1646,8 +1654,18 @@ async def export_all(
             entry.update({"archive_id": manifest.get("archive_id"), "dir": manifest.get("dir"),
                           "counts": manifest.get("counts"), "complete": complete, "verified": bool(verify.get("ok"))})
             if verify.get("ok") and complete:
-                entry["status"] = "ok"
-                consecutive = 0
+                # v24 리뷰 — 수집 뒤 backup_status 게이트까지 통과해야 성공(전체 조회 사슬 없는 제한 조회 OLDEST 는 실패)
+                gate = backup_status(safe_root, now=now, targets=[channel], team=team, max_age_hours=max_age_hours)
+                info = gate["channels"].get(channel) or {}
+                if gate["ok"] and info.get("ok"):
+                    entry["status"] = "ok"
+                    consecutive = 0
+                else:
+                    entry["status"] = "incomplete"
+                    reasons = [str(r) for r in (info.get("reasons") or []) if r][:3]
+                    entry["reason"] = ("조회 범위·검증 게이트 실패" +
+                                       (f" ({'; '.join(reasons)[:120]})" if reasons else ""))
+                    consecutive += 1
             else:
                 entry["status"] = "incomplete"
                 entry["reason"] = ("무결성 검증 실패" if not verify.get("ok")
@@ -1661,7 +1679,9 @@ async def export_all(
             consecutive += 1
         results.append(entry)
         if entry["status"] != "ok" and i < len(channels) - 1:
-            sleep(min(backoff_s * (2 ** (consecutive - 1)), max_backoff_s))
+            waited = sleep(min(backoff_s * (2 ** (consecutive - 1)), max_backoff_s))
+            if inspect.isawaitable(waited):          # 기본 asyncio.sleep 포함 — 비동기면 반드시 기다린다
+                await waited
     index_exists = (safe_root / "index.json").is_file()
     root = verify_archive(safe_root) if index_exists else {"ok": False, "problems": ["index.json 없음"]}
     completed = [r["channel"] for r in results if r["status"] == "ok"]
@@ -1709,7 +1729,10 @@ def free_plan_summary(now: datetime, *, env=None, out_root: Path | str | None = 
                       transition: datetime | str | None = None) -> dict:
     """v24 — 무료 플랜 전환 요약 한 벌: D-day + **아카이브 검증 X/Y** + 연동 앱 수(미지정 안내) + 경고.
 
-    `--free-plan-prep` 기준과 같은 `backup_status`(최신 24h · 무결성 · 완전 · 조회 범위)로 검증된 채널 수를 센다.
+    `--free-plan-prep` 와 **같은 검증 기준**을 쓴다: 대상 채널(SLACK_TARGET_CHANNELS)·워크스페이스(SLACK_TEAM_ID)·
+    채널 수(SLACK_CHANNEL_COUNT)가 지정돼 있어야 하고, 루트 무결성(verify_archive)과 채널별 최신 24h 검증 백업
+    (backup_status — 최신·무결성·complete·조회 범위)이 통과해야 `archive.ok`(그리고 전체 `gate_ok`)가 True 다.
+    대상·워크스페이스 미지정, 채널 수 미달, 루트 무결성 실패는 숨기지 않고 사유로 적는다.
     weekly_brief · bot_commands(무료전환) · Daemon 이 이 dict 를 그대로 쓴다(`lines` 포함).
     """
     env = dict(os.environ) if env is None else dict(env)
@@ -1717,22 +1740,58 @@ def free_plan_summary(now: datetime, *, env=None, out_root: Path | str | None = 
     tr = transition if transition is not None else ((env.get("SLACK_FREE_PLAN_DATE") or "").strip() or None)
     base = Path(out_root) if out_root is not None else Path((env.get("ARCHIVE_DIR") or "archive/slack").strip() or "archive/slack")
     extra_warnings: list[str] = []
+    problems: list[str] = []
     try:
         targets = parse_target_channels(env.get("SLACK_TARGET_CHANNELS")) or None
     except ValueError as exc:
         targets = None
         extra_warnings.append(str(exc))
+    if targets is None:
+        problems.append("대상 채널 미지정(SLACK_TARGET_CHANNELS)")
     team = (env.get("SLACK_TEAM_ID") or "").strip() or None
+    if team is None:
+        problems.append("워크스페이스 미지정(SLACK_TEAM_ID)")
     backups = None
     if base.is_dir():
         try:
             backups = backup_status(base, now=now, targets=targets, team=team)
         except OSError:
             backups = None
+    root_ok = False
+    if (base / "index.json").is_file():
+        try:
+            root = verify_archive(base)
+            root_ok = bool(root.get("ok"))
+            if not root_ok:
+                problems.append("루트 무결성 실패: " + "; ".join(str(x) for x in (root.get("problems") or [])[:2])[:80])
+        except OSError:
+            root_ok = False
+    else:
+        problems.append("아카이브 없음")
     total = len(backups["targets"]) if backups is not None else len(targets or [])
     verified = [ch for ch, info in (backups["channels"].items() if backups else []) if info.get("ok")]
     failed = [ch for ch, info in (backups["channels"].items() if backups else []) if not info.get("ok")]
-    archive_ok = bool(backups and backups["ok"])
+    backups_ok = bool(backups and backups["ok"])
+    if backups is not None and not backups_ok:
+        problems.extend(f"채널 {ch}: 최신 검증 백업 없음/불일치" for ch in failed[:5])
+    raw_count = (env.get("SLACK_CHANNEL_COUNT") or "").strip()
+    channel_count = None
+    if raw_count:
+        try:
+            channel_count = int(raw_count)
+            if channel_count < 0 or channel_count > 100:
+                raise ValueError
+        except ValueError:
+            channel_count = None
+            extra_warnings.append("SLACK_CHANNEL_COUNT 형식 오류 — 0~100 정수로 적으세요")
+    count_ok = None
+    if channel_count is None:
+        problems.append("채널 수 미지정(SLACK_CHANNEL_COUNT)")
+    else:
+        count_ok = len(verified) >= channel_count or channel_count == 0
+        if not count_ok:
+            problems.append(f"채널 수 미달: 검증 {len(verified)}개 / 대상 {channel_count}개")
+    archive_ok = bool(targets and team and backups_ok and root_ok and count_ok is True)
     app_raw = (env.get("SLACK_APP_COUNT") or "").strip()
     app_count = None
     app_reminder = None
@@ -1747,10 +1806,24 @@ def free_plan_summary(now: datetime, *, env=None, out_root: Path | str | None = 
         app_line = (f"연동 앱 {app_count}/{FREE_PLAN_APP_LIMIT}" +
                     (" — 한도 초과" if app_count > FREE_PLAN_APP_LIMIT else " — 한도 내"))
     report = free_plan_report(
-        now, transition=tr, channel_count=total if total else None, archived_channels=verified,
-        app_count=app_count,
+        now, transition=tr, channel_count=channel_count,
+        archived_channels=verified if targets is not None else None, app_count=app_count,
     )
     report["warnings"] = list(extra_warnings) + list(report.get("warnings") or [])
+    report["checks"].extend([
+        {"name": "채널별 최신 백업", "ok": backups_ok,
+         "detail": f"대상 채널 {total}개 · 최신 24시간 이내 · 무결성·완전성·조회 범위 {'통과' if backups_ok else '실패'}"},
+        {"name": "대상 채널 목록", "ok": None if targets is None else backups_ok,
+         "detail": "SLACK_TARGET_CHANNELS 미지정 — 대상 채널 ID 목록을 적어야 합니다" if targets is None
+                   else f"대상 {len(targets)}개 채널 ID 와 대조"},
+        {"name": "워크스페이스 ID", "ok": None if team is None else not any(
+            "워크스페이스 불일치" in r for info in (backups["channels"].values() if backups else [])
+            for r in info.get("reasons") or []),
+         "detail": "SLACK_TEAM_ID 미지정 — 워크스페이스 ID 를 적어 manifest.team 과 대조해야 합니다" if team is None
+                   else f"SLACK_TEAM_ID {team} — manifest.team 대조"},
+        {"name": "루트 무결성", "ok": root_ok, "detail": "verify_archive 통과" if root_ok else "루트 무결성 실패/아카이브 없음"},
+    ])
+    gate_ok = archive_ok and all(c["ok"] is True for c in report["checks"])
     lines: list[str] = []
     if report["transition"] is None:
         lines.append("무료 플랜 전환일 미지정 (SLACK_FREE_PLAN_DATE)")
@@ -1760,22 +1833,25 @@ def free_plan_summary(now: datetime, *, env=None, out_root: Path | str | None = 
     else:
         lines.append(f"D-{report['days_left']} · 전환일 {report['transition'][:10]} 00:00 KST · "
                      f"90일 경계 {report['boundary'][:10]} (그 전 메시지는 로컬 아카이브에만)")
-    if total == 0:
-        lines.append("아카이브 검증 0/0 채널 — 대상 채널 백업이 없습니다 (SLACK_TARGET_CHANNELS · --archive-all)")
+    if total == 0 and not targets:
+        lines.append("아카이브 검증 0/0 채널 — 대상 채널 미지정(SLACK_TARGET_CHANNELS) · 대상 채널 백업이 없습니다")
+    elif archive_ok:
+        lines.append(f"아카이브 검증 {len(verified)}/{total} 채널 — 최신·무결성·조회 범위 모두 통과")
     else:
-        tail = ("최신·무결성·조회 범위 모두 통과" if archive_ok
-                else "확인 필요: " + ", ".join(failed[:5]))
-        lines.append(f"아카이브 검증 {len(verified)}/{total} 채널 — {tail}")
+        lines.append(f"아카이브 검증 {len(verified)}/{total} 채널 — 확인 필요: " + "; ".join(problems[:3]))
     if app_line:
         lines.append(app_line)
     if app_reminder:
         lines.append(app_reminder)
+    if not gate_ok:
+        remaining = [f"{c['name']}" for c in report["checks"] if c.get("ok") is not True]
+        lines.append("무료 전환 준비 미완료 — 남은 항목: " + ", ".join(remaining[:5]))
     return {**report, "archive": {"verified": len(verified), "total": total, "ok": archive_ok,
-                                   "verified_channels": verified, "failed_channels": failed},
+                                   "root_ok": root_ok, "backups_ok": backups_ok, "targets": targets or [],
+                                   "team": team, "verified_channels": verified, "failed_channels": failed,
+                                   "problems": problems},
             "app": {"count": app_count, "limit": FREE_PLAN_APP_LIMIT, "reminder": app_reminder},
-            "lines": lines}
-
-
+            "gate_ok": gate_ok, "lines": lines}
 
 class DemoWeb:
     """--archive --dry-run 용 모의 Slack. 네트워크 요청이 없다."""
