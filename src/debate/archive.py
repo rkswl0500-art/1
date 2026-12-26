@@ -1177,10 +1177,124 @@ def render_free_plan_checklist(report: dict) -> str:
 
 
 def write_checklist(root: Path | str, report: dict) -> Path:
-    """점검표를 아카이브 루트에 0600 으로 원자적 저장."""
-    path = Path(root) / CHECKLIST_NAME
+    """점검표를 아카이브 루트에 0600 으로 원자적 저장. v19 — 저장 전 최종 경로 검증(저장소 루트·무시 안 된 Git 경로·심볼릭 링크 거부)."""
+    root_p = Path(root)
+    ensure_safe_out(root_p)
+    path = root_p / CHECKLIST_NAME
+    if path.is_symlink() or path.is_dir():
+        raise ValueError("점검표 경로가 심볼릭 링크이거나 폴더입니다")
     _atomic_text(path, render_free_plan_checklist(report))
     return path
+
+
+BACKUP_MAX_AGE_HOURS = 24.0
+
+
+def _latest_runs_by_channel(out_root: Path | str) -> dict:
+    """index.json 의 run 을 channel 별로 묶어 created_at 이 가장 늦은 run 하나만 고른다(과거 백업은 집계하지 않는다)."""
+    root = Path(out_root)
+    try:
+        index = json.loads((root / "index.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    runs = index.get("runs") if isinstance(index, dict) else None
+    if not isinstance(runs, list):
+        return {}
+    latest: dict[str, dict] = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        channel = run.get("channel")
+        archive_id = run.get("archive_id")
+        if not isinstance(channel, str) or not channel or not isinstance(archive_id, str):
+            continue
+        folder = _resolve_run_dir(root, archive_id)
+        created = _parse_dt(run.get("created_at"))
+        if folder is None:
+            continue
+        prev = latest.get(channel)
+        if prev is None or (created is not None and (prev["created"] is None or created > prev["created"])):
+            latest[channel] = {"created": created, "folder": folder, "run": run}
+    return latest
+
+
+def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | None = None,
+                  max_age_hours: float = BACKUP_MAX_AGE_HOURS) -> dict:
+    """v19 — 채널 ID 별 **최신** 백업의 시각·수집 완전성·조회 범위를 점검한다.
+
+    - index.json 의 run 을 channel 로 묶어 created_at 이 가장 늦은 run 하나만 본다(과거의 완전한 백업은 세지 않는다).
+    - 최신 run 마다: 폴더 실재 · 개별 무결성(verify) ok · complete=true · missing_ranges 없음 ·
+      created_at 경과시간 <= max_age_hours · 조회 범위(제한 조회로 시작했으면 무료 플랜 경계 이전 구간을 덮는지) 확인.
+    """
+    now = now.astimezone(KST)
+    boundary = boundary_ts
+    channels: dict[str, dict] = {}
+    problems: list[str] = []
+    latest = _latest_runs_by_channel(out_root)
+    for channel, item in sorted(latest.items()):
+        folder = item["folder"]
+        run = item["run"]
+        one = _verify_one(folder)
+        manifest: dict = {}
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            manifest = {}
+        created = item["created"] or _parse_dt(manifest.get("created_at"))
+        age_hours = round((now - created).total_seconds() / 3600, 1) if created else None
+        req = manifest.get("requested_range") if isinstance(manifest.get("requested_range"), dict) else {}
+        applied = req.get("oldest_applied")
+        applied_ts = _ts_value(applied) if applied not in (None, "", "0") else None
+        collected = manifest.get("collected_range") if isinstance(manifest.get("collected_range"), dict) else {}
+        oldest_ts = _ts_value(collected.get("oldest_ts")) if collected.get("oldest_ts") else None
+        reasons: list[str] = []
+        if not one.get("ok"):
+            reasons.append("무결성 검증 실패")
+        if one.get("complete") is not True or manifest.get("complete") is not True:
+            reasons.append("수집 미완료(complete=false)")
+        if manifest.get("missing_ranges"):
+            reasons.append(f"누락 구간 {len(manifest.get('missing_ranges') or [])}건")
+        if age_hours is None:
+            reasons.append("백업 시각(created_at) 없음")
+        elif age_hours > max_age_hours:
+            reasons.append(f"최신 백업이 {age_hours}시간 전(기준 {max_age_hours:.0f}시간 초과) — 다시 --archive 하세요")
+        if created is not None and created > now + timedelta(minutes=5):
+            reasons.append("백업 시각이 기준 시각보다 미래")
+        # 조회 범위: 제한 조회(oldest)로 시작했다면 무료 플랜 90일 경계 이전까지 덮어야 한다
+        if boundary is not None and applied_ts is not None and applied_ts > boundary:
+            reasons.append("조회 범위가 90일 경계 이후에서 시작 — 경계 이전 구간이 아카이브에 빠짐")
+        if applied_ts is not None and oldest_ts is not None and oldest_ts < applied_ts - 1:
+            reasons.append("수집 범위가 요청 시작보다 앞섬(데이터 확인 필요)")
+        ok = not reasons
+        channels[channel] = {
+            "channel": channel, "ok": ok, "reasons": reasons,
+            "archive_id": manifest.get("archive_id") or run.get("archive_id"),
+            "created_at": created.isoformat() if created else None, "age_hours": age_hours,
+            "complete": bool(manifest.get("complete")), "verified": bool(one.get("ok")),
+            "messages": (manifest.get("counts") or {}).get("messages"),
+            "collected_oldest_ts": collected.get("oldest_ts"), "collected_newest_ts": collected.get("newest_ts"),
+            "requested_oldest_applied": applied,
+        }
+        for reason in reasons:
+            problems.append(f"{channel}: {reason}")
+    if not channels:
+        problems.append("채널별 백업이 하나도 없습니다 — 먼저 --archive 를 실행하세요")
+    return {"ok": not problems, "checked_at": now.isoformat(), "max_age_hours": max_age_hours,
+            "channels": channels, "problems": problems}
+
+
+def render_backup_status(status: dict) -> str:
+    """--free-plan-prep 의 채널별 최신 백업 요약."""
+    lines = [f"채널별 최신 백업 점검 (기준 {status.get('checked_at')} · 최대 {status.get('max_age_hours'):.0f}시간)"]
+    for channel, info in (status.get("channels") or {}).items():
+        mark = "✓" if info.get("ok") else "✗"
+        age = f" · {info['age_hours']}h 전" if info.get("age_hours") is not None else ""
+        tail = "" if info.get("ok") else " — " + "; ".join(info.get("reasons") or [])
+        lines.append(f"- [{mark}] {channel} · 메시지 {info.get('messages')} · complete={info.get('complete')} · "
+                     f"검증={'통과' if info.get('verified') else '실패'}{age}{tail}")
+    for problem in status.get("problems") or []:
+        lines.append(f"  - {problem}")
+    return "\n".join(lines)
 
 
 def verified_channels(out_root: Path | str) -> list[str]:

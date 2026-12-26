@@ -1505,42 +1505,80 @@ def free_plan_checklist_cli(args):
         load_dotenv(".env", encoding="utf-8-sig")
     out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
     try:
-        report = _checklist_from_env(os.environ, out)
+        report = _checklist_from_env(os.environ, out, now=_free_plan_now(args))
     except ValueError as exc:
         raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
     print(archive.render_free_plan_checklist(report))
 
 
+def _free_plan_now(args):
+    """--free-plan-now ISO(지정 시) 또는 지금 KST — 테스트·재현에서 시계를 고정한다."""
+    raw = getattr(args, "free_plan_now", None)
+    if not raw:
+        return datetime.now(calendar.KST)
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise SystemExit("--free-plan-now: ISO 시각이 아닙니다") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=calendar.KST)
+    return dt.astimezone(calendar.KST)
+
+
 def free_plan_prep_cli(args):
-    """--free-plan-prep: 무료 플랜 전환 전 마무리 점검 — 아카이브 전체 재검증 → 점검표 갱신 → 요약·종료 코드.
+    """--free-plan-prep: 무료 플랜 전환 전 마무리 점검 — 무결성 재검증 → 채널별 최신 백업 점검 → 점검표 갱신 → 요약.
 
     Slack 을 부르지 않는다(외부 호출 0). 증분 백업은 `--archive` 가 새 run 을 index 에 더한다(전환 전날 한 번 더).
-    종료 코드: 0 정상 · 2 아카이브 검증 실패 · 3 점검표 실패 항목(✗) 있음.
+    - 무결성(verify) 실패 또는 채널별 최신 백업 점검 실패 → **그 자리에서 종료 코드 2**(점검표를 쓰지 않는다).
+    - 점검표 항목 중 하나라도 `ok is True` 가 아니면(전환일·채널 수·앱 수 미지정 포함) → 종료 코드 3.
+    - 모두 확인됐을 때만 0.
     """
     if (Path.cwd() / ".env").exists():
         load_dotenv(".env", encoding="utf-8-sig")
     out = Path(args.out or os.getenv("ARCHIVE_DIR") or "archive/slack")
     if not out.exists():
         raise SystemExit(f"아카이브 폴더가 없습니다: {out} — 먼저 --archive 를 실행하세요")
+    now = _free_plan_now(args)
     verified = archive.verify_archive(out)
     print(f"아카이브 재검증: {'통과' if verified['ok'] else '실패'} "
           f"(아카이브 {verified.get('archives', 0)}개 · 파일 {verified.get('files_checked', 0)}개)")
     for msg in verified.get("problems") or []:
         print("  -", msg)
+    if not verified["ok"]:
+        raise SystemExit(2)                       # 검증 실패 — 점검표를 쓰지 않고 즉시 종료
     try:
-        report = _checklist_from_env(os.environ, out)
+        report = _checklist_from_env(os.environ, out, now=now)
     except ValueError as exc:
         raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
+    boundary_ts = None
+    if report.get("boundary"):
+        try:
+            boundary_ts = datetime.fromisoformat(report["boundary"]).timestamp()
+        except ValueError:
+            boundary_ts = None
+    backups = archive.backup_status(out, now=now, boundary_ts=boundary_ts)
+    print(archive.render_backup_status(backups))
+    report["checks"].append({
+        "name": "채널별 최신 백업", "ok": bool(backups["ok"]),
+        "detail": f"채널 {len(backups['channels'])}개 · 최신 백업 {backups['max_age_hours']:.0f}시간 이내 · "
+                  f"수집 완전성·무결성·조회 범위 {'통과' if backups['ok'] else '실패'}",
+    })
+    report["backups"] = {ch: {k: info[k] for k in ("ok", "age_hours", "complete", "verified", "messages")}
+                         for ch, info in backups["channels"].items()}
+    if not backups["ok"]:
+        raise SystemExit(2)                       # 오래됐거나 불완전한 백업 — 점검표를 쓰지 않는다
     if not args.dry_run:
-        path = archive.write_checklist(out, report)
+        try:
+            path = archive.write_checklist(out, report)
+        except ValueError as exc:
+            raise SystemExit(f"점검표 저장 경로 거부: {exc}") from exc
         print(f"점검표 저장: {path}")
     print(archive.render_free_plan_checklist(report))
-    bad = [c["name"] for c in report["checks"] if c["ok"] is False]
-    if not verified["ok"]:
-        raise SystemExit(2)
-    if bad:
-        print("실패 항목:", ", ".join(bad))
+    unresolved = [f"{c['name']}={'미지정' if c['ok'] is None else '실패'}" for c in report["checks"] if c["ok"] is not True]
+    if unresolved:
+        print("확인되지 않은 항목:", ", ".join(unresolved))
         raise SystemExit(3)
+    print("무료 플랜 전환 준비: 정상 (모든 항목 확인)")
 
 
 async def run(args):
@@ -2129,7 +2167,9 @@ def main():
     parser.add_argument("--free-plan-checklist", action="store_true",
                         help="Slack 무료 플랜 전환 점검표(90일 경계·채널 수·연동 앱 수)를 출력")
     parser.add_argument("--free-plan-prep", action="store_true",
-                        help="v19 — 무료 플랜 전환 전 마무리: 아카이브 전체 재검증 + 점검표 갱신(ARCHIVE_DIR/free-plan-checklist.md) · 외부 호출 0")
+                        help="v19 — 무료 플랜 전환 전 마무리: 아카이브 전체 재검증 + 채널별 최신 백업 점검 + 점검표 갱신 · 외부 호출 0")
+    parser.add_argument("--free-plan-now", default=None, metavar="ISO",
+                        help="--free-plan-prep/--free-plan-checklist 기준 시각(기본 지금 KST — 테스트·재현에서 시계 고정)")
     parser.add_argument("--check-deploy", action="store_true",
                         help="배포 전 점검(.env 필수/선택 키·값 검증 + 하드코딩 시크릿 스캔, 외부 호출 0)")
     parser.add_argument("--deploy-mode", choices=["local", "hybrid", "cloud"], default=None,

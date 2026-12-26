@@ -54,10 +54,17 @@ PROACTIVE=0
 WEEKLY_BRIEF=0
 ```
 
+> ⚠ **1단계의 '읽기 전용'은 입력(캘린더 `gog --readonly` · 스냅샷)만 뜻합니다.** `--once` 와 데몬은 읽기 전용이 아닙니다 —
+> 기존 Slack 채널 감지(`WATCH_SLACK=1` 이면) · 안건 토론(무료 모델) · 게시 · 원장(`SHEET_ID`) 쓰기가 **함께 실행**됩니다.
+> **운영자(정렬님) 승인이 있을 때만** 켜세요. 처음에는 테스트용 채널로 확인하고, 실제 채널이면 출근 60분 전 창에 켜서 통합 브리핑 1통만 나가게 합니다.
+
 ```powershell
-.\.venv\Scripts\python.exe -m debate.jarvis --once          # ⚠ 한 번 실제로 게시합니다 — 출근 60분 전 창이면 통합 브리핑이 나갑니다
+.\.venv\Scripts\python.exe -m debate.jarvis --once          # ⚠ 실제 실행: 게시·원장 쓰기 가능 (출근 60분 전 창이면 통합 브리핑 1통)
 .\scripts\register.ps1 -Mode Task                           # 로그인할 때 자동 시작 (끄기: Stop-ScheduledTask -TaskName jarvis-daemon)
 ```
+
+- 조용한 시간(`QUIET_START` · `QUIET_END` · `QUIET_AUTO`)은 **기본 OFF** 입니다 — 1단계에서는 그대로 두고(출근 브리핑은 P1/조용한 시간과 무관하게 창에 1통),
+  **2단계 `PROACTIVE=1` 전에** `.env` 에 `QUIET_START=23:00` · `QUIET_END=07:00` (또는 `QUIET_AUTO=1` — 나이트 20:00~08:00·수면 창 연동)을 넣으세요.
 
 **1주 동안 볼 것 (매일 1분)**
 
@@ -104,13 +111,17 @@ Stop-ScheduledTask -TaskName jarvis-daemon; Start-ScheduledTask -TaskName jarvis
 - [ ] '지난 7일 근무시간(조회 범위 검증)' · '다음 주 3교대 합계' · `⚠ 근무 충돌` 줄 — 일반 일정 제목은 `일정` 으로 익명화돼 나오는지
 - [ ] 카드·예산 스냅샷이 오래됐으면 '없음 — 건너뜀'으로 솔직하게 나오는지(지어내지 않음)
 
-## 롤백 — **한 줄** (언제든 즉시)
+## 롤백 — 한 줄 (데몬 중지 → UTF-8 원자적 저장 → 확인 → 재시작)
+
+> Windows PowerShell 5.1 의 `Get-Content`/`Set-Content` 기본 인코딩은 UTF-8 `.env` 를 깨뜨릴 수 있어 쓰지 않습니다.
+> 아래 한 줄은 ① 데몬을 멈추고 ② UTF-8(무BOM) 로 임시 파일에 쓴 뒤 ③ 원자적으로 바꿔치기하고 ④ 세 줄을 확인한 뒤 ⑤ 데몬을 다시 켭니다.
 
 ```powershell
-(Get-Content .env) -replace '^DIGEST_BRIEFING=1','DIGEST_BRIEFING=0' -replace '^PROACTIVE=1','PROACTIVE=0' -replace '^WEEKLY_BRIEF=1','WEEKLY_BRIEF=0' | Set-Content .env; Stop-ScheduledTask -TaskName jarvis-daemon; Start-ScheduledTask -TaskName jarvis-daemon
+Stop-ScheduledTask -TaskName jarvis-daemon; $p='.env'; $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8) -replace '(?m)^DIGEST_BRIEFING=1\s*$','DIGEST_BRIEFING=0' -replace '(?m)^PROACTIVE=1\s*$','PROACTIVE=0' -replace '(?m)^WEEKLY_BRIEF=1\s*$','WEEKLY_BRIEF=0'; [IO.File]::WriteAllText("$p.tmp",$t,(New-Object Text.UTF8Encoding($false))); [IO.File]::Replace("$p.tmp",$p,$null); (Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=').Line; Start-ScheduledTask -TaskName jarvis-daemon
 ```
 
-- 한 단계만 되돌리려면 그 줄만 `=0` 으로 바꾸고 데몬을 재시작(위 `Stop-…; Start-…`)합니다.
+- 실패했을 때: `Start-ScheduledTask` 가 오류면 `.env` 를 열어(UTF-8) 위 세 줄을 손으로 `=0` 으로 바꾸고 다시 시작합니다.
+- 한 단계만 되돌리려면 같은 한 줄에서 그 스위치만 `=0` 으로 바꿉니다(이미 0 인 줄은 그대로).
 - 자동 시작을 끄려면: `Disable-ScheduledTask -TaskName jarvis-daemon` · 완전히 빼려면 `Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false`.
 - 롤백해도 이미 쌓인 스냅샷·아카이브·원장은 그대로 남습니다(지우지 않습니다).
 

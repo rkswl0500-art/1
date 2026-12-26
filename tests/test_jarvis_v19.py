@@ -1,25 +1,26 @@
 """v19 — Slack 무료 플랜 전환 최종 점검 · 실운영 1단계 전환 패키지 회귀 테스트.
 
 - SLACK_APP_COUNT 미지정 안내(읽기 전용 API 로는 셀 수 없음 → Slack 앱 관리에서 세기)가 점검표·경고·체크리스트에 명시되는지
-- `--free-plan-prep`: 아카이브 전체 재검증 → 점검표 갱신 → 종료 코드(0 정상 · 2 검증 실패 · 3 점검표 실패 항목)
+- `--free-plan-prep`: 무결성 재검증 → 채널별 최신 백업 점검(시각·완전성·조회 범위) → 점검표 갱신 → 종료 코드
+    (0 모두 확인 · 2 무결성/백업 실패 — 이때는 점검표를 쓰지 않는다 · 3 미지정/실패 항목 있음)
 - 스크립트·deploy 정합성: PowerShell 이 부르는 jarvis 플래그가 전부 실제 CLI 플래그인지, 인코딩(BOM·CRLF)·괄호 균형
-- GO-LIVE.md 세 단계 스위치·롤백 한 줄, .env.example 기본값 OFF
+- GO-LIVE.md 세 단계 스위치·`--once` 실행 범위·quiet hours 기본 OFF·UTF-8 원자적 롤백 순서, .env.example 기본값 OFF
 """
 
 import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
-
 
 from debate import archive
 
 KST = ZoneInfo("Asia/Seoul")
 REPO = Path(__file__).resolve().parent.parent
-NOW = datetime(2026, 12, 26, 12, 0, tzinfo=KST)
+NOW = datetime(2026, 12, 26, 12, 0, tzinfo=KST)          # 테스트 시계 고정
+NOW_ISO = NOW.isoformat()
 TRANSITION = "2027-01-02"
 
 
@@ -33,14 +34,13 @@ def test_app_count_guidance_says_api_cannot_list_apps():
     assert "연동 앱 수가 지정되지 않았습니다" in warnings and "읽기 전용 API 로는 셀 수 없으니" in warnings
     text = archive.render_free_plan_checklist(report)
     assert "Slack → 도구 및 설정 → 앱 관리" in text and "읽기 전용 API 로는 셀 수 없음" in text
-    # 실제 값을 적으면 그 값으로 판정한다
     set_report = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=1, archived_channels=["C1"],
                                            app_count=3)
     assert {c["name"]: c for c in set_report["checks"]}["연동 앱 수"]["detail"].startswith("연동 앱 3 / 10")
 
 
-async def _make_archive(root: Path) -> Path:
-    manifest = await archive.export(archive.DemoWeb(), "CDEMO", out_root=root, team="T", now=NOW)
+async def _make_archive(root: Path, *, now: datetime = NOW) -> Path:
+    manifest = await archive.export(archive.DemoWeb(), "CDEMO", out_root=root, team="T", now=now)
     return Path(manifest["dir"])
 
 
@@ -48,42 +48,124 @@ def _prep_env(arc: Path, **extra):
     env = dict(os.environ, ARCHIVE_DIR=str(arc), SLACK_CHANNEL_COUNT="1", SLACK_APP_COUNT="3",
                SLACK_FREE_PLAN_DATE=TRANSITION, SLACK_FREE_PLAN="0")
     env.update(extra)
+    for key in ("SLACK_CHANNEL_COUNT", "SLACK_APP_COUNT", "SLACK_FREE_PLAN_DATE"):
+        if extra.get(key) == "":
+            env.pop(key, None)
     return env
 
 
-def _run_prep(cwd: Path, env: dict):
-    return subprocess.run([sys.executable, "-m", "debate.jarvis", "--free-plan-prep"], cwd=str(cwd), env=env,
-                          capture_output=True, text=True, encoding="utf8", timeout=120)
+def _run_prep(cwd: Path, env: dict, *extra_args: str):
+    return subprocess.run([sys.executable, "-m", "debate.jarvis", "--free-plan-prep", *extra_args],
+                          cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf8", timeout=120)
 
 
-async def test_free_plan_prep_verifies_writes_checklist_and_exit_codes(tmp_path):
+async def test_free_plan_prep_requires_confirmed_items_and_writes_only_when_safe(tmp_path):
     arc = tmp_path / "arc"
-    folder = await _make_archive(arc)
-    proc = _run_prep(tmp_path, _prep_env(arc))
-    assert proc.returncode == 0, proc.stdout[-800:] + proc.stderr[-400:]
-    assert "아카이브 재검증: 통과" in proc.stdout and "점검표 저장:" in proc.stdout
-    assert "무료 플랜 전환 점검표" in proc.stdout and "연동 앱 3 / 10" in proc.stdout
+    await _make_archive(arc)
+    # ① 모두 확인 → 0 · 점검표 저장(0600)
+    ok = _run_prep(tmp_path, _prep_env(arc), "--free-plan-now", NOW_ISO)
+    assert ok.returncode == 0, ok.stdout[-1200:] + ok.stderr[-400:]
+    assert "아카이브 재검증: 통과" in ok.stdout and "채널별 최신 백업 점검" in ok.stdout
+    assert "점검표 저장:" in ok.stdout and "연동 앱 3 / 10" in ok.stdout
+    assert "무료 플랜 전환 준비: 정상" in ok.stdout
     checklist = arc / "free-plan-checklist.md"
     assert checklist.is_file() and "연동 앱 3 / 10" in checklist.read_text(encoding="utf8")
     assert checklist.stat().st_mode & 0o777 == 0o600
-    # --dry-run 은 점검표를 쓰지 않는다
-    other = tmp_path / "arc_dry"
-    await _make_archive(other)
-    dry = subprocess.run([sys.executable, "-m", "debate.jarvis", "--free-plan-prep", "--dry-run"],
-                         cwd=str(tmp_path), env=_prep_env(other), capture_output=True, text=True, encoding="utf8",
-                         timeout=120)
-    assert dry.returncode == 0 and "점검표 저장:" not in dry.stdout
-    assert not (other / "free-plan-checklist.md").exists()
-    # ✗ 항목(앱 한도 초과) → 종료 코드 3
-    over = _run_prep(tmp_path, _prep_env(arc, SLACK_APP_COUNT="11"))
-    assert over.returncode == 3 and "실패 항목" in over.stdout
-    # 변조된 아카이브 → 재검증 실패 → 종료 코드 2 (failed)
+    checklist.unlink()
+    # ② 미지정(전환일·채널 수·앱 수 없음)은 정상(0)이 아니다 → 3
+    bare = _prep_env(arc, SLACK_CHANNEL_COUNT="", SLACK_APP_COUNT="", SLACK_FREE_PLAN_DATE="")
+    unk = _run_prep(tmp_path, bare, "--free-plan-now", NOW_ISO)
+    assert unk.returncode == 3, unk.stdout[-800:]
+    assert "확인되지 않은 항목" in unk.stdout and "연동 앱 수=미지정" in unk.stdout
+    # ③ ✗ 항목(앱 한도 초과) → 3
+    over = _run_prep(tmp_path, _prep_env(arc, SLACK_APP_COUNT="11"), "--free-plan-now", NOW_ISO)
+    assert over.returncode == 3 and "연동 앱 수=실패" in over.stdout
+
+
+async def test_free_plan_prep_fails_closed_without_writing_on_integrity_or_backup_failure(tmp_path):
+    arc = tmp_path / "arc"
+    folder = await _make_archive(arc)
+    # ④ 변조 → 무결성 실패 → 2 · 점검표를 쓰지 않는다
     (folder / "summary.md").write_text("변조", encoding="utf8")
-    bad = _run_prep(tmp_path, _prep_env(arc))
+    bad = _run_prep(tmp_path, _prep_env(arc), "--free-plan-now", NOW_ISO)
     assert bad.returncode == 2 and "아카이브 재검증: 실패" in bad.stdout
-    # 아카이브 폴더가 없으면 안내하고 종료
-    missing = _run_prep(tmp_path, _prep_env(tmp_path / "nope"))
+    assert not (arc / "free-plan-checklist.md").exists()
+    assert "점검표 저장:" not in bad.stdout
+    # ⑤ 오래된 최신 백업(48시간 전) → 2 · 점검표 없음. 과거에 완전한 백업이 있어도 최신이 오래됐으면 실패다
+    stale_arc = tmp_path / "stale"
+    await _make_archive(stale_arc, now=NOW - timedelta(days=2))
+    stale = _run_prep(tmp_path, _prep_env(stale_arc), "--free-plan-now", NOW_ISO)
+    assert stale.returncode == 2 and "48.0시간 전" in stale.stdout and "최신 백업" in stale.stdout
+    assert not (stale_arc / "free-plan-checklist.md").exists()
+    # 같은 폴더에 새 스냅샷(증분 run)을 더하면 최신 기준으로 통과한다(과거 run 은 집계하지 않음)
+    await _make_archive(stale_arc, now=NOW)
+    fresh = _run_prep(tmp_path, _prep_env(stale_arc), "--free-plan-now", NOW_ISO)
+    assert fresh.returncode == 0, fresh.stdout[-800:]
+    # ⑥ 최신이 불완전(무료 플랜 경계 앞 구간 누락 -> complete=false)하면 2
+    inc_arc = tmp_path / "inc"
+    await _make_archive(inc_arc, now=NOW)
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=inc_arc, team="T", now=NOW + timedelta(hours=1),
+                         oldest="1733000000.0", free_plan=True)
+    inc = _run_prep(tmp_path, _prep_env(inc_arc), "--free-plan-now", NOW_ISO)
+    assert inc.returncode == 2 and "수집 미완료" in inc.stdout
+    assert not (inc_arc / "free-plan-checklist.md").exists()
+    # ⑦ 아카이브 폴더가 없으면 안내하고 종료
+    missing = _run_prep(tmp_path, _prep_env(tmp_path / "nope"), "--free-plan-now", NOW_ISO)
     assert missing.returncode != 0 and "아카이브 폴더가 없습니다" in (missing.stdout + missing.stderr)
+
+
+async def test_free_plan_prep_dry_run_does_not_write_and_checklist_path_is_guarded(tmp_path):
+    arc = tmp_path / "arc"
+    await _make_archive(arc)
+    dry = _run_prep(tmp_path, _prep_env(arc), "--free-plan-now", NOW_ISO, "--dry-run")
+    assert dry.returncode == 0 and "점검표 저장:" not in dry.stdout
+    assert not (arc / "free-plan-checklist.md").exists()
+    # 점검표 저장 경로 검증 — 심볼릭 링크면 거부
+    report = archive.free_plan_report(NOW, transition=TRANSITION, channel_count=1, archived_channels=["CDEMO"],
+                                       app_count=3)
+    link = arc / archive.CHECKLIST_NAME
+    link.symlink_to(tmp_path / "elsewhere.md")
+    try:
+        raised = False
+        try:
+            archive.write_checklist(arc, report)
+        except ValueError:
+            raised = True
+        assert raised and not (tmp_path / "elsewhere.md").exists()
+    finally:
+        link.unlink(missing_ok=True)
+    # Git 저장소 루트(무시 안 된 경로)에는 쓰지 않는다
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    try:
+        archive.write_checklist(repo, report)
+        raise AssertionError("ensure_safe_out 가 거부해야 한다")
+    except ValueError:
+        pass
+
+
+def test_backup_status_reports_latest_per_channel_and_range(tmp_path):
+    import asyncio
+
+    arc = tmp_path / "arc"
+    asyncio.run(_make_archive(arc, now=NOW - timedelta(days=3)))
+    asyncio.run(_make_archive(arc, now=NOW - timedelta(hours=2)))
+    status = archive.backup_status(arc, now=NOW)
+    assert status["ok"] is True and set(status["channels"]) == {"CDEMO"}
+    info = status["channels"]["CDEMO"]
+    assert info["ok"] and info["age_hours"] == 2.0 and info["complete"] and info["verified"]
+    assert info["created_at"] == (NOW - timedelta(hours=2)).isoformat()
+    # 24시간 넘은 최신 백업은 실패
+    old = archive.backup_status(arc, now=NOW + timedelta(hours=30))
+    assert old["ok"] is False and any("시간 전" in p and "초과" in p for p in old["problems"])
+    # 무료 플랜 경계(90일) 이후에서 시작한 제한 조회는 조회 범위 실패로 남는다
+    boundary_ts = (datetime(2026, 10, 4, tzinfo=KST)).timestamp()
+    status2 = archive.backup_status(arc, now=NOW, boundary_ts=boundary_ts)
+    assert status2["ok"] is True          # 전체 조회(oldest 없음)라 경계를 덮는다
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert archive.backup_status(empty, now=NOW)["ok"] is False
 
 
 def _jarvis_flags() -> set:
@@ -133,14 +215,13 @@ def _ps1_balanced(text: str) -> bool:
 def test_scripts_and_deploy_reference_real_cli_flags_and_encodings():
     flags = _jarvis_flags()
     assert {"--archive", "--free-plan-prep", "--free-plan-checklist", "--dry-run", "--doctor", "--online",
-            "--check-deploy", "--pipeline-dry-run"} <= flags
+            "--check-deploy", "--pipeline-dry-run", "--free-plan-now"} <= flags
     pm2_flags = {"--name", "--cwd", "--interpreter", "--restart-delay"}      # register.ps1 의 pm2.cmd 플래그
     files = sorted(REPO.glob("deploy/*.ps1")) + sorted(REPO.glob("scripts/*.ps1")) + sorted(REPO.glob("deploy/*.sh"))
     assert len(files) >= 5
     for path in files:
         raw = path.read_bytes()
         text = raw.decode("utf-8-sig")
-        # 이 파일들이 부르는 jarvis 플래그는 실제 CLI 에 있어야 한다
         for line in text.splitlines():
             if "debate.jarvis" not in line:
                 continue
@@ -152,7 +233,6 @@ def test_scripts_and_deploy_reference_real_cli_flags_and_encodings():
                 assert raw.startswith(b"\xef\xbb\xbf"), f"{path.name}: 한글 ps1 은 UTF-8 BOM 필요"
             assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), f"{path.name}: CRLF 필요"
             assert _ps1_balanced(text), f"{path.name}: 괄호 불균형"
-    # 스크립트가 가리키는 파일이 실제로 있는지
     for rel in (".env.example", "deploy/check-env.py", "deploy/jarvis-cloud.yml", "deploy/preflight.ps1",
                 "deploy/setup-windows.ps1", "scripts/register.ps1", "scripts/free-plan-prep.ps1",
                 "Dockerfile", "docker-compose.yml", "src/debate/cli.py", "GO-LIVE.md"):
@@ -160,24 +240,28 @@ def test_scripts_and_deploy_reference_real_cli_flags_and_encodings():
     prep = (REPO / "scripts/free-plan-prep.ps1").read_text(encoding="utf-8-sig")
     assert "--archive" in prep and "--free-plan-prep" in prep and "SkipArchive" in prep
     assert "#Requires -Version 5.1" in prep
-    # start-remote.ps1 이 부르는 serve 서브커맨드가 실제 CLI 에 있다
     assert 'add_parser("serve"' in (REPO / "src/debate/cli.py").read_text(encoding="utf8")
-    # setup-windows.ps1 이 언급하는 파일·명령이 실제와 맞는지
     setup = (REPO / "deploy/setup-windows.ps1").read_text(encoding="utf-8-sig")
     assert ".env.example" in setup and "pytest" in setup and "register.ps1" in setup
-    assert "add_argument(\"--replay\"" in (REPO / "src/debate/jarvis.py").read_text(encoding="utf8")
 
 
-def test_go_live_checklist_has_three_stages_rollback_and_defaults_off():
+def test_go_live_checklist_has_three_stages_execution_scope_and_safe_rollback():
     text = (REPO / "GO-LIVE.md").read_text(encoding="utf8")
     for needle in ("1단계", "2단계", "3단계", "DIGEST_BRIEFING=1", "PROACTIVE=1", "WEEKLY_BRIEF=1",
-                   "롤백", "Set-Content .env", "ALLOW_PAID_API=0", "--check-deploy", "--pipeline-dry-run",
-                   "--free-plan-prep", "SLACK_FREE_PLAN=1"):
+                   "롤백", "ALLOW_PAID_API=0", "--check-deploy", "--pipeline-dry-run", "--free-plan-prep",
+                   "SLACK_FREE_PLAN=1", "읽기 전용이 아닙니다", "QUIET_START", "QUIET_AUTO",
+                   "[Text.Encoding]::UTF8", "UTF8Encoding", "[IO.File]::Replace"):
         assert needle in text, needle
-    # 순서: 1단계(출근 브리핑) → 2단계(능동) → 3단계(주간) 가 문서에 차례대로 나온다
+    # --once 의 실제 실행 범위(게시·원장 쓰기)와 운영자 승인 조건이 적혀 있다
+    assert "원장" in text and "승인" in text
+    assert "## 1단계" in text and "## 2단계" in text and "## 3단계" in text
     assert text.index("## 1단계") < text.index("## 2단계") < text.index("## 3단계") < text.index("## 롤백")
-    # .env.example 기본값은 모두 OFF
+    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 재시작
+    rb = text[text.index("## 롤백"):]
+    assert rb.index("Stop-ScheduledTask") < rb.index("WriteAllText") < rb.index("[IO.File]::Replace") \
+        < rb.index("Start-ScheduledTask")
+    assert "Set-Content .env" not in rb and "Get-Content .env" not in rb      # 인코딩 깨질 수 있는 방식 금지
     env = (REPO / ".env.example").read_text(encoding="utf8")
-    for line in ("DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0"):
+    for line in ("DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0",
+                 "QUIET_AUTO=0", "QUIET_START=", "QUIET_END="):
         assert line in env, line
-    assert "CALENDAR_WINDOW_HOURS" in (REPO / ".env.example").read_text(encoding="utf8") or True
