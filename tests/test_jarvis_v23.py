@@ -1162,3 +1162,102 @@ def test_recovery_count_follows_final_integrated_snapshot(tmp_path):
     assert collected["dropped_sources"] == ["환율 B"] and collected["failed_sources"] == ["환율 B"]
     assert collected["partial_info"] == {"sources": ["환율 B"], "fallback_items": 0, "dropped_sources": ["환율 B"]}
     assert any("빠졌습니다" in w for w in collected["warnings"])
+
+
+def test_broken_registry_blocks_fingerprinted_snapshot_but_not_plain_v20_snapshot(tmp_path):
+    a_v1 = {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+            "rate_field": "rate", "time_field": "updated_at"}
+    reg1 = _write_yaml(tmp_path / "r.yaml", _registry([a_v1]))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}))
+    assert signals_live.refresh_before_brief(reg1, out, now=NOW, env=ENV0, fixture_dir=fx1)["written"] is True
+    before = (out / "signals.json").read_bytes()
+    # 레지스트리가 비거나 손상 → 확인 불가 → 지문 있는 옛 스냅샷은 쓰지 않는다(파일 보존)
+    empty_reg = _write_yaml(tmp_path / "empty.yaml", {"schema": 1, "allowed_domains": ["example.com"], "adapters": []})
+    broken_reg = tmp_path / "broken.yaml"
+    broken_reg.write_text("schema: [not: valid", encoding="utf8")
+    for bad in (empty_reg, broken_reg, tmp_path / "missing.yaml"):
+        res = signals_live.refresh_before_brief(bad, out, now=NOW + timedelta(minutes=1), env=ENV0,
+                                                 fixture_dir=tmp_path / "empty")
+        assert res["status"] == "registry_error" and res["written"] is False
+        assert res["existing_used"] is False and res["usable"] == 0 and res["ok"] is False
+        assert any("레지스트리" in n and ("확인할 수 없어" in n or "오류" in n) for n in res["notices"])
+        assert (out / "signals.json").read_bytes() == before
+        b = signals_live.briefing_signals(res, out_dir=out, now=NOW + timedelta(minutes=1), env=ENV0,
+                                           check_registry=True)
+        assert b["signals"] is None and b["usable"] == 0
+    # 어댑터 지문이 없는 v20 collect_live 스냅샷은 레지스트리와 무관 — 깨진 레지스트리여도 기존처럼 사용
+    out2 = tmp_path / "snap2"
+    plain = signals.build_snapshot([("x", [_fx_item(1332.78, NOW - timedelta(minutes=5), source="옛 피드")])],
+                                   now=NOW, env=ENV0)
+    signals.write_snapshot(plain, out2)
+    res2 = signals_live.refresh_before_brief(broken_reg, out2, now=NOW + timedelta(minutes=1), env=ENV0,
+                                              fixture_dir=tmp_path / "empty")
+    assert res2["existing_used"] is True and res2["usable"] == 1
+
+
+def test_recovery_attributed_by_adapter_id_not_source_name(tmp_path):
+    # 출처 3곳: A 새 값, B(복구) 는 중간값, C 새 값 → B 는 spread 에 포함되지만 min/max_source 가 아니다
+    adapters = [
+        {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-b", "template": "fx_json", "url": FX_B_URL, "source": "환율 B", "pair": "USD/KRW",
+         "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-c", "template": "fx_json", "url": "https://fx.example.com/c.json", "source": "환율 C",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1330.00, "updated_at": _iso(NOW - timedelta(minutes=45))}))
+    (fx1 / "fx-b.json").write_text(json.dumps({"rate": 1334.00, "updated_at": _iso(NOW - timedelta(minutes=40))}))
+    (fx1 / "fx-c.json").write_text(json.dumps({"rate": 1340.00, "updated_at": _iso(NOW - timedelta(minutes=35))}))
+    assert signals_live.refresh_before_brief(registry_path, out, now=NOW - timedelta(minutes=30), env=ENV0,
+                                              fixture_dir=fx1)["written"] is True
+    fx2 = tmp_path / "fx2"
+    fx2.mkdir()
+    later = NOW
+    (fx2 / "fx-a.json").write_text(json.dumps({"rate": 1331.00, "updated_at": _iso(later - timedelta(minutes=10))}))
+    (fx2 / "fx-c.json").write_text(json.dumps({"rate": 1341.00, "updated_at": _iso(later)}))
+    res = signals_live.refresh_before_brief(registry_path, out, now=later, env=ENV0, fixture_dir=fx2)
+    assert res["written"] is True and res["partial"] is True
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    rec = saved["signals"][0]
+    assert rec["spread"]["sources"] == 3 and rec["spread"]["min"] == 1331.00 and rec["spread"]["max"] == 1341.00
+    assert rec["spread"]["min_source"] == "환율 A" and rec["spread"]["max_source"] == "환율 C"
+    assert saved["partial"] == {"sources": ["환율 B"], "fallback_items": 1, "dropped_sources": []}
+    # 같은 출처 이름을 쓰는 다른 어댑터: 복구된 어댑터가 아닌 쪽의 이름만 같다고 복구 성공으로 세지 않는다
+    shared = [
+        {"id": "news-a", "template": "json_feed", "url": "https://news.example.com/a.json", "source": "뉴스 피드"},
+        {"id": "news-b", "template": "json_feed", "url": "https://news.example.com/b.json", "source": "뉴스 피드"},
+    ]
+    reg_s = _write_yaml(tmp_path / "shared.yaml", _registry(shared))
+    out3 = tmp_path / "snap3"
+    feed = {"observed_at": _iso(NOW - timedelta(minutes=20)), "items": [
+        {"title": "수출통제 A 소식", "url": "https://news.example.com/1",
+         "published_at": _iso(NOW - timedelta(hours=1))}]}
+    n1 = tmp_path / "n1"
+    n1.mkdir()
+    (n1 / "news-a.json").write_text(json.dumps(feed), encoding="utf8")
+    (n1 / "news-b.json").write_text(json.dumps(feed), encoding="utf8")
+    assert signals_live.refresh_before_brief(reg_s, out3, now=NOW - timedelta(minutes=15), env=ENV0,
+                                              fixture_dir=n1)["written"] is True
+    n2 = tmp_path / "n2"
+    n2.mkdir()
+    feed2 = {"observed_at": _iso(later), "items": [
+        {"title": "수출통제 B 신규", "url": "https://news.example.com/2",
+         "published_at": _iso(later - timedelta(hours=1))}]}
+    (n2 / "news-a.json").write_text(json.dumps(feed2), encoding="utf8")   # news-b 실패(같은 출처 이름)
+    r3 = signals_live.collect_registry(signals_live.load_registry(reg_s), out_dir=out3, now=later, env=ENV0,
+                                       fixture_dir=n2)
+    assert r3["written"] is True
+    saved3 = json.loads((out3 / "signals.json").read_text(encoding="utf8"))
+    # 복구된 news-b 의 항목(1번 기사)이 최종 스냅샷에 살아 있으면 복구 1, 없으면 dropped
+    has_b_item = any("수출통제 A" in (r.get("title") or "") for r in saved3["signals"])
+    if has_b_item:
+        assert saved3["partial"]["fallback_items"] == 1 and saved3["partial"]["dropped_sources"] == []
+    else:
+        assert saved3["partial"]["fallback_items"] == 0 and saved3["partial"]["dropped_sources"] == ["뉴스 피드"]

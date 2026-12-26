@@ -487,22 +487,11 @@ def _item_passes_pii(item: dict, denylist) -> bool:
     return not pii_guard.scan_text(blob, denylist=denylist, source="signal-fallback")
 
 
-def _attribute_recovery(records, fallback_sources) -> tuple[set, dict]:
-    """최종 스냅샷에서 실제로 살아남은 복구(source 이름 또는 spread.min/max_source 로 등장)를 센다."""
-    wanted = set(fallback_sources)
-    counts: dict[str, int] = {}
-    for rec in records:
-        hit: set[str] = set()
-        if rec.get("source") in wanted:
-            hit.add(rec["source"])
-        spread = rec.get("spread")
-        if isinstance(spread, dict):
-            for key in ("min_source", "max_source"):
-                if spread.get(key) in wanted:
-                    hit.add(spread[key])
-        for name in hit:
-            counts[name] = counts.get(name, 0) + 1
-    return set(counts), counts
+def _record_fp(rec: dict) -> str:
+    """통합 참여 비교용 레코드 지문 — 값·시각·출처·스프레드(출처 수·범위 포함)까지."""
+    return json.dumps([rec.get("category"), rec.get("id") or rec.get("dedupe_key"), rec.get("value"),
+                       rec.get("observed_at"), rec.get("source"), rec.get("title"), rec.get("spread")],
+                      ensure_ascii=False, sort_keys=True, default=str)
 
 
 def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | None = None, env=None,
@@ -678,12 +667,12 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
     #   원본 항목으로 되돌려 다시 비교한다. 지문이 다르거나(설정 변경) 현재 신선도 검증을 못 넘으면 복구하지 않고
     #   dropped_sources 로 "복구 불가"를 명시한다.
     failed_sources: set[str] = set()
-    recovered_sources: set[str] = set()
+    primary_payloads = list(payloads)
+    fallbacks: list[tuple[dict, list]] = []        # (어댑터, 항목) — 최종 통합 참여를 어댑터 ID 로 판정한다
     for adapter, st in zip(registry["adapters"], statuses):
         if st["ok"]:
             continue
-        source = adapter["source"]
-        failed_sources.add(source)
+        failed_sources.add(adapter["source"])
         cached = cache["adapters"].get(adapter["id"])
         if not (isinstance(cached, dict) and cached.get("url") == adapter["url"]
                 and cached.get("fingerprint") == adapter_fingerprint(adapter)):
@@ -692,19 +681,28 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
         if not chosen:
             continue
         try:
-            probe_fb = signals.collect_payloads([(source, chosen)], now=now, env=env)
+            probe_fb = signals.collect_payloads([(adapter["source"], chosen)], now=now, env=env)
         except signals.SignalError:
             probe_fb = None
         if probe_fb is None or not probe_fb["signals"]:
-            continue                                   # 오래된 캐시는 복구 건수에 넣지 않는다
-        payloads.append((source, chosen))
-        recovered_sources.add(source)                  # 후보 — 최종 통합 결과에서 살아남은 것만 아래에서 확정
+            continue                                   # 오래된 캐시는 복구 후보에도 넣지 않는다
+        fallbacks.append((adapter, chosen))
+        payloads.append((adapter["source"], chosen))
     snapshot = signals.collect_payloads(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
     clean = {k: v for k, v in snapshot.items() if not k.startswith("_")}
-    # v23 리뷰 — 복구 건수는 **최종 통합 결과** 기준: 개별 검증을 통과했어도 최종 스냅샷에서 모순 등으로
-    #   격리됐으면 복구된 레코드(source 또는 spread 의 min/max_source 로 등장)만 센다.
-    recovered_sources, recovery_counts = _attribute_recovery(clean.get("signals") or [], recovered_sources)
-    fallback_items = sum(recovery_counts.values())
+    # v23 리뷰 — 복구 여부·건수는 **어댑터 ID 와 최종 통합 결과**로 확정한다:
+    #   이 어댑터의 직전 항목을 빼고 최종 통합을 다시 하면 결과가 줄어드는(새 레코드·바뀐 레코드가 생기는)
+    #   경우에만 복구로 본다. 개별 검증을 통과했어도 최종에서 모순 격리로 사라지면 복구 0·dropped.
+    final_fp = {_record_fp(r) for r in clean.get("signals") or []}
+    primary_fp = {_record_fp(r) for r in signals.collect_payloads(primary_payloads, now=now, env=env,
+                                                                   previous=previous, fetch_log=fetch_log)["signals"]}
+    recovered_sources: set[str] = set()
+    for idx, (adapter, _items) in enumerate(fallbacks):
+        without = list(primary_payloads) + [(a["source"], its) for j, (a, its) in enumerate(fallbacks) if j != idx]
+        wo = signals.collect_payloads(without, now=now, env=env, previous=previous, fetch_log=fetch_log)
+        if final_fp - {_record_fp(r) for r in wo["signals"]}:
+            recovered_sources.add(adapter["source"])
+    fallback_items = len(final_fp - primary_fp)
     clean["adapters"] = {a["id"]: adapter_fingerprint(a) for a in registry["adapters"]}
     warnings = list(snapshot.get("_warnings") or [])
     failed_list = sorted(failed_sources)
@@ -740,18 +738,21 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
 
 
 # ── 브리핑 직전 재수집 훅 ─────────────────────────────────────────────────────
-def config_mismatch(snapshot, registry) -> str | None:
+def config_mismatch(snapshot, registry, *, registry_ok: bool = True) -> str | None:
     """v23 — 스냅샷의 어댑터 설정 지문이 현재 레지스트리와 다르면 사유(한국어). 같거나 레지스트리 스냅샷이 아니면 None.
 
     레지스트리 스냅샷(`adapters` 기록 있음)은 어댑터 URL·허용 도메인·파싱 설정이 하나라도 바뀌면
-    기존 파일을 보존하되 브리핑·능동 알림에 쓰지 않는다.
+    기존 파일을 보존하되 브리핑·능동 알림에 쓰지 않는다. 레지스트리 자체를 읽지 못해도(없음·손상) 확인 불가로 차단한다.
     """
     if not isinstance(snapshot, dict) or "adapters" not in snapshot:
         return None
+    if not registry_ok or not isinstance(registry, dict):
+        return ("시그널 어댑터 레지스트리를 확인할 수 없어 기존 스냅샷을 쓰지 않습니다 — "
+                "레지스트리를 고친 뒤 다시 수집이 필요해요")
     recorded = snapshot.get("adapters")
     if not isinstance(recorded, dict):
         return "시그널 스냅샷의 어댑터 기록이 손상되었습니다 — 다시 수집이 필요해요"
-    current = {a["id"]: adapter_fingerprint(a) for a in (registry or {}).get("adapters") or []}
+    current = {a["id"]: adapter_fingerprint(a) for a in registry.get("adapters") or []}
     if recorded == current:
         return None
     changed = sorted(k for k in set(recorded) | set(current) if recorded.get(k) != current.get(k))
@@ -759,7 +760,7 @@ def config_mismatch(snapshot, registry) -> str | None:
             f"(변경: {', '.join(changed[:5])})")
 
 
-def _existing_view(out_dir: Path, now: datetime, env, registry=None) -> dict:
+def _existing_view(out_dir: Path, now: datetime, env, registry=None, *, check_registry: bool = False) -> dict:
     """기존 signals.json 의 브리핑 사용 가능 여부(없음·손상·설정 불일치·오래됨·신선을 구분)."""
     path = out_dir / "signals.json"
     view = {"exists": path.is_file() and not path.is_symlink(), "valid": False, "usable": 0, "stale": 0,
@@ -769,7 +770,7 @@ def _existing_view(out_dir: Path, now: datetime, env, registry=None) -> dict:
     try:
         data = signals.read_snapshot(path)
         summary = signals.validate_signals(data, now=now, env=env)
-        mismatch = config_mismatch(data, registry) if registry is not None else None
+        mismatch = (config_mismatch(data, registry, registry_ok=registry is not None) if check_registry else None)
         if mismatch:
             view["error"] = "config_mismatch"
             view["mismatch"] = mismatch
@@ -863,8 +864,10 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
 
     if dry_run:
         # 드라이런은 아무것도 저장하지 않았다 — 기존 파일 상태만 정직하게 덧붙인다.
-        view = _existing_view(out_dir, now, env, registry=registry)
-        if view["valid"] and view["usable"] > 0:
+        view = _existing_view(out_dir, now, env, registry=registry, check_registry=True)
+        if view.get("mismatch"):
+            notices.append(f"{view['mismatch']} — 기존 파일은 보존하고 쓰지 않습니다")
+        elif view["valid"] and view["usable"] > 0:
             notices.append(f"기존 운영 스냅샷은 그대로입니다 — 신선 {view['usable']}건 (변경 0)")
         elif view["exists"]:
             notices.append("기존 운영 스냅샷은 그대로입니다 (검증 실패 또는 오래됨 — 변경 0)")
@@ -873,7 +876,7 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
         if check_briefing:
             result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env)
         return result
-    view = _existing_view(out_dir, now, env, registry=registry)
+    view = _existing_view(out_dir, now, env, registry=registry, check_registry=True)
     if result["written"]:
         try:
             result["usable"] = len(signals.usable_signals(result["snapshot"], now=now, env=env))
@@ -896,17 +899,20 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
     else:
         notices.append("시그널 미수집 — 스냅샷이 없어 브리핑에서 시그널 절을 비웁니다")
     if check_briefing:
-        result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env, registry=registry)
+        result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env, registry=registry,
+                                               check_registry=True)
     return result
 
 
-def briefing_signals(refresh: dict, *, out_dir: Path | str, now: datetime, env, registry=None) -> dict:
+def briefing_signals(refresh: dict, *, out_dir: Path | str, now: datetime, env, registry=None,
+                     check_registry: bool = False) -> dict:
     """refresh_before_brief 결과 → 브리핑(build_digest/build_weekly)에 넘길 (signals, signals_error, notice).
 
     신선한 스냅샷이 있으면 그것을, 없으면 None + 솔직한 안내 문구를 돌려준다(숫자를 지어내지 않는다).
     """
     env = dict(os.environ) if env is None else dict(env)
-    view = _existing_view(Path(out_dir), now, env, registry=registry)
+    view = _existing_view(Path(out_dir), now, env, registry=registry,
+                          check_registry=check_registry or registry is not None)
     if view.get("mismatch"):
         return {"signals": None, "signals_error": view["mismatch"], "notice": None, "usable": 0}
     if view["valid"] and view["usable"] > 0:
