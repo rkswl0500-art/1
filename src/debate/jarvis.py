@@ -2097,6 +2097,17 @@ def memory_cli(args):
         raise SystemExit(code)
 
 
+def replay_v30_cli(args):
+    """v30 24시간 자비스 생애주기 리플레이 — pre_day→chat→기억→제안→on_shift/night_quiet→post_shift (외부 요청 0 · 유료 0)."""
+    from . import replay_v30
+
+    report = replay_v30.run_replay_v30(Path(args.out) if args.out else None)
+    print(replay_v30.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def replay_v26_cli(args):
     """v26 귀가 즉시 퀵스타트 통합 스트레스 리플레이 — 스프레드·재수집 폴백·archive-all·카드 갱신·env 점검(외부 요청 0 · 유료 0)."""
     from . import replay_v26
@@ -2738,7 +2749,8 @@ _OTHER_ACTION_FLAGS = (
     ("rollback_switches", "--rollback-switches"), ("archive_all", "--archive-all"), ("archive", "--archive"),
     ("doctor", "--doctor"), ("replay", "--replay"), ("replay_v10", "--replay-v10"),
     ("replay_v11", "--replay-v11"), ("replay_week", "--replay-week"), ("replay_v22", "--replay-v22"),
-    ("replay_v26", "--replay-v26"), ("situational_brief", "--situational-brief"), ("once", "--once"),
+    ("replay_v26", "--replay-v26"), ("replay_v30", "--replay-v30"),
+    ("situational_brief", "--situational-brief"), ("once", "--once"),
 )
 
 
@@ -2816,6 +2828,8 @@ def main():
                         help="--chat 대화 문맥 저장(state/chat_sessions/<ID>.json · 0600)")
     parser.add_argument("--chat-now", default=None, metavar="ISO", help="--chat 기준 시각")
     parser.add_argument("--chat-json", action="store_true", help="--chat 결과를 JSON 으로 출력")
+    parser.add_argument("--replay-v30", action="store_true",
+                        help="v30 24시간 자비스 생애주기 리플레이 — 브리핑·자연어·기억·제안·모드 배치 (외부 요청 0 · 유료 0)")
     parser.add_argument("--situational-brief", action="store_true",
                         help="v29 상황 인지 브리핑 — 지금 생활 모드에 맞게 알림을 골라 보여 줌(읽기 전용 · 외부 호출 0)")
     parser.add_argument("--now", default=None, metavar="ISO", help="--situational-brief 기준 시각")
@@ -3130,6 +3144,8 @@ def main():
         replay_v22_cli(args)
     elif args.replay_v26:
         replay_v26_cli(args)
+    elif args.replay_v30:
+        replay_v30_cli(args)
     else:
         asyncio.run(run(args))
 
