@@ -119,6 +119,55 @@ def test_state_budget_source_uses_env_limits(tmp_path):
     assert empty.snapshot() is None
 
 
+def test_state_budget_incomplete_is_error_not_silently_normalized(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "budget.json"
+    # 날짜만 있는 파일 — 사용량 0·한도 100,000·정상으로 지어내면 안 된다
+    path.write_text(json.dumps({"day": "2026-12-28"}), encoding="utf8")
+    with pytest.raises(SnapshotError):
+        connectors.StateBudgetSource(path, {"DAILY_TOKENS": "500"}, now=NOW).snapshot()
+    cs = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env={"DAILY_TOKENS": "500"}, state_dir=state)
+    info = {i["name"]: i for i in cs.status()}["budget"]
+    assert info["ok"] is False and "tokens" in info["error"] and cs.budget.snapshot() is None
+    # paused 는 bool 만 · 한도는 파일 또는 env 에 있어야 한다(기본값 100,000 을 지어내지 않음)
+    path.write_text(json.dumps({"day": "2026-12-28", "tokens": 5, "usd": "0", "paused": "false"}), encoding="utf8")
+    with pytest.raises(SnapshotError):
+        connectors.StateBudgetSource(path, {"DAILY_TOKENS": "500"}, now=NOW).snapshot()
+    path.write_text(json.dumps({"day": "2026-12-28", "tokens": 5, "usd": "0", "paused": False}), encoding="utf8")
+    with pytest.raises(SnapshotError):
+        connectors.StateBudgetSource(path, {}, now=NOW).snapshot()
+    assert connectors.StateBudgetSource(path, {"DAILY_TOKENS": "500", "DAILY_USD": "1"},
+                                        now=NOW).snapshot()["limit_tokens"] == 500
+
+
+def test_connectorset_is_consistent_snapshot_until_refresh(tmp_path):
+    _write_snapshots(tmp_path)
+    cs = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env={})
+    before_rows = cs.calendar.events(NOW, NOW + timedelta(days=3))
+    before_info = {i["name"]: i for i in cs.status()}["calendar"]["as_of"]
+    # 파일을 모자-바꿔치기해도 이미 읽은 ConnectorSet 의 데이터·출처는 엇갈리지 않는다
+    new_rows = [_row("오피스", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 1)]
+    (tmp_path / "calendar.json").write_text(json.dumps(new_rows, ensure_ascii=False), encoding="utf8")
+    assert cs.calendar.events(NOW, NOW + timedelta(days=3)) == before_rows
+    assert {i["name"]: i for i in cs.status()}["calendar"]["as_of"] == before_info
+    # refresh 는 데이터와 출처를 함께 다시 읽는다
+    fresh = cs.refresh(NOW)
+    assert [r["summary"] for r in fresh.calendar.events(NOW, NOW + timedelta(days=3))] == ["오피스"]
+    assert "일정 1건" in {i["name"]: i for i in fresh.status()}["calendar"]["detail"]
+
+
+def test_calendar_events_filter_uses_normalized_shift_time(tmp_path):
+    # 나이트를 08:00~09:00 으로 잘못 적어 둔 달력 → 정규화는 20:00~21:00
+    night = _row("나이트", datetime(2026, 12, 27, 8, 0, tzinfo=KST), 1)
+    (tmp_path / "calendar.json").write_text(json.dumps([night], ensure_ascii=False), encoding="utf8")
+    src = connectors.FileCalendarSource(tmp_path / "calendar.json", now=NOW)
+    assert [r["summary"] for r in src.events(
+        datetime(2026, 12, 27, 20, 30, tzinfo=KST), datetime(2026, 12, 27, 21, 30, tzinfo=KST))] == ["나이트"]
+    assert src.events(datetime(2026, 12, 27, 10, 0, tzinfo=KST),
+                      datetime(2026, 12, 27, 11, 0, tzinfo=KST)) == []
+
+
 def test_ledger_json_and_csv_are_read_only_rows(tmp_path):
     (tmp_path / "ledger.csv").write_text("id,task,status\nA-1,예시 업무,예정\nA-2,둘째 업무,완료\n", encoding="utf8")
     cs = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env={})
@@ -243,6 +292,16 @@ def test_fatigue_weekly_requires_seven_days_and_counts_union():
     assert not any(h["kind"].startswith("weekly") for h in fl["hints"])
     # 데이터 없음
     assert shifts.fatigue([], NOW)["available"] is False
+    # 미래 일정 두 개가 8일 떨어져 있어도 '7일치 데이터 있음'이 아니다
+    future_only = [_row("데이", datetime(2027, 1, 4, 8, 0, tzinfo=KST), 12),
+                   _row("데이", datetime(2027, 1, 12, 8, 0, tzinfo=KST), 12)]
+    ff = shifts.fatigue(future_only, NOW)
+    assert ff["weekly_ready"] is False and ff["weekly_hours"] is None and "7일치 근무 데이터 부족" in ff["weekly_note"]
+    # 조회 범위(coverage)가 지난 7일을 덮으면 근무가 없어도 0시간이 정답이다
+    cov = shifts.fatigue(future_only, NOW, coverage=(NOW - timedelta(days=8), NOW))
+    assert cov["weekly_ready"] is True and cov["weekly_hours"] == 0.0
+    cov_short = shifts.fatigue(future_only, NOW, coverage=(NOW - timedelta(days=2), NOW))
+    assert cov_short["weekly_ready"] is False and cov_short["weekly_hours"] is None
 
 
 def test_fatigue_consecutive_and_short_rest_hints():
@@ -295,12 +354,37 @@ def test_cli_connectors_and_shift_plan(tmp_path):
     assert "권장 시간대이며 실제 수면 기록이 아님" in plan.stdout and "외부 호출 0회" in plan.stdout
 
 
-def test_cli_shift_plan_sample_is_labeled_as_fake(tmp_path):
-    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--shift-now",
-                           "2026-12-28T07:00:00+09:00"], cwd=tmp_path, capture_output=True, text=True,
-                          encoding="utf8", timeout=120)
-    assert proc.returncode == 0, proc.stderr[-500:]
-    assert "샘플로 계산" in proc.stdout and "가짜 데이터" in proc.stdout
+def test_cli_shift_plan_distinguishes_none_broken_and_mock(tmp_path):
+    now = "2026-12-28T07:00:00+09:00"
+    # 데이터 없음 → 샘플로 대신하지 않고 '계산할 수 없음', 종료 코드 0
+    none = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--shift-now", now],
+                          cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=120)
+    assert none.returncode == 0, none.stderr[-500:]
+    assert "캘린더 데이터 없음" in none.stdout and "다음 근무" not in none.stdout
+    # 손상된 캘린더 → 종료 코드 2
+    snap = tmp_path / "snaps"
+    snap.mkdir()
+    (snap / "calendar.json").write_text(json.dumps([{"summary": "데이", "start": {}, "end": {}}]), encoding="utf8")
+    broken = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--connectors-dir", str(snap),
+                             "--shift-now", now], cwd=tmp_path, capture_output=True, text=True, encoding="utf8",
+                            timeout=120)
+    assert broken.returncode == 2 and "손상" in broken.stderr
+    # 정상 빈 일정([]) → 데이터 있음으로 계산(다음 근무 없음)
+    (snap / "calendar.json").write_text("[]", encoding="utf8")
+    empty = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--connectors-dir", str(snap),
+                            "--shift-now", now], cwd=tmp_path, capture_output=True, text=True, encoding="utf8",
+                           timeout=120)
+    assert empty.returncode == 0 and "다음 근무: 예정된 근무 없음" in empty.stdout
+    # --connectors-mock 명시 시에만 Mock 이며, 가짜라고 표시
+    mocked = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--connectors-mock",
+                             "--shift-now", now], cwd=tmp_path, capture_output=True, text=True, encoding="utf8",
+                            timeout=120)
+    assert mocked.returncode == 0 and "Mock 캘린더" in mocked.stdout and "가짜 데이터" in mocked.stdout
+    # --shift-calendar 파일이 없으면 종료 코드 2
+    missing = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--shift-calendar",
+                              str(tmp_path / "nope.json"), "--shift-now", now], cwd=tmp_path, capture_output=True,
+                             text=True, encoding="utf8", timeout=120)
+    assert missing.returncode == 2 and "캘린더 파일이 없습니다" in missing.stderr
 
 
 # ── 공개 예제 개인정보 정리 ────────────────────────────────────────────────────

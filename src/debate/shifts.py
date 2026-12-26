@@ -153,10 +153,13 @@ def quiet(now: datetime, shifts: list[dict], cfg: notify.QuietConfig | None = No
     return notify.evaluate(_kst(now), [(s["start"], s["end"], s["kind"]) for s in shifts], cfg)
 
 
-def fatigue(rows, now: datetime | None = None) -> dict:
+def fatigue(rows, now: datetime | None = None, *, coverage=None) -> dict:
     """연속 근무·최소 휴식·7일 근무시간 힌트.
 
-    - 7일 근무시간(`weekly_hours`)은 데이터가 7일 이상을 덮을 때만 숫자를 낸다(아니면 None + 이유).
+    - 7일 근무시간(`weekly_hours`)은 **조회 범위(coverage)가 지난 7일을 덮을 때**만 숫자를 낸다.
+      coverage 가 없으면 보수적으로: (a) 지난 7일 안에 끝난 근무가 있고 (b) 전체 근무 데이터가 7일 이상을
+      덮을 때만 계산한다 — 첫·마지막 일정 간격만으로는 판정하지 않는다(미래 일정 두 개가 8일 떨어져 있어도
+      '7일치 데이터 있음'이 되지 않는다). 부족하면 `weekly_hours=None` + 이유(`weekly_note`).
     - 겹치는 근무는 합집합으로 합쳐 한 번만 센다.
     - 데이터가 아예 없으면 `available=False`.
     """
@@ -172,17 +175,36 @@ def fatigue(rows, now: datetime | None = None) -> dict:
     if not shifts:
         info["weekly_note"] = "근무 데이터 없음 — 피로도 계산 불가"
         return info
-    first, last = shifts[0]["start"], max(s["end"] for s in shifts)
+    first, last = min(s["start"] for s in shifts), max(s["end"] for s in shifts)
     span_days = round((last - first).total_seconds() / 86400, 1)
     info["span_days"] = span_days
     window_start, window_end = now - timedelta(days=WEEK_DAYS), now + timedelta(days=WEEK_DAYS)
     near = [s for s in shifts if s["end"] > window_start and s["start"] < window_end]
     intervals = merge_intervals(shifts)
-    if span_days >= WEEK_DAYS:
+    if coverage is not None:
+        try:
+            cov_start, cov_end = coverage
+            covered = _kst(cov_start) <= now - timedelta(days=WEEK_DAYS) and _kst(cov_end) >= now
+        except (TypeError, ValueError):
+            covered = False
+        reason = "조회 범위가 지난 7일을 덮지 않아" if not covered else ""
+    else:
+        past_activity = any(now - timedelta(days=WEEK_DAYS) <= s["end"] <= now for s in shifts)
+        span_ok = (last - first) >= timedelta(days=WEEK_DAYS)
+        covered = past_activity and span_ok
+        if not past_activity and not span_ok:
+            reason = f"7일치 근무 데이터 부족({span_days}일 · 지난 7일 근무 없음)"
+        elif not past_activity:
+            reason = "7일치 근무 데이터 부족(지난 7일 안에 끝난 근무 없음)"
+        elif not span_ok:
+            reason = f"7일치 근무 데이터 부족({span_days}일)"
+        else:
+            reason = ""
+    if covered:
         info["weekly_hours"] = hours_in(intervals, now - timedelta(days=WEEK_DAYS), now)
         info["weekly_ready"] = True
     else:
-        info["weekly_note"] = f"7일치 근무 데이터 부족({span_days}일) — 주간 근무시간 계산 불가"
+        info["weekly_note"] = f"{reason} — 주간 근무시간 계산 불가"
     # 연속 근무(앞 근무 종료와 다음 근무 시작 간격 < 24시간이면 같은 묶음) — 가장 긴 묶음
     longest = 0
     run = 0
@@ -227,7 +249,7 @@ def week_shifts(shifts: list[dict], now: datetime, days: int = WEEK_DAYS) -> lis
 
 
 def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_MINUTES,
-         horizon_hours: int = HORIZON_HOURS) -> dict:
+         horizon_hours: int = HORIZON_HOURS, coverage=None) -> dict:
     """캘린더 행 → 출퇴근·수면·준비 창·조용한 시간·피로도 한 묶음. rows 가 None 이면 provided=False."""
     now = _kst(now)
     empty = {"provided": False, "now": now, "lead_minutes": lead_minutes, "current": None, "next": None,
@@ -252,7 +274,7 @@ def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_
     prep = prep_window(shifts, now, lead_minutes)
     sleep = sleep_window(shifts, now)
     q = quiet(now, shifts)
-    fat = fatigue(rows, now)
+    fat = fatigue(rows, now, coverage=coverage)
     warnings = [f"{s['kind']} 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 출근 {s['start']:%m/%d %H:%M} KST 로 보정"
                 for s in upcoming if s["corrected"]]
     return {

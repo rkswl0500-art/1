@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from . import daily_digest, snapshots
+from . import briefing, daily_digest, snapshots
 from .watchers.calendar import KST
 
 CALENDAR = "calendar"
@@ -111,24 +111,33 @@ class EmptyBudgetSource:
 
 # ── 파일 기반 (읽기 전용) ────────────────────────────────────────────────────
 class FileCalendarSource:
-    """calendar.json — v12 `snapshots.validate_calendar` 를 통과한 스냅샷만 읽는다."""
+    """calendar.json — v12 `snapshots.validate_calendar` 를 통과한 스냅샷만 읽는다.
+
+    첫 읽기에 검증·고정(캐시)한다 — 한 평가 안에서 데이터와 출처 메타데이터가 엇갈리지 않도록,
+    파일이 바뀌었으면 `ConnectorSet.refresh()` 로 둘을 함께 다시 읽는다.
+    조회 필터는 **정규화된 근무 구간**(나이트 08:00 로깅 → 20:00~익일 08:00)을 기준으로 한다.
+    """
 
     def __init__(self, path: Path | str, *, now: datetime | None = None):
         self.path = Path(path)
         self.now = now
+        self._rows: list[dict] | None = None
+
+    def _load(self) -> list[dict]:
+        if self._rows is None:
+            data = _read_json(self.path, self.path.name)
+            snapshots.validate_calendar(data, now=self.now)
+            self._rows = data
+        return self._rows
 
     def rows(self) -> list[dict]:
-        data = _read_json(self.path, self.path.name)
-        snapshots.validate_calendar(data, now=self.now)
-        return data
+        return [dict(r) for r in self._load()]
 
     def events(self, start: datetime, end: datetime) -> list[dict]:
         start = _now(start)
         end = _now(end)
         out = []
-        for row in self.rows():
-            a = snapshots._bound_dt(row["start"], "start")
-            b = snapshots._bound_dt(row["end"], "end")
+        for a, b, _title, _shift, row in briefing.schedule(self._load()):
             if b <= start or a >= end:
                 continue
             out.append(dict(row))
@@ -136,96 +145,127 @@ class FileCalendarSource:
 
 
 class FileCardsSource:
-    """cards.json — v12 `snapshots.validate_cards` 를 통과한 스냅샷만 읽는다."""
+    """cards.json — v12 `snapshots.validate_cards` 를 통과한 스냅샷만 읽는다(첫 읽기 고정)."""
 
     def __init__(self, path: Path | str, *, now: datetime | None = None):
         self.path = Path(path)
         self.now = now
+        self._data: dict | None = None
 
     def snapshot(self) -> dict | None:
-        data = _read_json(self.path, self.path.name)
-        snapshots.validate_cards(data, now=self.now)
-        return data
+        if self._data is None:
+            data = _read_json(self.path, self.path.name)
+            snapshots.validate_cards(data, now=self.now)
+            self._data = data
+        return json.loads(json.dumps(self._data))
 
 
 class FileBudgetSource:
-    """budget.json — v12 `snapshots.validate_budget` 를 통과한 스냅샷만 읽는다."""
+    """budget.json — v12 `snapshots.validate_budget` 를 통과한 스냅샷만 읽는다(첫 읽기 고정)."""
 
     def __init__(self, path: Path | str, *, now: datetime | None = None):
         self.path = Path(path)
         self.now = now
+        self._data: dict | None = None
 
     def snapshot(self) -> dict | None:
-        data = _read_json(self.path, self.path.name)
-        snapshots.validate_budget(data, now=self.now)
-        return data
+        if self._data is None:
+            data = _read_json(self.path, self.path.name)
+            snapshots.validate_budget(data, now=self.now)
+            self._data = data
+        return json.loads(json.dumps(self._data))
 
 
 class StateBudgetSource:
     """state/budget.json(데몬의 실시간 예산 상태) + 환경변수 한도 → budget 스냅샷 모양.
 
-    한도(`limit_tokens`·`limit_usd`)가 state 에 없으면 `.env` 의 DAILY_TOKENS / DAILY_USD 를 쓴다.
-    파일이 없으면 None(데이터 없음).
+    - 파일이 없으면 None(데이터 없음).
+    - **빠진 사용량·paused 를 임의 기본값(0 · False)으로 정상화하지 않는다** — `day`·`tokens`·`usd`·`paused` 가
+      모두 있어야 하고 paused 는 bool 이어야 한다.
+    - 한도(`limit_tokens`·`limit_usd`)는 파일 값이 우선, 없으면 `.env` 의 DAILY_TOKENS / DAILY_USD —
+      그마저 없으면 오류(100,000 같은 기본값을 지어내지 않는다).
     """
 
     def __init__(self, path: Path | str, env=None, *, now: datetime | None = None):
         self.path = Path(path)
         self.env = env or {}
         self.now = now
+        self._data: dict | None = None
 
     def snapshot(self) -> dict | None:
         if not self.path.is_file():
             return None
-        data = _read_json(self.path, self.path.name)
-        if not isinstance(data, dict):
-            raise snapshots.SnapshotError("budget: 객체가 필요합니다")
-        snap = {
-            "day": data.get("day"),
-            "tokens": data.get("tokens", 0),
-            "limit_tokens": data.get("limit_tokens") or int(self.env.get("DAILY_TOKENS") or 100000),
-            "usd": str(data.get("usd", "0")),
-            "limit_usd": str(data.get("limit_usd") or self.env.get("DAILY_USD") or "1"),
-            "paused": bool(data.get("paused", False)),
-        }
-        snapshots.validate_budget(snap, now=self.now)
-        return snap
+        if self._data is None:
+            data = _read_json(self.path, self.path.name)
+            if not isinstance(data, dict):
+                raise snapshots.SnapshotError("budget: 객체가 필요합니다")
+            for key in ("day", "tokens", "usd", "paused"):
+                if key not in data:
+                    raise snapshots.SnapshotError(
+                        f"budget.{key}: 필요합니다 — 빠진 값을 임의 기본값으로 채우지 않습니다")
+            if not isinstance(data["paused"], bool):
+                raise snapshots.SnapshotError("budget.paused: true/false 가 필요합니다")
+            limit_tokens = data.get("limit_tokens")
+            if limit_tokens is None:
+                raw = str(self.env.get("DAILY_TOKENS") or "").strip()
+                if not raw.isdigit():
+                    raise snapshots.SnapshotError("budget.limit_tokens: 파일에 없고 DAILY_TOKENS 도 설정되지 않았습니다")
+                limit_tokens = int(raw)
+            limit_usd = data.get("limit_usd")
+            if limit_usd is None:
+                raw = str(self.env.get("DAILY_USD") or "").strip()
+                if not raw:
+                    raise snapshots.SnapshotError("budget.limit_usd: 파일에 없고 DAILY_USD 도 설정되지 않았습니다")
+                limit_usd = raw
+            snap = {"day": data["day"], "tokens": data["tokens"], "limit_tokens": limit_tokens,
+                    "usd": str(data["usd"]), "limit_usd": str(limit_usd), "paused": data["paused"]}
+            snapshots.validate_budget(snap, now=self.now)
+            self._data = snap
+        return json.loads(json.dumps(self._data))
 
 
 class JsonLedgerSource:
-    """ledger.json — `[{...}]` 또는 `{"rows": [...]}` / `{"items": [...]}`."""
+    """ledger.json — `[{...}]` 또는 `{"rows": [...]}` / `{"items": [...]}`(첫 읽기 고정)."""
 
     def __init__(self, path: Path | str):
         self.path = Path(path)
+        self._rows: list[dict] | None = None
 
     def rows(self) -> list[dict]:
-        data = _read_json(self.path, self.path.name)
-        if isinstance(data, dict):
-            for key in ("rows", "items", "ledger"):
-                if isinstance(data.get(key), list):
-                    data = data[key]
-                    break
-        if not isinstance(data, list):
-            raise snapshots.SnapshotError("ledger: 목록(list)이 필요합니다")
-        out = []
-        for idx, row in enumerate(data):
-            if not isinstance(row, dict):
-                raise snapshots.SnapshotError(f"ledger[{idx}]: 객체가 필요합니다")
-            out.append(dict(row))
-        return out
+        if self._rows is None:
+            data = _read_json(self.path, self.path.name)
+            if isinstance(data, dict):
+                for key in ("rows", "items", "ledger"):
+                    if isinstance(data.get(key), list):
+                        data = data[key]
+                        break
+            if not isinstance(data, list):
+                raise snapshots.SnapshotError("ledger: 목록(list)이 필요합니다")
+            out = []
+            for idx, row in enumerate(data):
+                if not isinstance(row, dict):
+                    raise snapshots.SnapshotError(f"ledger[{idx}]: 객체가 필요합니다")
+                out.append(dict(row))
+            self._rows = out
+        return [dict(r) for r in self._rows]
 
 
 class CsvLedgerSource:
-    """ledger.csv — 첫 줄 헤더, DictReader 로 읽는다(UTF-8 BOM 허용)."""
+    """ledger.csv — 첫 줄 헤더, DictReader 로 읽는다(UTF-8 BOM 허용 · 첫 읽기 고정)."""
 
     def __init__(self, path: Path | str):
         self.path = Path(path)
+        self._rows: list[dict] | None = None
 
     def rows(self) -> list[dict]:
-        try:
-            with self.path.open("r", encoding="utf-8-sig", newline="") as handle:
-                return [dict(row) for row in csv.DictReader(handle)]
-        except OSError as exc:
-            raise snapshots.SnapshotError(f"{self.path.name}: 읽을 수 없습니다 ({type(exc).__name__})") from None
+        if self._rows is None:
+            try:
+                with self.path.open("r", encoding="utf-8-sig", newline="") as handle:
+                    self._rows = [dict(row) for row in csv.DictReader(handle)]
+            except OSError as exc:
+                raise snapshots.SnapshotError(
+                    f"{self.path.name}: 읽을 수 없습니다 ({type(exc).__name__})") from None
+        return [dict(r) for r in self._rows]
 
 
 # ── 결정론적 Mock (리플레이·드라이런 전용 — 명시적으로 허용할 때만) ───────────
@@ -242,9 +282,7 @@ class MockCalendarSource:
     def events(self, start: datetime, end: datetime) -> list[dict]:
         start, end = _now(start), _now(end)
         out = []
-        for row in self.rows():
-            a = snapshots._bound_dt(row["start"], "start")
-            b = snapshots._bound_dt(row["end"], "end")
+        for a, b, _title, _shift, row in briefing.schedule(self.rows()):
             if b <= start or a >= end:
                 continue
             out.append(dict(row))
@@ -320,6 +358,9 @@ class ConnectorSet:
     info: dict[str, ConnectorInfo] = field(default_factory=dict)
     now: datetime = field(default_factory=lambda: datetime.now(KST))
     allow_mock: bool = False
+    directory: Path | None = None
+    env_snapshot: dict = field(default_factory=dict)
+    state_dir: Path | None = None
 
     def status(self) -> list[dict]:
         return [self.info[name].as_dict() for name in ORDER if name in self.info]
@@ -329,6 +370,11 @@ class ConnectorSet:
 
     def uses_mock(self) -> bool:
         return any(item.source == "mock" for item in self.info.values())
+
+    def refresh(self, now: datetime | None = None) -> "ConnectorSet":
+        """파일이 바뀌었을 수 있을 때 데이터와 출처 메타데이터를 **함께** 다시 읽는다."""
+        return ConnectorSet.from_dir(self.directory, now=now or self.now, env=self.env_snapshot,
+                                     allow_mock=self.allow_mock, state_dir=self.state_dir)
 
     @classmethod
     def from_dir(cls, directory: Path | str | None = None, *, now: datetime | None = None, env=None,
@@ -469,7 +515,7 @@ class ConnectorSet:
             ledger = EmptyLedgerSource()
 
         return cls(calendar=calendar, ledger=ledger, cards=cards, budget=budget, info=info, now=now,
-                   allow_mock=allow_mock)
+                   allow_mock=allow_mock, directory=base, env_snapshot=dict(env), state_dir=state_path.parent if state_path else None)
 
 
 def load_connectors(directory: Path | str | None = None, *, root: Path | str | None = None, env=None,

@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta
 import os
+import sys
 import tempfile
 import httpx
 import time
@@ -1280,32 +1281,51 @@ def connectors_cli(args):
     return cs
 
 
+def _fail2(message):
+    """CLI 입력 오류 — stderr 에 이유를 쓰고 종료 코드 2로 끝낸다."""
+    print(message, file=sys.stderr)
+    raise SystemExit(2)
+
+
 def shift_plan_cli(args):
-    """--shift-plan: 3교대 출퇴근·수면 창·출근 준비 창·피로도 계산 (외부 호출 0)."""
+    """--shift-plan: 3교대 출퇴근·수면 창·출근 준비 창·피로도 계산 (외부 호출 0).
+
+    데이터 없음(none)·손상(ok=False)·정상 빈 일정·Mock 을 구분한다:
+      - 없음 → “캘린더 데이터 없음 — 계산할 수 없습니다”(샘플을 몰래 쓰지 않음)
+      - 손상 → stderr + 종료 코드 2
+      - Mock → `--connectors-mock`(또는 JARVIS_CONNECTORS_MOCK=1) 명시 시에만, 가짜라고 표시
+    """
     if (Path.cwd() / ".env").exists():
         load_dotenv(".env", encoding="utf-8-sig")
     now = _digest_now(args.shift_now)
     if not 1 <= args.shift_lead <= 1440:
-        raise SystemExit("--shift-lead: 1~1440 분 범위가 아닙니다")
-    sample = False
+        _fail2("--shift-lead: 1~1440 분 범위가 아닙니다")
+    source_label = "file"
     if args.shift_calendar:
+        path = Path(args.shift_calendar)
+        if not path.is_file():
+            _fail2(f"출퇴근 계획 입력 오류: 캘린더 파일이 없습니다 ({path})")
         try:
-            rows = daily_digest.load_json(args.shift_calendar)
+            rows = daily_digest.load_json(path)
         except daily_digest.DigestInputError as exc:
-            raise SystemExit(f"출퇴근 계획 입력 오류: {exc}") from exc
+            _fail2(f"출퇴근 계획 입력 오류: {exc}")
     else:
-        cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now)
-        if cs.info[connectors.CALENDAR].source == "none":
-            rows = daily_digest.sample_calendar(now)   # 데이터 없음 — 샘플(가짜)임을 아래에 명시한다
-            sample = True
+        cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
+                                        allow_mock=True if args.connectors_mock else None)
+        info = cs.info[connectors.CALENDAR]
+        if not info.ok:
+            _fail2(f"출퇴근 계획 입력 오류: 캘린더 손상 — {info.error}")
+        if info.source == "none":
+            rows = None                       # 데이터 없음 — 샘플로 대신하지 않는다
         else:
             rows = cs.calendar.events(now - timedelta(days=7), now + timedelta(days=14))
+            source_label = info.source
     try:
         p = shifts.plan(rows, now, lead_minutes=args.shift_lead)
     except (ValueError, KeyError, TypeError) as exc:
-        raise SystemExit(f"출퇴근 계획 입력 오류: {type(exc).__name__}: {exc}") from exc
-    if sample:
-        print("ℹ 캘린더 데이터가 없어 샘플로 계산했습니다(가짜 데이터 — 실운영 아님).")
+        _fail2(f"출퇴근 계획 입력 오류: {type(exc).__name__}: {exc}")
+    if source_label == "mock":
+        print("ℹ Mock 캘린더(리플레이·드라이런 전용 가짜 데이터)로 계산했습니다.")
     print(shifts.render_text(p))
 
 
