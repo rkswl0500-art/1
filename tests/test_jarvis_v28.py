@@ -459,3 +459,64 @@ def test_concurrent_session_updates_are_not_lost(tmp_path):
     sess = json.loads((root / "state" / "chat_sessions" / "conc1.json").read_text(encoding="utf8"))
     assert len(sess["turns"]) == 2
     assert {t["intent"] for t in sess["turns"]} == {"status", "shifts"}
+
+
+def test_card_mismatch_negative_delta_duplicate_amounts_fail_closed(tmp_path):
+    cards = {"as_of": _iso(NOW), "cards": [
+        {"name": "신한카드 A", "spend": 100000, "target": 300000, "rate": 0.05,
+         "observed_at": _iso(NOW - timedelta(hours=1))}], "fixed_costs": []}
+    root = make_root(tmp_path, cards=cards)
+    env = {"ALLOW_PAID_API": "0"}
+    # B 를 요청했는데 A 만 있으면 A 로 대신하지 않는다
+    r = router.chat("신한카드 B 실적 갱신해 260000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["action"] == "card_update" and p["argv"] is None and p["missing_inputs"] == ["card_alias"]
+    assert "찾지 못함" in p["title"]
+    # 음수 금액
+    r = router.chat("신한카드 A 실적 갱신해 사용 -260000원", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"] is None and "음수" in p["impact"] and "해석 보류" in p["title"]
+    # 증분('추가') 금액
+    r = router.chat("신한카드 A 실적 갱신해 2000원 추가 반영", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"] is None and "증분" in p["impact"]
+    # 같은 숫자 두 번 · 숫자 3개 이상 · 사용액=목표액
+    for text in ("신한카드 A 실적 갱신해 260000 260000", "신한카드 A 실적 갱신해 100000 200000 300000",
+                 "신한카드 A 실적 갱신해 260000 260000원"):
+        r = router.chat(text, root=root, env=env, now=NOW)
+        assert r["proposal"]["argv"] is None, text
+    r = router.chat("신한카드 A 실적 갱신해 목표 300000원 사용 300000원", root=root, env=env, now=NOW)
+    assert r["proposal"]["argv"] is None and "같아" in r["proposal"]["impact"]
+
+
+def test_sensitive_full_input_is_blocked_before_memory_search_and_proposal(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    before = _files(root)
+    # 기억 저장 차단 (전체 입력 기준)
+    r = router.chat("기억해둬: 카드 " + CARD, root=root, env=env, now=NOW)
+    assert r["intent"] == "remember" and r["ok"] is False and "민감한 값" in r["reply"]
+    assert not (root / "state" / "memory.jsonl").exists()
+    # 검색 차단
+    r = router.chat("기억해둔 것 중에 카드 " + CARD + " 보여줘", root=root, env=env, now=NOW)
+    assert r["intent"] == "memory_recall" and r["ok"] is False and "검색하지 않았어요" in r["reply"]
+    # 제안 처리 전 차단 — 제안 파일 생성 0
+    r = router.chat("신한카드 실적 갱신해 " + CARD, root=root, env=env, now=NOW)
+    assert r["ok"] is False and r["proposal"] is None and "4111" not in r["reply"]
+    assert _files(root) == before
+
+
+def test_session_check_happens_before_lock_creation(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    sdir = root / "state" / "chat_sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "lock-target"
+    target.write_text("x", encoding="utf8")
+    (sdir / "sym1.json.lock").symlink_to(target)              # 잠금 파일이 심볼릭 링크
+    r = router.chat("지금 상태 어때?", root=root, env=env, now=NOW, session_id="sym1")
+    assert r["ok"] is False and "링크" in r["reply"]
+    assert target.read_text(encoding="utf8") == "x" and not (sdir / "sym1.json").exists()
+    # 세션 ID 에 DENYLIST 단어 — env 정책 적용
+    with pytest.raises(ValueError):
+        router.load_session(root, "badword", env={"JARVIS_PII_DENYLIST": "badword"})

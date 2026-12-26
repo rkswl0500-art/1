@@ -71,6 +71,10 @@ class RouterStateError(Exception):
     """세션·제안 저장소 손상·경로 문제 — 저장을 멈추고 원본을 보존한다(값은 메시지에 넣지 않는다)."""
 
 
+class _SensitiveBlocked(Exception):
+    """민감 입력 차단 후 처리기를 건너뛰기 위한 내부 신호(사용자에게는 이미 결과가 채워짐)."""
+
+
 class ProposalSensitiveError(Exception):
     """제안 객체(제목·영향·argv 포함)에 개인정보·비밀값 모양이 있어 저장하지 않는다(종류만)."""
 
@@ -141,11 +145,11 @@ def _lock_for(path: Path) -> FileLock:
 
 
 # ── 세션 ──────────────────────────────────────────────────────────────────────
-def _session_path(root: Path, session_id: str) -> Path:
+def _session_path(root: Path, session_id: str, env: dict | None = None) -> Path:
     sid = str(session_id or "")
     if not SESSION_ID_RE.fullmatch(sid):
         raise ValueError("--chat-session 은 영문 1자 이상 포함 영문·숫자·_- 1~40자만 허용합니다")
-    if memory_store.sensitive_kinds(sid, {}):
+    if memory_store.sensitive_kinds(sid, env):
         raise ValueError("세션 ID 에 개인정보 모양이 있어 거부합니다")
     return Path(root) / SESSIONS_DIR / f"{sid}.json"
 
@@ -172,9 +176,9 @@ def _validate_session(data, session_id: str) -> dict:
     return data
 
 
-def load_session(root: Path | str, session_id: str) -> dict:
+def load_session(root: Path | str, session_id: str, env: dict | None = None) -> dict:
     """세션 읽기 — 파일이 없으면 새 세션, 손상·스키마 오류는 RouterStateError(원본 보존)."""
-    path = _session_path(Path(root), session_id)
+    path = _session_path(Path(root), session_id, env)
     _check_state_path(path)
     if not path.exists():
         return {"id": session_id, "turns": [], "last_intent": None, "updated_at": None}
@@ -186,8 +190,9 @@ def load_session(root: Path | str, session_id: str) -> dict:
     return _validate_session(data, session_id)
 
 
-def save_session(root: Path | str, session_id: str, data: dict, *, now: datetime) -> Path:
-    path = _session_path(Path(root), session_id)
+def save_session(root: Path | str, session_id: str, data: dict, *, now: datetime,
+                 env: dict | None = None) -> Path:
+    path = _session_path(Path(root), session_id, env)
     _check_state_path(path)
     data = dict(data)
     data["id"] = session_id
@@ -489,45 +494,85 @@ def _card_fresh(card: dict, snap: dict, now: datetime) -> bool:
     return 0 <= age_h <= bot_commands.CARD_STALE_HOURS
 
 
+_CARD_GENERIC_TOKENS = {"카드", "실적", "갱신", "갱신해", "갱신해줘", "업데이트", "업데이트해", "최신화", "최신화해",
+                         "반영", "반영해", "바꿔", "바꿔줘", "넣어", "넣어줘", "해줘", "해", "줘", "원", "목표", "목표액",
+                         "사용", "사용액", "한도", "금액", "좀", "으로", "로", "를", "을", "은", "는", "이", "가"}
+_NEGATIVE_AMOUNT_RE = re.compile(r"(?:^|[\s(])[-−]\s*\d[\d,]{2,}")
+_DELTA_RE = re.compile(r"(추가|증액|증가|더\s*썼|더\s*쓴|더\s*쓰|늘렸|늘어)")
+
+
+def _name_tokens(name: str, brand_words) -> set[str]:
+    rest = name
+    for w in brand_words:
+        rest = rest.replace(w, " ")
+    toks = [x for x in re.split(r"[^0-9A-Za-z가-힣.]+", rest) if x]
+    return {x.casefold() for x in toks if x.casefold() not in _CARD_GENERIC_TOKENS}
+
+
+def _text_qualifiers(text: str, brand_words) -> set[str]:
+    """요청 문장에서 브랜드·일반어·숫자를 뺀 나머지 꾸밈 토큰(예: '신한카드 B' 의 B)."""
+    rest = text
+    for w in brand_words:
+        rest = rest.replace(w, " ")
+    rest = re.sub(r"[0-9][0-9,]*", " ", rest)
+    toks = [x for x in re.split(r"[^0-9A-Za-z가-힣.]+", rest) if x]
+    return {x.casefold() for x in toks if x.casefold() not in _CARD_GENERIC_TOKENS}
+
+
 def _pick_card(cards: list[dict], text: str) -> tuple[dict | None, str, list[str]]:
-    """요청 문장에서 카드를 정확히 고른다 — 모호하면 (None, 'ambiguous', 후보 이름들)."""
+    """요청 문장에서 카드를 정확히 고른다 — 불일치·모호하면 (None, 이유, 후보/요청 이름들) · fail-closed."""
     named = [w for w in _CARD_WORDS if w in text]
+    low = text.casefold()
     if named:
         cands = [c for c in cards if any(w in str(c["name"]) for w in named)]
         if not cands:
             return None, "not_found", named
-        if len(cands) == 1:
-            return cands[0], "ok", named
-        low = text.casefold()
+        qualifiers = _text_qualifiers(text, named)
+        qualifiers = {q for q in qualifiers if q not in _CARD_GENERIC_TOKENS}
         full = [c for c in cands if str(c["name"]).casefold() in low]
         if len(full) == 1:
             return full[0], "ok", named
-
-        def extra_tokens(name: str) -> list[str]:
-            rest = name
-            for w in named:
-                rest = rest.replace(w, " ")
-            return [tok for tok in re.split(r"[^0-9A-Za-z가-힣.]+", rest) if tok]
-
-        hits = [c for c in cands if any(tok.casefold() in low for tok in extra_tokens(str(c["name"])))]
-        if len(hits) == 1:
-            return hits[0], "ok", named
+        if qualifiers:
+            # 요청에 브랜드 외 꾸밈(B·B.Big 등)이 있으면 그 토큰이 이름에 있는 카드만 고른다
+            hits = [c for c in cands if any(q in tok for tok in _name_tokens(str(c["name"]), named) for q in qualifiers)]
+            if len(hits) == 1:
+                return hits[0], "ok", named
+            if not hits:
+                return None, "not_found", sorted(qualifiers)
+            return None, "ambiguous", [str(c["name"]) for c in hits]
+        if len(cands) == 1:
+            return cands[0], "ok", named
         return None, "ambiguous", [str(c["name"]) for c in cands]
     if len(cards) == 1:
         return cards[0], "ok", named
     return None, ("ambiguous" if cards else "empty"), [str(c.get("name")) for c in cards]
 
 
-def _parse_amounts(text: str) -> tuple[int | None, int | None, bool]:
-    """사용액·목표액 — 라벨(사용/쓴/spent · 목표/한도/target)을 우선하고, 라벨 없는 숫자만 순서대로 해석한다."""
+def _parse_amounts(text: str) -> tuple[int | None, int | None, bool, str | None]:
+    """사용액·목표액 — 라벨(사용/쓴/spent · 목표/한도/target) 우선, 라벨 없는 숫자만 순서대로 해석.
+
+    반환: (spent, target, positional, error) — 애매하면 error 를 돌려주고 금액은 쓰지 않는다(fail-closed).
+    """
+    if _NEGATIVE_AMOUNT_RE.search(text):
+        return None, None, False, "음수 금액은 해석하지 않아요"
+    if _DELTA_RE.search(text):
+        return None, None, False, "'추가 반영' 같은 증분 금액은 지원하지 않아요 — 총 사용액을 알려 주세요"
     spent = target = None
+    spent_values: list[int] = []
+    target_values: list[int] = []
     spans: list[tuple[int, int]] = []
     for m in re.finditer(r"(?:사용(?:액)?|쓴|썼|쓰고|spent)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
-        spent = int(m.group(1).replace(",", ""))
+        spent_values.append(int(m.group(1).replace(",", "")))
         spans.append(m.span())
     for m in re.finditer(r"(?:목표(?:액)?|한도|target)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
-        target = int(m.group(1).replace(",", ""))
+        target_values.append(int(m.group(1).replace(",", "")))
         spans.append(m.span())
+    if len(set(spent_values)) > 1 or len(set(target_values)) > 1:
+        return None, None, False, "같은 항목에 서로 다른 금액이 여러 번 나왔어요"
+    if spent_values:
+        spent = spent_values[0]
+    if target_values:
+        target = target_values[0]
     unlabeled: list[int] = []
     for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})(?!\d)", text):
         if any(a <= m.start() < b for a, b in spans):
@@ -535,6 +580,10 @@ def _parse_amounts(text: str) -> tuple[int | None, int | None, bool]:
         val = int(m.group(1).replace(",", ""))
         if val >= 1000:
             unlabeled.append(val)
+    if len(unlabeled) > 2:
+        return None, None, False, "숫자가 너무 많아 사용액·목표액을 구분하지 못했어요"
+    if len(unlabeled) == 2 and unlabeled[0] == unlabeled[1]:
+        return None, None, False, "같은 숫자가 두 번 나왔어요"
     positional = False
     if spent is None and unlabeled:
         spent = unlabeled.pop(0)
@@ -542,7 +591,9 @@ def _parse_amounts(text: str) -> tuple[int | None, int | None, bool]:
     if target is None and unlabeled:
         target = unlabeled.pop(0)
         positional = True
-    return spent, target, positional
+    if spent is not None and target is not None and spent == target:
+        return None, None, False, "사용액과 목표액이 같아 해석을 보류했어요"
+    return spent, target, positional, None
 
 
 def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool, dry_run: bool) -> dict:
@@ -565,7 +616,15 @@ def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: 
                              persist=persist, dry_run=dry_run)
     alias = str(card["name"])
     fresh = bool(snap) and _card_fresh(card, snap, now)
-    spent, target, positional = _parse_amounts(text)
+    spent, target, positional, amount_error = _parse_amounts(text)
+    if amount_error:
+        return make_proposal(
+            root, action="card_update", title=f"{alias} 실적 갱신 — 금액 해석 보류",
+            impact=(f"금액을 확실히 해석하지 못해 명령을 만들지 않았어요: {amount_error}. "
+                    "총 사용액을 분명히 말해 주세요 — 예: \"신한카드 실적 갱신해 사용 260000원 목표 300000원\" "
+                    "(외부 전송 0)."),
+            argv=None, now=now, env=ctx.get("env"), source="chat",
+            extra={"missing_inputs": ["spent", "target"]}, persist=persist, dry_run=dry_run)
     missing: list[str] = []
     argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias]
     if spent is not None:
@@ -673,18 +732,32 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
     session_lock = None
     try:
         if session_id:
-            spath = _session_path(root, session_id)
+            spath = _session_path(root, session_id, env)      # ID 형식·PII 검사(env DENYLIST 포함)
+            _check_state_path(spath)                          # 잠금 파일 열기 전에 경로 검사(심링크 거부)
             if allow_write:
                 session_lock = _lock_for(spath)
-                session_lock.acquire()                         # 잠금 획득 → 읽기 → 수정 → 저장 → 해제
-            session = load_session(root, session_id)          # 손상이면 RouterStateError → 아래 except
+                session_lock.acquire()                         # 잠금 획득 → 재검사 → 읽기 → 수정 → 저장 → 해제
+                _check_state_path(spath)
+            session = load_session(root, session_id, env)     # 손상이면 RouterStateError → 아래 except
         intent = _classify(raw)
         if intent == "unknown" and session and session.get("last_intent") and _FOLLOWUP_RE.match(raw):
             prev = session["last_intent"]
             if prev in ("cards", "shifts", "signals", "memory_recall", "briefing", "status"):
                 intent = "followup"
                 result["resolved_intent"] = prev
+        if sensitive:
+            # 절단 전 전체 입력에 민감 값이 있으면 기억 저장·검색·제안 처리를 **시작 전에** 차단한다
+            kinds = memory_store.sensitive_kinds(full, env)
+            if intent == "memory_recall":
+                reply = "검색어에 민감한 값이 있어 기억을 검색하지 않았어요 — 저장된 기억은 그대로예요."
+            else:
+                reply = f"입력에 민감한 값 모양이 있어 처리하지 않았어요 (걸림: {', '.join(kinds)})."
+            keep_intent = intent if intent in ("memory_recall", "remember", "proposal") else "blocked"
+            result.update(intent=keep_intent, matched=True, ok=False, reply=reply)
+            intent = keep_intent
         try:
+            if sensitive:
+                raise _SensitiveBlocked()
             if intent == "remember":
                 m = _REMEMBER_RE.match(raw)
                 note = (m.group(1) if m else "").strip().strip("\"'")
@@ -759,24 +832,32 @@ def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | No
                                          "알림 일시중지 메모 저장 중 하나면 그대로 말해 주세요."))
                 else:
                     result["reply"] = "잘 알아듣지 못했어요.\n" + HELP_EXAMPLES
+        except _SensitiveBlocked:
+            pass
         except (ValueError, KeyError, TypeError, signals.SignalError, memory_store.MemoryStoreError) as exc:
             result.update(ok=False, intent=intent, matched=True,
                           reply=f"처리 중 데이터 문제가 있어요 ({type(exc).__name__}) — 스냅샷·기억 저장소를 확인해 주세요.",
                           warnings=[f"{intent}: {type(exc).__name__}"])
 
         primary = result["intent"].split(":")[0]
-        if session is not None and allow_write and primary not in ("unknown", "help", "blocked"):
+        if session is not None and allow_write and primary not in ("unknown", "help", "blocked") and not sensitive:
             topic = result.get("resolved_intent") if intent == "followup" else primary
             if topic in TOPICS:
                 session["last_intent"] = topic
             turn = {"at": _iso(when), "intent": result["intent"]}
-            if sensitive or (intent == "remember" and not result.get("ok", True)):
+            if intent == "remember" and not result.get("ok", True):
                 turn["text"] = None
                 turn["redacted"] = True
             else:
                 turn["text"] = raw[:200]
             session["turns"] = list(session.get("turns") or []) + [turn]
-            save_session(root, session_id, session, now=when)
+            save_session(root, session_id, session, now=when, env=env)
+            result["wrote"] = True
+        elif session is not None and allow_write and sensitive:
+            # 민감 입력은 세션에 원문을 남기지 않되, 거부 사실은 redacted turn 으로만 기록
+            session["turns"] = list(session.get("turns") or []) + [
+                {"at": _iso(when), "intent": result["intent"], "text": None, "redacted": True}]
+            save_session(root, session_id, session, now=when, env=env)
             result["wrote"] = True
         elif allow_write and result.get("proposal") and (result["intent"] == "proposal"):
             result["wrote"] = True
