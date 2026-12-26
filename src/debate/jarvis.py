@@ -2064,6 +2064,17 @@ def replay_v22_cli(args):
         raise SystemExit(1)
 
 
+def situational_cli(args):
+    """v29 상황 인지 브리핑 — --situational-brief [--now ISO] (읽기 전용 · 외부 호출 0)."""
+    from . import situational
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    code = situational.cli(args, root=Path.cwd(), env=dict(os.environ))
+    if code:
+        raise SystemExit(code)
+
+
 def chat_cli(args):
     """v28 자연어 한국어 라우터 — --chat "<질문>" [--chat-session ID] (로컬 · 외부 호출 0)."""
     from . import assistant_router
@@ -2727,7 +2738,7 @@ _OTHER_ACTION_FLAGS = (
     ("rollback_switches", "--rollback-switches"), ("archive_all", "--archive-all"), ("archive", "--archive"),
     ("doctor", "--doctor"), ("replay", "--replay"), ("replay_v10", "--replay-v10"),
     ("replay_v11", "--replay-v11"), ("replay_week", "--replay-week"), ("replay_v22", "--replay-v22"),
-    ("replay_v26", "--replay-v26"), ("once", "--once"),
+    ("replay_v26", "--replay-v26"), ("situational_brief", "--situational-brief"), ("once", "--once"),
 )
 
 
@@ -2805,6 +2816,10 @@ def main():
                         help="--chat 대화 문맥 저장(state/chat_sessions/<ID>.json · 0600)")
     parser.add_argument("--chat-now", default=None, metavar="ISO", help="--chat 기준 시각")
     parser.add_argument("--chat-json", action="store_true", help="--chat 결과를 JSON 으로 출력")
+    parser.add_argument("--situational-brief", action="store_true",
+                        help="v29 상황 인지 브리핑 — 지금 생활 모드에 맞게 알림을 골라 보여 줌(읽기 전용 · 외부 호출 0)")
+    parser.add_argument("--now", default=None, metavar="ISO", help="--situational-brief 기준 시각")
+    parser.add_argument("--situational-json", action="store_true", help="--situational-brief 결과를 JSON 으로 출력")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -2996,6 +3011,17 @@ def main():
         return
     if sum(_mem_main) == 1:
         memory_cli(args)
+        return
+    if args.situational_brief or args.now is not None or args.situational_json:
+        if not args.situational_brief:
+            print("--now/--situational-json 은 --situational-brief 와 함께만 쓰세요")
+            raise SystemExit(2)
+        _conflicts = _other_action_flags(args)
+        _conflicts = [c for c in _conflicts if c != "--situational-brief"]
+        if _conflicts:
+            print(f"--situational-brief 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
+            raise SystemExit(2)
+        situational_cli(args)
         return
     if args.pii_scan is not None:
         pii_cli(args)
