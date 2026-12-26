@@ -152,6 +152,7 @@ class Daemon:
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
         self._proactive_valid = None
+        self._proactive_shift_checked = False
         snapshot_dir = (env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip()
         snapshot_path = Path(snapshot_dir)
         self.digest_dir = snapshot_path if snapshot_path.is_absolute() else Path(root) / snapshot_path
@@ -576,9 +577,11 @@ class Daemon:
         except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
             self._proactive_valid = None
+            self._proactive_shift_checked = False
             return []
-        # 지금도 유효한 트리거 id — 보내기 직전 재검증(보류·대기 중 무효화된 알림 취소)에 쓴다
+        # 지금도 유효한 트리거 id — 보내기 직전 재검증(보류·대기·폴백 큐의 무효화된 알림 취소·보류)에 쓴다
         self._proactive_valid = {t["id"] for t in triggers}
+        self._proactive_shift_checked = calendar_rows is not None
         fired = proactive.queue_triggers(
             triggers, state=s, entries=self.notifier.entries, now=now,
             existing_keys=set(s.get("alert_keys") or {}) | set(s["jobs"]) | set(s.get("done") or []),
@@ -587,9 +590,39 @@ class Daemon:
             self.save()
         return fired
 
+    def _proactive_job_state(self, pid) -> str:
+        """능동 알림 하나를 이번 틱에 보내도 되는지 — 'send' | 'cancel' | 'hold'.
+
+        - 이번 틱 평가를 못 했으면(`_proactive_valid is None`) → hold (fail-closed: 검증 없이 보내지 않는다).
+        - 지금도 유효한 트리거면 send. 캘린더 기반 트리거인데 캘린더를 못 읽었으면 hold.
+        - 그 밖에는 cancel.
+        """
+        if self._proactive_valid is None:
+            return "hold"
+        pid = str(pid or "")
+        if pid in self._proactive_valid:
+            return "send"
+        if not self._proactive_shift_checked and pid.startswith(proactive.SHIFT_TRIGGER_PREFIXES):
+            return "hold"
+        return "cancel"
+
+    def _proactive_entry_allowed(self, entry) -> bool:
+        """폴백 큐 항목이 지금 전달돼도 되는지 — 능동 알림이면 전달 전에 재검증한다(fail-closed)."""
+        if not self.proactive_enabled:
+            return True
+        key = entry.get("key")
+        if not isinstance(key, str) or not key.startswith("proactive:"):
+            return True
+        pid = key[len("proactive:"):].split("#", 1)[0]
+        return self._proactive_job_state(pid) == "send"
+
     def cancel_invalid_proactive(self, now):
-        """보내기 직전 재검증 — 보류·대기 중이던 능동 알림이 이제 유효하지 않으면(실적 충족 · 기준선 해소 등)
-        보내지 않고 취소한다. 폴백 큐의 ambiguous 항목은 이력 대조 규칙에 맡기고 건드리지 않는다."""
+        """보내기 직전 재검증 — 대기(state.jobs)·폴백 큐(queued)에 있던 능동 알림이 더 이상 유효하지 않으면
+        보내지 않고 취소한다(실적 충족 · 기준선 해소 등).
+        - 평가를 못 한 틱(`_proactive_valid is None`)은 fail-closed: 아무것도 보내지도, 취소하지도 않는다.
+        - 폴백 큐의 ambiguous(게시 여부 불명)는 이력 대조 규칙에 맡기고 건드리지 않는다.
+        - 캘린더를 못 읽어 검증할 수 없는 캘린더 기반 트리거는 취소하지 않고 보류(hold)한다.
+        """
         if self._proactive_valid is None:
             return []
         s = self.state
@@ -598,13 +631,26 @@ class Daemon:
             if job.get("notice") != "proactive":
                 continue
             pid = job.get("proactive_id")
-            if pid and pid in self._proactive_valid:
+            if self._proactive_job_state(pid) != "cancel":
                 continue
             del s["jobs"][key]
             s["done"].append(key)
             rec = (s.setdefault("proactive", {}).setdefault("records", {})).setdefault(pid or key, {})
             rec["cancelled_at"] = now.isoformat()
             cancelled.append(key)
+
+        def _queued_invalid(entry) -> bool:
+            key = entry.get("key")
+            if not isinstance(key, str) or not key.startswith("proactive:"):
+                return False
+            pid = key[len("proactive:"):].split("#", 1)[0]
+            if self._proactive_job_state(pid) != "cancel":
+                return False
+            rec = (s.setdefault("proactive", {}).setdefault("records", {})).setdefault(pid, {})
+            rec["cancelled_at"] = now.isoformat()
+            return True
+
+        cancelled += self.notifier.cancel_queued(_queued_invalid, reason="condition_resolved")
         if cancelled:
             self.save()
         return cancelled
@@ -854,12 +900,15 @@ class Daemon:
         return removed
 
     def _apply_notifier_policy(self, quiet):
-        """복구(flush)·기존 큐 재전송에도 조용한 시간 정책을 적용한다: P0 브리핑 복구가 P1 까지 내보내지 않도록."""
+        """복구(flush)·기존 큐 재전송에도 조용한 시간 정책과 능동 알림 재검증을 적용한다.
+
+        P0 브리핑 복구가 P1 까지 내보내지 않도록 하고, 능동 알림은 이번 틱에 검증된 것만 내보낸다(fail-closed).
+        """
         def allow(entry):
             priority = entry.get("priority")
-            if not self.quiet.enabled or not quiet["quiet"] or not priority:
-                return True
-            return priority in quiet["allowed"]
+            if self.quiet.enabled and quiet["quiet"] and priority and priority not in quiet["allowed"]:
+                return False
+            return self._proactive_entry_allowed(entry)
         self.notifier.set_policy(allow)
 
     async def flush_digest(self, quiet):
@@ -893,6 +942,9 @@ class Daemon:
 
     async def tick(self, now=None):
         self._now = None
+        # 이번 틱 재검증 전에는 능동 알림을 보내지 않는다(fail-closed) — 다음 줄에서 비운다.
+        self._proactive_valid = None
+        self._proactive_shift_checked = False
         if now is None:
             now = self.call_now()
         else:
@@ -1079,6 +1131,11 @@ class Daemon:
                     job["deferred"] = True
                     deferred_any = True
                 continue
+            if job.get("notice") == "proactive" and not job.get("sending"):
+                # 보내기 직전 재검증: 취소 대상은 cancel_invalid_proactive 가 이미 지웠고,
+                # hold(검증 못 함 · 캘린더 없음)는 이번 틱에 보내지 않고 다음 틱으로 미룬다.
+                if self._proactive_job_state(job.get("proactive_id")) != "send":
+                    continue
             try:
                 await self.process(ts, job, now)
             except Exception as exc:

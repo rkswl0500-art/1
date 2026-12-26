@@ -781,6 +781,71 @@ def test_weekly_brief_coverage_log_absence_and_mock_exclusion():
     assert "[샘플 데이터]" in blocks["text"]
 
 
+async def test_queued_fallback_proactive_cancelled_when_condition_resolves(tmp_path):
+    _write_cards(tmp_path, _cards(NOW, deadline_days=3))
+    web = RecordingWeb(fail=True)
+    clock = Clock(NOW)
+    env = _env(PROACTIVE="1", FALLBACK_AFTER="2", FALLBACK_COOLDOWN_S="300")
+    key = _job_key("card:예시카드A:2026-12-31:3", NOW)
+    app = Daemon(tmp_path, web, Demo(), env, True, calendar_source=Calendar([]), clock=clock)
+    await app.tick()
+    entries = [e for e in app.notifier.entries if e.get("key") == key]
+    assert len(entries) == 1 and entries[0]["status"] == "queued"
+    # 아침에 실적을 이미 채웠고 Slack 도 살아났다 → 폴백 큐의 queued 항목은 전달하지 않고 취소된다
+    later = NOW + timedelta(minutes=6)
+    clock.now = later
+    resolved = {"as_of": later.isoformat(), "fixed_costs": [], "cards": [{
+        "name": "예시카드A", "spend": 600000, "target": 500000, "rate": 0.05, "cap": 30000,
+        "cashback_so_far": 12000, "deadline": "2026-12-31"}]}
+    _write_cards(tmp_path, resolved)
+    web.fail = False
+    await app.tick()
+    assert _posts_for(web, key) == []
+    entry = next(e for e in app.notifier.entries if e.get("key") == key)
+    assert entry["status"] == "cancelled" and entry["cancel_reason"] == "condition_resolved"
+    assert app.notifier.status()["queued"] == 0
+
+
+async def test_proactive_fail_closed_when_reevaluation_fails(tmp_path, monkeypatch):
+    night = datetime(2026, 12, 28, 23, 30, tzinfo=KST)
+    deadline = (night.date() + timedelta(days=1)).isoformat()
+    _write_cards(tmp_path, _cards(night, deadline_days=1))
+    web = RecordingWeb()
+    clock = Clock(night)
+    app = Daemon(tmp_path, web, Demo(), _env(PROACTIVE="1", QUIET_AUTO="1"), True,
+                 calendar_source=Calendar([]), clock=clock)
+    await app.tick()
+    key = _job_key(f"card:예시카드A:{deadline}:1", night)
+    assert app.state["jobs"][key]["deferred"] is True
+
+    def boom(*args, **kwargs):
+        raise proactive.ProactiveInputError("evaluate 실패")
+
+    monkeypatch.setattr(proactive, "evaluate", boom)
+    clock.now = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
+    _write_cards(tmp_path, _cards(clock.now, deadline_days=0))   # 같은 마감일(12/29) 유지
+    await app.tick()
+    # 재검증에 실패한 틱은 fail-closed: 보내지도, 취소하지도 않고 다음 틱으로 미룬다
+    assert _posts_for(web, key) == [] and key in app.state["jobs"] and key not in app.state["done"]
+    monkeypatch.undo()
+    clock.now = clock.now + timedelta(minutes=5)
+    _write_cards(tmp_path, _cards(clock.now, deadline_days=0))
+    await app.tick()
+    assert len(_posts_for(web, key)) == 1 and key in app.state["done"]
+
+
+def test_weekly_coverage_future_start_boundary():
+    now = SUNDAY_2100
+    cards = _cards(now, deadline_days=3)
+    rows = [_row("데이", now + timedelta(days=4), 12)]
+    weekly = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=cards,
+                                       budget=_budget(day="2026-12-27", tokens=100), usage_rows=[],
+                                       coverage=(now + timedelta(days=3), now + timedelta(days=10)))
+    text = "\n".join(line for sec in weekly["sections"] for line in sec["lines"])
+    assert "일부만 보일 수 있음" in text and "향후 7일 예정된 근무 없음" not in text
+    assert "합계 1교대" not in text
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 def test_cli_proactive_and_weekly(tmp_path):
     # --proactive (Mock 커넥터 — 가짜라고 표시)

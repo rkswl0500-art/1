@@ -194,8 +194,10 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         if coverage is not None:
             try:
                 cov_start, cov_end = coverage
-                cov_end = _kst(cov_end)
-                covers_next = cov_end >= now + timedelta(days=7)
+                cov_start, cov_end = _kst(cov_start), _kst(cov_end)
+                # 시작·종료 양쪽 경계: 조회가 지금보다 뒤에서 시작하거나 7일 뒤까지 닿지 않으면 '일부'다
+                covers_next = (cov_start <= now + timedelta(minutes=FUTURE_SKEW_MINUTES)
+                               and cov_end >= now + timedelta(days=7))
                 horizon_hours = max(0.0, (cov_end - now).total_seconds() / 3600)
             except (TypeError, ValueError):
                 covers_next = False

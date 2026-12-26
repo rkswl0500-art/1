@@ -396,6 +396,8 @@ def notification_view(prefix: str, state: dict, entries=()) -> dict:
 
 ACTIVE_STATUSES = {"pending", "deferred", "queued", "ambiguous"}
 SETTLED_STATUSES = {"delivered", "expired", "dead"}
+#: 캘린더에 의존하는 트리거 접두사 — 캘린더를 못 읽은 틱엔 검증할 수 없어 보내지 않고 보류(hold)한다.
+SHIFT_TRIGGER_PREFIXES = ("fatigue:", "pre_shift:")
 
 
 def should_fire(trigger: dict, *, state: dict, entries=(), now: datetime, existing_keys=()) -> tuple[bool, str]:
