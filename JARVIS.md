@@ -501,3 +501,14 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **`free_plan_summary()`** — 무료 플랜 요약 한 벌: **D-day + 아카이브 검증 X/Y 채널**(`backup_status` 와 같은 기준 — 최신 24h·무결성·complete·조회 범위) + 연동 앱 수(미지정이면 `SLACK_APP_COUNT` 를 세서 적으라는 안내). weekly_brief `Slack 무료 플랜` 절 · 봇 `무료전환` 응답 · Daemon `_free_plan_status` 가 같은 요약(`lines`)을 쓴다.
 - **CLI/봇** — `bot_commands.load_context` 가 `_archive_base` 기준으로 `free_plan_summary` 를 만들고 `무료전환` 이 D-day·아카이브 검증 X/Y·앱 수 안내·manifest·점검표를 함께 보여준다.
 - **`tests/test_jarvis_v24.py` (10건)** — 채널 목록 검증 · 다채널 완료·resume·증분(force) · 부분 실패(레이트리밋 → 미완료 + 백오프 + 이어서) · 하드 실패 백오프 상한 · 루트 변조 탐지 · 팀 불일치 전체 재수집 · free_plan_summary X/Y·앱 안내·오래됨 · weekly·봇·Daemon 연동 · `--archive-all --dry-run` 및 기본 OFF 게이트.
+
+## v25 — PC 3분 온보딩(.env 점검·템플릿) & 카드·예산 간편 갱신
+
+- **배경** — 실전 테스트에서 남은 마찰 두 가지: ① `.env` 를 손으로 쓰는 마지막 5분 ② 카드(`12/21`)·예산(`12/28`) 스냅샷이 오래돼 빠지는데 원본 JSON 수정이 번거로움.
+- **`--init-env-check [--env-file PATH]`** (`onboarding.check_env`) — `.env` 의 모든 키를 스펙 표대로 점검: `SLACK_BOT_TOKEN`(`xoxb-` 접두·길이), `SLACK_CHANNEL`/`SLACK_TEAM_ID` 형식, `SHEET_ID`, 무료 API 키 접두(`AIza`·`sk-or-`·`gsk_`), `ALLOW_PAID_API=0`, `DAILY_TOKENS`·`DAILY_USD`·`RATES`·`INTERVAL`, `SLACK_TARGET_CHANNELS` 목록, `SLACK_FREE_PLAN_DATE`, 앱·채널 수(미지정이면 `SLACK_APP_COUNT` 를 세어 적으라는 안내), 모든 `*_ENABLED` 스위치 0/1, `.env` BOM·권한(0600)·git 추적 여부. 자리표시자(`your_…`) 거부. **비밀값은 결과·출력에 절대 넣지 않는다**(설정 여부·형식만). 실패 항목마다 평문 한국어 "지금 할 일"을 번호로 제시, 실패가 있으면 종료 코드 1.
+- **`--write-env-template [--env-file PATH]`** — BOM 없는 UTF-8 · 0600 · 비밀값 빈칸인 최소 `.env` 템플릿 생성. 이미 있으면 **절대 덮어쓰지 않는다**(`--force` 도 거부).
+- **`deploy/first-run.ps1`** — PowerShell 첫 실행 마법사: `.env` 없으면 템플릿 생성 → 메모장으로 열기 → `--init-env-check` → 통과/할 일 안내(외부 호출 0).
+- **`--update-card --card-alias NAME --spent N [--target N] [--rate 0~1] [--cap N] [--cashback-so-far N] [--deadline YYYY-MM-DD] [--quick-out DIR] [--quick-raw-dir DIR] [--quick-now ISO]`** (`onboarding.update_card`) — 별칭으로 카드 실적을 갱신(없으면 추가). 별칭은 `pii_guard`·별칭 규칙으로 검사해 **카드번호(Luhn 통과 숫자 13~19자리)·전화번호·이메일·4자리 이상 숫자가 섞인 값은 거부**(쓰지 않음). 기존 `cards.json` 은 먼저 엄격 검증을 통과해야 고치고, 원자적 0600 쓰기(`as_of=now` 정확 기록) 뒤 곧바로 `validate_snapshots` 로 확인(실패 시 종료 코드 3). `--quick-raw-dir` 를 주면 그 폴더의 `raw-cards.json` 도 함께 갱신(정제 규칙 통과 후). 예: `python -m debate.jarvis --update-card --card-alias "신한 B.Big" --spent 247990 --target 270000`.
+- **`--update-budget [--tokens N] [--usd D] [--limit-tokens N] [--limit-usd D] [--paused 0|1] [--day YYYY-MM-DD] [--budget-from-state PATH] [--quick-out DIR] ...`** (`onboarding.update_budget`) — 예산 스냅샷을 오늘(KST) 기준으로 갱신. `state/budget.json` 이 있으면 데몬의 현재 사용량·한도·중지 상태를 읽어 채우고, 명시 인자가 우선. 검증 → 0600 원자 쓰기 → `validate_snapshots`.
+- **CLI 출력** — 비밀값·원문 없이 결과만(사용액·목표·남은 실적·as_of·검증 통과 여부).
+- **`tests/test_jarvis_v25.py` (16건)** — `.env` 점검(빈 환경·정상·형식 오류·자리표시자·주의 항목·BOM/권한)·비밀값 미노출 · 템플릿 0600·덮어쓰기 거부 · `first-run.ps1` BOM/CRLF · 카드 갱신(기존·신규·보존·브리핑 반영·raw 동반) · 카드번호/PII 별칭 거부 · 손상 스냅샷 불변 · 예산 갱신·state 연동·거부 · CLI 종료 코드·`--validate-snapshots` 연계.
