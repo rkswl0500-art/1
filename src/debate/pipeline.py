@@ -30,13 +30,13 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import archive, connectors, daily_digest, proactive, snapshots, status_page, weekly_brief
+from . import archive, connectors, daily_digest, proactive, signals as signals_mod, snapshots, status_page, weekly_brief
 from .watchers import calendar
 from .watchers.calendar import KST, coverage_range, query_range
 
 PIPELINE_SCHEMA = 1
 VERSION = "18"
-STAGE_ORDER = ("export", "snapshots", "inputs", "weekly", "digest", "proactive", "status")
+STAGE_ORDER = ("export", "snapshots", "inputs", "signals", "weekly", "digest", "proactive", "status")
 EXPORT_META = "export-meta.json"
 GOG_EXPORT_ARGS = ["gog", "--readonly", "--json", "--no-input", "calendar", "events", "primary"]
 CALENDAR_STALE_HOURS = connectors.CALENDAR_STALE_HOURS
@@ -299,7 +299,8 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     inp = {"calendar_rows": None, "cards": None, "budget": None, "degraded": ["calendar", "cards", "budget"],
            "status": []}
     cov = None
-    signals = None
+    threshold_signals = None
+    signal_feed = None
 
     # ① export (선택 — 실제 gog 읽기 전용 export). 실패하면 이전 원본을 쓰지 않는다.
     #    fetched_at(실제 조회 시각)은 기준 시각 now 와 별개다 — 기본 지금 시각, 테스트·재현은 clock 으로 주입.
@@ -326,7 +327,8 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     if export_ok:
         try:
             staged = Path(staging_ctx.name)
-            for name in ("raw-calendar.json", "raw-cards.json", "raw-budget.json", EXPORT_META):
+            for name in ("raw-calendar.json", "raw-cards.json", "raw-budget.json", "raw-signals.json",
+                         EXPORT_META):
                 path = src / name
                 if path.is_file():
                     (staged / name).write_bytes(path.read_bytes())
@@ -373,20 +375,63 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     cov, cov_notes = _coverage_for(now, window, coverage, export_meta if cal_usable else None)
     notes += cov_notes
 
-    if signals_path is not None:
+    # ③-b 시그널 (v22 선택 — src/snapshots 의 signals.json 또는 --pipeline-signals 경로). 기본 오프라인·읽기 전용.
+    #    스냅샷 모양이면 그대로 검증, 원본 피드 모양이면 오프라인으로 스냅샷 생성, 그 밖에는 기존 임계치 신호로 본다.
+    snap_signal_path = snap_dir / "signals.json" if snapshots_ok else None
+    if snap_signal_path is not None and snap_signal_path.is_file():
         try:
-            signals = proactive.normalize_signals(json.loads(Path(signals_path).read_text(encoding="utf8")))
+            data = signals_mod.read_snapshot(snap_signal_path)
+            summary = signals_mod.validate_signals(data, now=now, env=env)
+            signal_feed = data
+            outputs["signals_json"] = str(snap_signal_path)
+            stages["signals"] = {"ok": True, "skipped": False,
+                                  "detail": {"source": "snapshots", "fresh": summary["fresh"],
+                                             "stale": summary["stale"], "quarantined": summary["quarantined"]}}
+        except Exception as exc:  # noqa: BLE001
+            stages["signals"] = {"ok": False, "skipped": False, "error": _err(exc)}
+            notes.append(f"시그널 스냅샷 검증 실패: {_err(exc)}")
+    elif signals_path is not None:
+        try:
+            raw = json.loads(Path(signals_path).read_text(encoding="utf8"))
+            if signals_mod.looks_like_snapshot(raw):
+                summary = signals_mod.validate_signals(raw, now=now, env=env)
+                signal_feed = raw
+                stages["signals"] = {"ok": True, "skipped": False,
+                                      "detail": {"source": "snapshot", "fresh": summary["fresh"],
+                                                 "stale": summary["stale"], "quarantined": summary["quarantined"]}}
+            elif signals_mod.looks_like_signal_feed(raw):
+                built = signals_mod.build_snapshot([("pipeline", raw)], now=now, env=env)
+                summary = signals_mod.validate_signals(built, now=now, env=env)
+                path = signals_mod.write_snapshot(built, out / "signals")
+                signal_feed = built
+                outputs["signals_json"] = str(path)
+                stages["signals"] = {"ok": True, "skipped": False,
+                                      "detail": {"source": "feed", "fresh": summary["fresh"],
+                                                 "stale": summary["stale"], "quarantined": summary["quarantined"]}}
+            else:
+                threshold_signals = proactive.normalize_signals(raw)
+                stages["signals"] = {"ok": True, "skipped": False,
+                                      "detail": {"source": "thresholds", "count": len(threshold_signals)}}
         except Exception as exc:  # noqa: BLE001
             notes.append(f"신호 파일 무시: {_err(exc)}")
-            signals = None
+            stages["signals"] = {"ok": False, "skipped": False, "error": _err(exc)}
+    else:
+        stages["signals"] = {"ok": True, "skipped": True, "detail": "제공된 시그널 없음(선택 단계)"}
 
     cal_rows, cards, budget = inp["calendar_rows"], inp["cards"], inp["budget"]
 
     # ④ 주간 브리핑
     try:
+        transition = (env.get("SLACK_FREE_PLAN_DATE") or "").strip() or status_page.DEFAULT_FREE_PLAN_DATE
+        try:
+            free_plan = archive.free_plan_report(now, transition=transition)
+        except ValueError:
+            free_plan = None
+            notes.append("무료 플랜 전환일 형식 오류")
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             coverage=cov, paid_allowed=paid_allowed, show_titles=show_titles,
+            signals=signal_feed, free_plan=free_plan,
         )
         paths = weekly_brief.write_outputs(weekly, out / "weekly")
         outputs.update({f"weekly_{k}": str(v) for k, v in paths.items()})
@@ -400,7 +445,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     try:
         digest = daily_digest.build_digest(
             now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget,
-            fallback_status=None, paid_allowed=paid_allowed, window_hours=window,
+            fallback_status=None, paid_allowed=paid_allowed, window_hours=window, signals=signal_feed,
         )
         paths = daily_digest.write_outputs(digest, out / "digest")
         outputs.update({f"digest_{k}": str(v) for k, v in paths.items()})
@@ -412,8 +457,8 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     # ⑥ 능동 트리거(평가만 — 큐·게시 없음)
     try:
         triggers = proactive.evaluate(
-            now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget, signals=signals,
-            coverage=cov, paid_allowed=paid_allowed,
+            now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget, signals=threshold_signals,
+            coverage=cov, paid_allowed=paid_allowed, signal_feed=signal_feed, env=env,
         )
         _write_json(out / "proactive" / "proactive.json", triggers)
         archive._atomic_text(out / "proactive" / "proactive.txt", proactive.render_list(triggers, now) + "\n")
@@ -429,6 +474,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
         model = status_page.collect_status(
             now, root=out, env=env, calendar_rows=cal_rows, cards_snapshot=cards, budget_snapshot=budget,
             doctor_checks=[], do_doctor=False, calendar_coverage=cov,
+            signals=signal_feed if signal_feed is not None else None,
         )
         html_text = status_page.render_html(model)
         findings = status_page.pii_check_html(html_text, env)
@@ -498,7 +544,7 @@ def render_report(report: dict) -> str:
             age = f" · age {item.get('age_hours')}h" if item.get("age_hours") is not None else ""
             lines.append(f"- {item.get('name')}: {state} (source {item.get('source')}{age})")
     lines += ["", "## 산출물"]
-    for key in ("weekly_markdown", "digest_markdown", "proactive_txt", "status_html", "report_json"):
+    for key in ("weekly_markdown", "digest_markdown", "signals_json", "proactive_txt", "status_html", "report_json"):
         if report.get("outputs", {}).get(key):
             lines.append(f"- {key}: {report['outputs'][key]}")
     if report.get("report_error"):

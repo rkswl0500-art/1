@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, proactive, shifts, snapshots, status, weekly_brief
+from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, proactive, shifts, signals, snapshots, status, weekly_brief
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -173,6 +173,7 @@ class Daemon:
         if execution_mode(env) != "cloud" and self.gmail and self.filter_model not in OLLAMA.models:
             raise ValueError("GMAIL_MODEL")
         self.root, self.web, self.ledger, self.fake = root, web, ledger, fake
+        self._env = dict(env)                      # v20~v22: 시그널 설정 재검증에 같은 환경값을 쓴다
         self.channel = env.get("SLACK_CHANNEL", "C0CPX0X7BAL")
         self.quiet = notify.quiet_config(env)
         self.thresholds = _thresholds(env.get("ALERT_THRESHOLDS", "50,80"))
@@ -423,6 +424,27 @@ class Daemon:
             return None
         return daily_digest.load_json(path)
 
+    def _digest_signals(self, now):
+        """v22 — DIGEST_SNAPSHOT_DIR/signals.json 을 지금 규칙으로 검증해 돌려준다(없거나 못 믿으면 None)."""
+        try:
+            data = self._digest_snapshot("signals")
+            if data is None:
+                return None
+            signals.validate_signals(data, now=now, env=self._env)
+            return data
+        except (daily_digest.DigestInputError, signals.SignalError, ValueError, TypeError) as exc:
+            self.digest_last_error = f"signals: {type(exc).__name__}"[:160]
+            return None
+
+    def _free_plan_status(self, now):
+        """v22 — 주간 브리핑의 무료 플랜 상태 줄(실패하면 None)."""
+        from . import status_page
+        transition = (self._env.get("SLACK_FREE_PLAN_DATE") or "").strip() or status_page.DEFAULT_FREE_PLAN_DATE
+        try:
+            return archive.free_plan_report(now, transition=transition)
+        except ValueError:
+            return None
+
     def _live_budget_snapshot(self):
         """예산 스냅샷 파일이 없으면 지금 데몬의 실시간 예산 상태를 같은 모양으로 쓴다."""
         d = self.budget.data
@@ -469,7 +491,7 @@ class Daemon:
             deferred=self._digest_deferred(), cost_line=monitor.usage_line(self.root, self.budget, now),
             fallback_status=self.notifier.status_line(), paid_allowed=self.paid_allowed,
             lead_minutes=self.lead, agenda=self._digest_agenda(events, now), mail=mail_subjects or None,
-            window_hours=self.calendar_window_hours,
+            window_hours=self.calendar_window_hours, signals=self._digest_signals(now),
         )
         return daily_digest.render_markdown(digest), daily_digest.render_slack_blocks(digest)
 
@@ -584,7 +606,7 @@ class Daemon:
             triggers = proactive.evaluate(
                 now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, signals=signals,
                 thresholds=self.thresholds, lead_minutes=self.lead, paid_allowed=self.paid_allowed,
-                coverage=coverage,
+                coverage=coverage, signal_feed=self._digest_signals(now), env=self._env,
             )
         except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
@@ -842,7 +864,8 @@ class Daemon:
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             thresholds=self.thresholds, paid_allowed=self.paid_allowed, coverage=coverage,
-            show_titles=self.weekly_show_titles,
+            show_titles=self.weekly_show_titles, signals=self._digest_signals(now),
+            free_plan=self._free_plan_status(now),
         )
         markdown = weekly_brief.render_markdown(weekly)
         payload = weekly_brief.render_slack_blocks(weekly)
@@ -1813,6 +1836,17 @@ async def replay_week_cli(args):
         raise SystemExit(1)
 
 
+def replay_v22_cli(args):
+    """v22 지능형 코어 통합 E2E 리플레이 — 시그널·봇·파이프라인 연계 검증(외부 요청 0 · 유료 0)."""
+    from . import replay_v22
+
+    report = replay_v22.run_replay_v22(Path(args.out) if args.out else None)
+    print(replay_v22.render_markdown(report))
+    print(f"리포트 저장: {report['files']['markdown']} · {report['files']['json']}")
+    if not report["result"]["ok"]:
+        raise SystemExit(1)
+
+
 def _digest_now(raw):
     """--digest-now / --snapshots-now 공통: ISO 시각(없으면 지금 KST). 잘못된 값은 SystemExit."""
     now = datetime.now(calendar.KST)
@@ -2350,6 +2384,8 @@ def main():
                         help="v10 통합 E2E 리플레이 — 24시간 리플레이 + 무료 전환·폴백·preflight·통합 브리핑 검증(외부 요청 0)")
     parser.add_argument("--replay-week", action="store_true",
                         help="v16 7일(168시간) 3교대 카오스 & 풀스택 리플레이 (외부 요청 0 · 유료 0)")
+    parser.add_argument("--replay-v22", action="store_true",
+                        help="v22 지능형 코어 통합 E2E 리플레이 — 시그널·봇·조용한 시간·파이프라인 (외부 요청 0 · 유료 0)")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -2550,6 +2586,8 @@ def main():
         asyncio.run(replay_v11_cli(args))
     elif args.replay_week:
         asyncio.run(replay_week_cli(args))
+    elif args.replay_v22:
+        replay_v22_cli(args)
     else:
         asyncio.run(run(args))
 

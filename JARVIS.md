@@ -418,3 +418,16 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **기본 OFF** — `.env` `BOT_COMMANDS_ENABLED=1` 이어야 Slack 이벤트(`--bot-dry-run`)에 답한다. 로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작하며, 허용 목록이 설정돼 있으면 CLI 도 똑같이 대조한다(`--ask-user` · `--ask-channel` 기본 `local-cli`).
 - **CLI** — `--ask "<문장>" [--ask-user ID] [--ask-channel ID] [--ask-now ISO] [--ask-json]` · `--bot-dry-run event.json`(Slack Events API 페이로드 한 건 드라이런 — 게시 0) · 무시 대상: `bot_id`·`bot_message`·`message_changed`·`USLACKBOT`·지원하지 않는 이벤트·`missing_event_id`(차단).
 - **`tests/test_jarvis_v21.py` (44건)** — 명령 정규화 19종 · 8개 명령 응답(상태/보류/임대 만료/회로 열림/근무 보정·12시간/카드 신선·오래됨·없음/시그널 신선·오래됨·없음·손상/브리핑·주간/무료전환/도움말·모름) · 손상 스냅샷 생존 · 읽기 전용(파일 무변경) · 허용 목록 fail-closed · 이벤트 필터·enabled 게이트 · 중복 이벤트 · 쿨다운·속도 제한 · 잘못된 env · 절단 · XSS/멘션/PII 차단 · dry-run 어댑터 · CLI(--ask/JSON/허용 목록/--bot-dry-run).
+
+## v22 — 지능형 투자·생활 브리핑 연계 + 통합 E2E 리플레이
+
+- **`daily_digest`** — `build_digest(..., signals=None)`: 넘길 때만 `signals` 절이 붙는다(기존 호출·출력 불변). 신선·검증(`signals.usable_signals`) 항목만 출처·시각·링크와 함께, 오래됨·격리·미수집·검증 실패는 숨기지 않고 그대로 안내 + "형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님".
+- **`weekly_brief`** — `build_weekly(..., signals=None, free_plan=None)`: 일요일 21:00 투자 브리핑에 시그널 절(최대 8건 + 사실 확인 주의)과 Slack 무료 플랜 D-day·90일 경계 줄이 붙는다(둘 다 넘길 때만).
+- **`proactive`** — `signal_feed_triggers(signal_feed, now)`: FX·자산 단계 돌파(레벨≥1 · 12시간 쿨다운 · 날짜 얹제 키)와 뉴스 alert(168시간 쿨다운 · 같은 기사 영구 1회). 심각도 alert → **P0**, watch → **P1**. 스냅샷 검증 실패·미수집·오래됨이면 트리거 0(fail-closed). `evaluate(..., signal_feed=)` 에 배선, `queue_triggers` 가 `priority` 를 작업에 저장.
+- **`notify.priority`** — `notice="proactive"` 작업의 `priority`(P0/P1)를 따름(없으면 P1). 조용한 시간(23:00~07:00 기본 · 나이트 20:00~08:00 · 나이트 후 수면)에서 P0 는 통과·P1 은 보류.
+- **`status_page`** — `collect_status(..., signals=AUTO, bot_checks=AUTO)`: 시그널 패널(신선·검증만, 격리/미래/오래됨 건수, 오류·미수집 안내) + 봇 명령 준비 상태(켜짐/기본 꺼짐 · 허용 목록 설정 여부 · 명령 목록). 모든 문자열 `_esc` 이스케이프(XSS-safe).
+- **`pipeline`** — `STAGE_ORDER` 에 `signals` 단계 추가(선택 · 실패해도 다른 단계 계속). `src/raw-signals.json → snapshots/signals.json` 또는 `--pipeline-signals`(스냅샷·원본 피드·기존 임계치 리스트 자동 구분)으로 시그널을 받아 주간·통합 브리핑·능동 트리거·대시보드에 연결. `render_report` 산출물에 `signals_json` 추가.
+- **Daemon 배선** — `DIGEST_SNAPSHOT_DIR/signals.json` 을 검증해 통합 브리핑·주간 브리핑·능동 평가(`signal_feed`)에 넘긴다. 검증 실패·없음이면 시그널 절 없음 · 시그널 트리거 0(fail-closed). `SLACK_FREE_PLAN_DATE` 로 무료 플랜 상태 줄 계산.
+- **봇 (v21 보강)** — `브리핑`/`주간` 응답이 시그널·무료 플랜 절을 포함하고, `시그널` 응답 끝에 "형식·신선도 검증만 통과 — 사실 검증은 아님" 문구를 붙인다.
+- **`replay_v22.py` (`--replay-v22`)** — 62개 단언: 신선/오래됨/형식오류/모순 피드 · 중복 시그널·중복 Slack 이벤트 · 허용목록 밖 차단 · 429/타임아웃 회로 차단기(기존 스냅샷 보존) · 조용한 시간 P0 통과/P1 보류 · 쿨다운·멱등·발송 전 재검증 · `ALLOW_PAID_API=0`·실제 외부 HTTP 0 · 파이프라인 통합 · HTML·응답 XSS/PII 검사. 실행 중 `signals._default_http_get`/`_default_resolver` 를 차단 함수로 바꿔 실제 외부 호출 시도를 실측(0회)한다.
+- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 18건.

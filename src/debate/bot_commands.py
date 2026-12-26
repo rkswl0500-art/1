@@ -451,6 +451,7 @@ def _signal_lines(ctx: dict) -> list[str]:
         lines.append(f"  · {signals.render_signal_line(rec)}")
     if len(usable) > 6:
         lines.append(f"  · 외 {len(usable) - 6}건")
+    lines.append("(형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님)")
     return lines
 
 
@@ -458,7 +459,7 @@ def _briefing_lines(ctx: dict) -> list[str]:
     now = ctx["now"]
     digest = daily_digest.build_digest(
         now, calendar_rows=ctx.get("calendar_rows"), cards_snapshot=ctx.get("cards"),
-        budget=ctx.get("budget"),
+        budget=ctx.get("budget"), signals=ctx.get("signals"),
     )
     lines = [digest["title"]]
     for warning in (digest.get("warnings") or [])[:3]:
@@ -476,7 +477,8 @@ def _weekly_lines(ctx: dict) -> list[str]:
     now = ctx["now"]
     weekly = weekly_brief.build_weekly(
         now, calendar_rows=ctx.get("calendar_rows"), cards_snapshot=ctx.get("cards"),
-        budget=ctx.get("budget"), usage_rows=None,
+        budget=ctx.get("budget"), usage_rows=None, signals=ctx.get("signals"),
+        free_plan=ctx.get("free_plan"),
     )
     lines = [weekly["title"] + " (미리보기)"]
     for warning in (weekly.get("warnings") or [])[:3]:

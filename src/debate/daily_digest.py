@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 
-from . import archive, briefing
+from . import archive, briefing, signals as signal_mod
 from .watchers.calendar import KST, WINDOW_HOURS as CALENDAR_WINDOW_HOURS, entries
 
 SCHEMA = 1
@@ -424,12 +424,49 @@ def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 8
     return {"warnings": warnings, "lines": lines, "deferred_count": len(deferred_list)}
 
 
-# ── 조립 ────────────────────────────────────────────────────────────────────
+# ── ④ 환율·반도체·정책 시그널 (v22) ─────────────────────────────────────────
+def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None) -> dict:
+    """시그널 스냅샷 → 짧은 줄 목록. **신선·검증 항목만** 보여 주고 오래됨/미수집은 숨기지 않는다.
+
+    실패·미수집·오래됨을 '없음'으로 뭉개지 않고 그대로 드러낸다. 출처 링크·시각은 레코드에 있던 값 그대로.
+    """
+    now = now.astimezone(KST)
+    if signals_data is None:
+        return {"lines": ["시그널 스냅샷 없음 — 아직 수집하지 않았어요(미수집)"], "warnings": [],
+                "fresh": 0, "stale": 0, "quarantined": 0}
+    try:
+        usable = signal_mod.usable_signals(signals_data, now=now, env=env)
+        summary = signal_mod.validate_signals(signals_data, now=now, env=env)
+    except signal_mod.SignalError as exc:
+        return {"lines": [f"시그널 스냅샷이 검증을 통과하지 못했어요 ({str(exc)[:80]}) — 쓰지 않았어요"],
+                "warnings": ["시그널 스냅샷 검증 실패"], "fresh": 0, "stale": 0, "quarantined": 0}
+    lines: list[str] = []
+    warnings: list[str] = []
+    if not usable:
+        lines.append("지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.")
+    for rec in usable[:limit]:
+        lines.append(signal_mod.render_signal_line(rec))
+    if len(usable) > limit:
+        lines.append(f"· 외 {len(usable) - limit}건")
+    if summary["stale"]:
+        lines.append(f"오래된 시그널 {summary['stale']}건 제외 — 다시 수집이 필요해요")
+        warnings.append(f"시그널 오래됨 {summary['stale']}건 제외")
+    if summary["future"]:
+        lines.append(f"미래 시각 시그널 {summary['future']}건 제외")
+    if summary["quarantined"]:
+        lines.append(f"검증에서 격리한 항목 {summary['quarantined']}건")
+    lines.append("형식·신선도 검증만 통과한 항목 — 출처 내용의 사실 검증은 아님")
+    return {"lines": lines, "warnings": warnings, "fresh": len(usable), "stale": summary["stale"],
+            "quarantined": summary["quarantined"]}
+
+
+# ── 조립 ──────────────────────────────────────────────────────────────────
 def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None,
                  deferred=None, cost_line=None, fallback_status=None, thresholds=(50, 80),
                  paid_allowed: bool = False, lead_minutes: int = SHIFT_LEAD_MINUTES,
                  sample_sources: list[str] | None = None, agenda: list[str] | None = None,
-                 mail: list[str] | None = None, window_hours: int = SHIFT_HORIZON_HOURS) -> dict:
+                 mail: list[str] | None = None, window_hours: int = SHIFT_HORIZON_HOURS,
+                 signals=None) -> dict:
     """세 갈래 입력을 한 통의 출근 전 브리핑으로 조립한다. 네트워크를 쓰지 않는다."""
     now = now.astimezone(KST)
     plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes, horizon_hours=window_hours)
@@ -441,11 +478,18 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         {"id": "cards", "title": "카드·고정비", "lines": _card_lines(cards)},
         {"id": "api", "title": "API 한도·비용·결제", "lines": api["warnings"] + api["lines"]},
     ]
+    sig_block = None
+    if signals is not None:
+        sig_block = signal_lines(signals, now)
+        sections.append({"id": "signals", "title": "환율·반도체·정책 시그널",
+                         "lines": sig_block["lines"]})
     if mail:
         sections.append({"id": "mail", "title": "중요 메일", "lines": [s[:100] for s in mail[:5]]})
     if agenda:
         sections.append({"id": "agenda", "title": "다음 일정", "lines": [s[:100] for s in agenda[:5]]})
     warnings = list(cards.get("warnings") or []) + list(api["warnings"])
+    if sig_block:
+        warnings += list(sig_block["warnings"])
     title = f"출근 60분 전 통합 브리핑 · {now:%m/%d %H:%M} KST"
     if plan.get("next"):
         s = plan["next"]
@@ -463,6 +507,9 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
                   "overdue_count": len(cards.get("overdue_fixed_costs") or [])},
         "api": {"warnings": api["warnings"], "deferred_count": api["deferred_count"]},
     }
+    if sig_block is not None:
+        digest["signals"] = {"fresh": sig_block["fresh"], "stale": sig_block["stale"],
+                             "quarantined": sig_block["quarantined"]}
     return digest
 
 

@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 from datetime import date, datetime, timedelta
 
-from . import daily_digest, shifts, snapshots
+from . import daily_digest, shifts, snapshots, signals as signal_mod
 from .watchers.calendar import KST
 
 DEFAULT_COOLDOWN_HOURS = 24
@@ -38,6 +38,9 @@ D1_COOLDOWN_HOURS = 12
 #: 월요일에 보냈으면 같은 주 일요일에도 쿨다운 안이라 다시 나가지 않는다(6일이면 144h 뒤 재발송 됨).
 WEEKLY_FATIGUE_COOLDOWN_HOURS = 168
 SIGNAL_MAX_AGE_HOURS = 24
+#: v22 — 시그널 피드 트리거 쿨다운(시간): FX 단계 돌파 12시간, 뉴스 경보 168시간(같은 기사는 한 번만)
+FX_SIGNAL_COOLDOWN_HOURS = 12
+NEWS_ALERT_COOLDOWN_HOURS = 168
 FUTURE_SKEW_MINUTES = 5
 RECORD_KEEP_DAYS = 30
 CARD_STALE_HOURS = 48
@@ -89,9 +92,9 @@ def _fmt_num(value: float) -> str:
 
 
 def _trigger(tid, kind, score, title, message, *, cooldown=DEFAULT_COOLDOWN_HOURS, expires=None,
-             dedupe_keys=(), source="") -> dict:
+             dedupe_keys=(), source="", priority="P1") -> dict:
     return {
-        "id": tid, "type": kind, "score": max(0, min(100, int(score))), "priority": "P1",
+        "id": tid, "type": kind, "score": max(0, min(100, int(score))), "priority": priority if priority in {"P0", "P1"} else "P1",
         "title": title, "message": _safe(message), "cooldown_hours": cooldown,
         "expires": expires.astimezone(KST).isoformat() if isinstance(expires, datetime) else None,
         "dedupe_keys": list(dedupe_keys), "source": source,
@@ -275,6 +278,61 @@ def threshold_triggers(signals: list[dict] | None, now: datetime) -> list[dict]:
     return out
 
 
+def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
+    """v22 — 검증된 시그널 스냅샷의 트리거: FX 단계 돌파(level≥1) · 고심각도(alert) 뉴스·정책 경보.
+
+    - **fail-closed**: 스냅샷 검증 실패·미수집이면 아무 트리거도 내지 않는다(숫자를 지어내지 않음).
+    - 신선·검증(`signals.usable_signals`) 항목만 본다.
+    - 심각도 alert → P0(조용한 시간에도 통과), watch 이하(FX 1단계 등) → P1(조용한 시간 보류).
+    - 멱등: FX 는 `signal:fx:<pair>:l<level>` + 날짜 얹제 키, 뉴스 경보는 `news_alert:<dedupe_key>`(같은 기사는 한 번만,
+      쿨다운 168시간).
+    """
+    if not isinstance(signal_feed, dict):
+        return []
+    now = _kst(now)
+    try:
+        usable = signal_mod.usable_signals(signal_feed, now=now, env=env)
+    except signal_mod.SignalError:
+        return []
+    out: list[dict] = []
+    day = now.date().isoformat()
+    for rec in usable:
+        severity = rec.get("severity")
+        priority = "P0" if severity == "alert" else "P1"
+        if rec.get("category") in {"fx", "asset"} and isinstance(rec.get("level"), int) and rec["level"] >= 1:
+            if severity == "info":
+                continue
+            label = rec.get("label") or rec["id"]
+            value = rec["value"]
+            number = str(int(value)) if float(value).is_integer() else f"{value:g}"
+            threshold = rec.get("threshold")
+            if threshold is not None:
+                title = f"{label} 기준 {threshold:g} 돌파"
+                message = f"{label} {number}{rec.get('unit') or ''} — 기준 {threshold:g} 돌파 (레벨 {rec['level']}). "
+            else:
+                title = f"{label} {severity} 시그널"
+                message = f"{label} {number}{rec.get('unit') or ''} — {severity} 시그널. "
+            if rec.get("delta") is not None:
+                sign = "+" if rec["delta"] >= 0 else ""
+                message += f"변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%). "
+            message += f"출처 {rec.get('source')} · {str(rec.get('observed_at'))[:16].replace('T', ' ')}"
+            tid = f"signal:{rec['id']}:l{rec['level']}"
+            out.append(_trigger(
+                tid, "signal_fx", 66 + min(rec["level"] * 6, 18), title,
+                message, cooldown=FX_SIGNAL_COOLDOWN_HOURS, expires=now + timedelta(hours=24),
+                dedupe_keys=[f"signal:{rec['id']}:l{rec['level']}:{day}"], source="signals", priority=priority,
+            ))
+        elif rec.get("category") == "news" and severity == "alert":
+            dedupe = rec.get("dedupe_key") or rec.get("id")
+            out.append(_trigger(
+                f"news_alert:{dedupe}", "signal_news", 85, "반도체·정책 경보",
+                f"{rec.get('title')} · 출처 {rec.get('source')} · {str(rec.get('published_at'))[:16].replace('T', ' ')}",
+                cooldown=NEWS_ALERT_COOLDOWN_HOURS, expires=now + timedelta(hours=72),
+                dedupe_keys=[f"news_alert:{dedupe}"], source="signals", priority="P0",
+            ))
+    return out
+
+
 def fatigue_triggers(shift_plan: dict | None, now: datetime) -> list[dict]:
     """연속 교대 · 짧은 휴식 · 주간 과로(주간 근무시간은 coverage 로 검증된 경우만 나온다)."""
     out = []
@@ -333,7 +391,8 @@ def pre_shift_triggers(shift_plan: dict | None, now: datetime) -> list[dict]:
 
 
 def evaluate(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, signals=None,
-             thresholds=(50, 80), lead_minutes: int = 60, coverage=None, paid_allowed: bool = False) -> list[dict]:
+             thresholds=(50, 80), lead_minutes: int = 60, coverage=None, paid_allowed: bool = False,
+             signal_feed=None, env=None) -> list[dict]:
     """모든 규칙을 돌려 지금 말 걸 만한 트리거를 점수 내림차순으로 돌려준다(상태 없음 — 순수 함수).
 
     카드 스냅샷은 보내기 전에 **v12 화이트리스트 검증**을 거치고, `as_of` 가 미래 시각이면 거부한다.
@@ -354,6 +413,7 @@ def evaluate(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=N
     triggers += fixed_cost_triggers(cards_summary, now)
     triggers += budget_triggers(budget, now, thresholds=thresholds, paid_allowed=paid_allowed)
     triggers += threshold_triggers(signals, now)
+    triggers += signal_feed_triggers(signal_feed, now, env=env)      # v22 — 검증된 환율·정책 시그널
     triggers += fatigue_triggers(shift_plan, now)
     triggers += pre_shift_triggers(shift_plan, now)
     triggers.sort(key=lambda t: (-t["score"], t["id"]))
@@ -458,7 +518,8 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
         state["jobs"][key] = {
             "notice": "proactive", "thread": None, "body": trigger["message"],
             "proactive_id": trigger["id"], "proactive_type": trigger["type"],
-            "score": trigger["score"], "expires": trigger.get("expires"),
+            "score": trigger["score"], "priority": trigger.get("priority", "P1"),
+            "expires": trigger.get("expires"),
         }
         records[trigger["id"]] = {"last_attempt": now.isoformat(), "score": trigger["score"],
                                   "type": trigger["type"]}

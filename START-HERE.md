@@ -78,3 +78,4 @@ WATCH_CALENDAR=1
 - 대시보드 HTML 은 실데이터가 들어가므로 `reports/`(무시된 경로) 또는 저장소 밖에만 씁니다 — 공개 Git 에 커밋하지 않습니다.
 
 자세한 설명은 `GUIDE.md`(처음 설치) · `JARVIS.md`(기능별) · `RECOVERY.md`(장애 조치) · `CLOUD.md`(클라우드) 를 보세요.
+- v20~v22 지능형 코어 스위치(모두 **기본 OFF**): `SIGNALS_ENABLED=0` (실공개 피드 수집만 켬 — 오프라인 픽스처·`--ask`·`--replay-v22` 는 스위치 없이 안전) · `BOT_COMMANDS_ENABLED=0` (Slack 봇 응답만 켬 — 로컬 `--ask` 는 명시 실행이라 항상 가능). 켤 때는 `BOT_ALLOWED_USERS`·`BOT_ALLOWED_CHANNELS` 로 허용 범위를 먼저 정하고, `--replay-v22` 로 오프라인 리허설을 한 번 돌린 뒤 켭니다.

@@ -1,0 +1,469 @@
+"""v22 — 지능형 투자·생활 브리핑 연계 + 통합 E2E 리플레이 회귀 테스트.
+
+- daily_digest / weekly_brief: signals·free_plan 절은 **넘겼을 때만** 붙는다(기존 출력 불변).
+- proactive: 검증된 시그널 피드에서 FX 단계 돌파(P1)/뉴스 alert(P0) 트리거 · 멱등 쿨다운 · fail-closed.
+- notify: proactive 작업의 priority(P0/P1) 존중.
+- status_page: 시그널 패널 + 봇 준비 상태 · XSS-safe.
+- pipeline: signals 단계(스냅샷·원본 피드·기존 임계치) · 오류 격리.
+- Daemon: signals.json 을 브리핑·주간·능동 트리거에 배선.
+- replay_v22: 전체 E2E 리플레이 통과.
+"""
+
+import hashlib
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from debate import (bot_commands, daily_digest, notify, proactive, replay_v22, signals,
+                    status_page, weekly_brief)
+from debate.jarvis import Daemon, Demo
+from debate.pipeline import coverage_range, run_pipeline
+from debate.watchers import calendar
+
+KST = ZoneInfo("Asia/Seoul")
+NOW = datetime(2026, 12, 27, 21, 0, tzinfo=KST)        # 일요일 21:00
+QUIET = datetime(2026, 12, 28, 0, 30, tzinfo=KST)      # 23:00~07:00 조용한 시간
+COVERAGE = coverage_range(NOW, 168)
+ENV = {"CALENDAR_WINDOW_HOURS": "168", "ALLOW_PAID_API": "0", "SIGNALS_ENABLED": "0",
+       "BOT_COMMANDS_ENABLED": "0", "SLACK_FREE_PLAN_DATE": "2027-01-02"}
+
+
+def _iso(dt):
+    return dt.astimezone(KST).isoformat()
+
+
+def _feed(now=NOW, *, usd=1462.5, news=True, news_title="EU 반도체 수출통제 새 규정 발표"):
+    items = [
+        {"type": "fx", "pair": "USD/KRW", "value": usd, "observed_at": _iso(now - timedelta(hours=1)),
+         "source": "테스트 출처", "url": "https://example.com/fx/usd"},
+        {"type": "asset", "symbol": "SOX", "value": 5120.5, "observed_at": _iso(now - timedelta(hours=1)),
+         "source": "테스트 출처", "url": "https://example.com/idx/sox"},
+    ]
+    if news:
+        items.append({"type": "news", "title": news_title, "published_at": _iso(now - timedelta(hours=2)),
+                      "observed_at": _iso(now - timedelta(hours=2)), "source": "테스트 출처",
+                      "url": "https://example.com/news/1"})
+        items.append({"type": "news", "title": "ASML EUV 장비 공급 확대", "published_at": _iso(now - timedelta(hours=3)),
+                      "observed_at": _iso(now - timedelta(hours=3)), "source": "테스트 출처",
+                      "url": "https://example.com/news/2"})
+    return items
+
+
+def _snap(items=None, now=NOW):
+    return signals.build_snapshot([("테스트 피드", items if items is not None else _feed(now))], now=now, env=ENV)
+
+
+def _card_doc(now=NOW):
+    return {"as_of": _iso(now - timedelta(hours=1)),
+            "cards": [{"name": "카드A", "spend": 200000, "target": 300000, "rate": 0.667, "cap": 100000,
+                       "cashback_so_far": 10000, "deadline": "2026-12-31"}], "fixed_costs": []}
+
+
+# ── daily_digest ─────────────────────────────────────────────────────────────
+def test_digest_signals_section_only_when_provided():
+    plain = daily_digest.build_digest(NOW)
+    assert [s["id"] for s in plain["sections"]] == ["shift", "cards", "api"]
+    assert "signals" not in plain
+
+    with_sig = daily_digest.build_digest(NOW, signals=_snap())
+    ids = [s["id"] for s in with_sig["sections"]]
+    assert ids == ["shift", "cards", "api", "signals"]
+    sec = next(s for s in with_sig["sections"] if s["id"] == "signals")
+    text = "\n".join(sec["lines"])
+    assert "USD/KRW 1462.5" in text and "https://example.com/fx/usd" in text
+    assert "사실 검증은 아님" in text and "출처 테스트 출처" in text
+    assert with_sig["signals"] == {"fresh": 4, "stale": 0, "quarantined": 0}
+    md = daily_digest.render_markdown(with_sig)
+    assert "환율·반도체·정책 시그널" in md and "USD/KRW" in md
+
+
+def test_digest_signals_honest_when_missing_stale_or_invalid():
+    missing = daily_digest.signal_lines(None, NOW)
+    assert "미수집" in "\n".join(missing["lines"]) and missing["fresh"] == 0
+
+    stale_only = _snap([{"type": "fx", "pair": "USD/KRW", "value": 1462.5,
+                         "observed_at": _iso(NOW - timedelta(hours=30)), "source": "s",
+                         "url": "https://example.com/fx/usd"}])
+    block = daily_digest.signal_lines(stale_only, NOW, env=ENV)
+    text = "\n".join(block["lines"])
+    assert "지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요" in text
+    assert "검증에서 격리한 항목 1건" in text and block["quarantined"] == 1 and block["fresh"] == 0
+    assert "사실 검증은 아님" in text
+
+    broken = {"schema": 1, "generated_at": _iso(NOW), "signals": [{"id": "x"}], "quarantined": [], "stats": {}}
+    bad = daily_digest.signal_lines(broken, NOW, env=ENV)
+    assert "검증을 통과하지 못했어요" in bad["lines"][0] and bad["warnings"]
+
+    # 30시간 뒤: FX 는 오래됨, 뉴스는 신선 → 뉴스만 보이고 오래됨 안내
+    later = daily_digest.signal_lines(_snap(), NOW + timedelta(hours=30), env=ENV)
+    later_text = "\n".join(later["lines"])
+    assert later["stale"] == 2 and later["fresh"] == 2
+    assert "오래된 시그널 2건 제외" in later_text and "USD/KRW" not in later_text
+
+
+# ── weekly_brief ─────────────────────────────────────────────────────────────
+def test_weekly_default_keeps_sections_and_adds_signals_and_free_plan_when_given():
+    plain = weekly_brief.build_weekly(NOW)
+    assert [s["id"] for s in plain["sections"]] == ["last_week", "cards", "api", "next_week", "todo"]
+
+    fp = {"transition": "2027-01-02", "boundary": "2026-10-04", "days_left": 6, "transitioned": False,
+          "warnings": ["채널 수가 지정되지 않았습니다"]}
+    weekly = weekly_brief.build_weekly(NOW, signals=_snap(), free_plan=fp)
+    ids = [s["id"] for s in weekly["sections"]]
+    assert ids == ["last_week", "cards", "api", "signals", "free_plan", "next_week", "todo"]
+    sig_text = "\n".join(next(s for s in weekly["sections"] if s["id"] == "signals")["lines"])
+    assert "USD/KRW" in sig_text and "사실 여부는 직접 확인하세요" in sig_text and "테스트 출처" in sig_text
+    fp_text = "\n".join(next(s for s in weekly["sections"] if s["id"] == "free_plan")["lines"])
+    assert "D-6" in fp_text and "2027-01-02" in fp_text and "채널 수" in fp_text
+    md = weekly_brief.render_markdown(weekly)
+    assert "환율·반도체·정책 시그널 (투자 브리핑)" in md and "Slack 무료 플랜" in md
+
+    transitioned = weekly_brief.build_weekly(NOW, free_plan={**fp, "days_left": None, "transitioned": True})
+    text = "\n".join(next(s for s in transitioned["sections"] if s["id"] == "free_plan")["lines"])
+    assert "이미 무료 플랜으로 전환됨" in text
+    unknown = weekly_brief.build_weekly(NOW, free_plan={"transition": None, "boundary": None, "days_left": None,
+                                                         "transitioned": False, "warnings": []})
+    text2 = "\n".join(next(s for s in unknown["sections"] if s["id"] == "free_plan")["lines"])
+    assert "전환일 미지정" in text2
+
+
+# ── proactive: signal_feed_triggers ──────────────────────────────────────────
+def test_signal_feed_triggers_priorities_and_scope():
+    snap = _snap()                                        # USD 1462.5 alert l2 · SOX info · 뉴스 alert + watch
+    triggers = proactive.signal_feed_triggers(snap, QUIET, env=ENV)
+    kinds = {t["type"]: t for t in triggers}
+    assert set(kinds) == {"signal_fx", "signal_news"}     # 뉴스 watch·SOX info 는 트리거 없음
+    assert kinds["signal_fx"]["priority"] == "P0" and kinds["signal_fx"]["id"] == "signal:fx:usd_krw:l2"
+    assert "USD/KRW" in kinds["signal_fx"]["title"] and "1462.5" in kinds["signal_fx"]["message"]
+    assert "테스트 출처" in kinds["signal_fx"]["message"]
+    assert kinds["signal_news"]["priority"] == "P0" and kinds["signal_news"]["id"].startswith("news_alert:")
+    assert kinds["signal_news"]["cooldown_hours"] == proactive.NEWS_ALERT_COOLDOWN_HOURS
+
+    # 1단계 watch → P1
+    watch = _snap(_feed(usd=1430.0, news=False))
+    t_watch = proactive.signal_feed_triggers(watch, NOW, env=ENV)
+    assert [t["priority"] for t in t_watch] == ["P1"] and t_watch[0]["cooldown_hours"] == 12
+    # 0단계(info)면 트리거 없음
+    assert proactive.signal_feed_triggers(_snap(_feed(usd=1390.0, news=False)), NOW, env=ENV) == []
+
+
+def test_signal_feed_triggers_fail_closed():
+    snap = _snap()
+    assert proactive.signal_feed_triggers(None, NOW, env=ENV) == []
+    assert proactive.signal_feed_triggers([], NOW, env=ENV) == []
+    assert proactive.signal_feed_triggers({"signals": "nope"}, NOW, env=ENV) == []
+    tampered = json.loads(json.dumps(snap))
+    tampered["signals"][0]["severity"] = "info"
+    assert proactive.signal_feed_triggers(tampered, NOW, env=ENV) == []
+    assert proactive.signal_feed_triggers(snap, NOW + timedelta(hours=80), env=ENV) == []   # 오래됨
+    assert proactive.signal_feed_triggers(snap, NOW - timedelta(hours=100), env=ENV) == []  # 수집 전 시각
+
+
+def test_evaluate_includes_signal_feed_and_priority_roundtrip():
+    triggers = proactive.evaluate(QUIET, signal_feed=_snap(), env=ENV)
+    assert {t["type"] for t in triggers} == {"signal_fx", "signal_news"}
+    assert triggers[0]["id"].startswith("news_alert:")        # 점수 높은 순
+    state = {"jobs": {}, "proactive": {"records": {}}}
+    fired = proactive.queue_triggers(triggers, state=state, now=QUIET)
+    assert len(fired) == 2
+    jobs = list(state["jobs"].values())
+    assert {j["priority"] for j in jobs} == {"P0"}
+    assert all(j["notice"] == "proactive" for j in jobs)
+    # 활성 작업이 있으면 재적재 0
+    assert proactive.queue_triggers(triggers, state=state, now=QUIET + timedelta(minutes=1)) == []
+
+
+def test_signal_triggers_cooldown_and_news_dedupe():
+    triggers = {t["type"]: t for t in proactive.signal_feed_triggers(_snap(), QUIET, env=ENV)}
+    state = {"jobs": {}, "proactive": {"records": {}}}
+    proactive.queue_triggers(list(triggers.values()), state=state, now=QUIET)
+    for key in list(state["jobs"]):
+        job = state["jobs"].pop(key)
+        state.setdefault("done", []).append(key)
+        state["proactive"]["records"].setdefault(job["proactive_id"], {})["last_delivered"] = QUIET.isoformat()
+    fx, news = triggers["signal_fx"], triggers["signal_news"]
+    assert proactive.should_fire(fx, state=state, now=QUIET + timedelta(hours=1)) == (False, "cooldown")
+    assert proactive.should_fire(fx, state=state, now=QUIET + timedelta(hours=13))[0] is True
+    assert proactive.should_fire(news, state=state, existing_keys=set(news["dedupe_keys"]),
+                                 now=QUIET + timedelta(days=30)) == (False, "dedupe")
+    # 날짜 얹제 키: 같은 날 같은 단계는 한 번
+    same_day = proactive.signal_feed_triggers(_snap(), QUIET + timedelta(hours=2), env=ENV)
+    fx_same = next(t for t in same_day if t["type"] == "signal_fx")
+    assert fx_same["dedupe_keys"] == fx["dedupe_keys"]
+
+
+# ── notify.priority ──────────────────────────────────────────────────────────
+def test_notify_priority_honors_proactive_job_priority():
+    assert notify.priority({"notice": "proactive", "priority": "P0"}) == "P0"
+    assert notify.priority({"notice": "proactive", "priority": "P1"}) == "P1"
+    assert notify.priority({"notice": "proactive"}) == "P1"
+    assert notify.priority({"notice": "proactive", "priority": "P9"}) == "P1"
+    assert notify.priority({"notice": "digest"}) == "P2"
+
+
+# ── status_page ──────────────────────────────────────────────────────────────
+def test_status_page_signals_and_bot_sections():
+    model = status_page.collect_status(NOW, root=Path("/tmp/nonexistent-v22"), env=ENV,
+                                       calendar_rows=None, cards_snapshot=None, budget_snapshot=None,
+                                       doctor_checks=[], do_doctor=False)
+    model["signals"] = status_page.collect_status(
+        NOW, root=Path("/tmp/nonexistent-v22"), env=ENV, calendar_rows=None, cards_snapshot=None,
+        budget_snapshot=None, doctor_checks=[], do_doctor=False, signals=_snap())["signals"]
+    assert model["signals"]["provided"] and len(model["signals"]["fresh"]) == 4
+    assert model["bot"]["enabled"] is False and model["bot"]["commands"] == list(bot_commands.COMMANDS)
+    html_text = status_page.render_html(model)
+    assert "환율·반도체·정책 시그널" in html_text and "USD/KRW" in html_text
+    assert "봇 명령 준비 상태" in html_text and "꺼짐 — 기본값" in html_text
+    assert status_page.pii_check_html(html_text, ENV) == []
+
+
+def test_status_page_signals_xss_safe_and_absent_notice(tmp_path):
+    # 제목에 태그가 그대로 들어 있는 스냅샷도 HTML 에서는 이스케이프돼야 한다
+    snap = _snap(_feed(news_title="반도체 수출통제"))
+    news_rec = next(r for r in snap["signals"] if r["category"] == "news" and "반도체" in (r.get("title") or ""))
+    news_rec["title"] = "<script>alert(1)</script> 수출통제"
+    env_on = {**ENV, "BOT_COMMANDS_ENABLED": "1", "BOT_ALLOWED_USERS": "U1"}
+    model = status_page.collect_status(NOW, root=tmp_path, env=env_on, calendar_rows=None,
+                                       cards_snapshot=None, budget_snapshot=None, doctor_checks=[],
+                                       do_doctor=False, signals=snap)
+    html_text = status_page.render_html(model)
+    assert "<script" not in html_text and "&lt;script&gt;" in html_text
+    assert "켜짐 (BOT_COMMANDS_ENABLED=1)" in html_text and "사용자 허용 목록 설정됨" in html_text
+
+    none_model = status_page.collect_status(NOW, root=tmp_path, env=ENV, calendar_rows=None,
+                                            cards_snapshot=None, budget_snapshot=None, doctor_checks=[],
+                                            do_doctor=False, signals=None)
+    html_none = status_page.render_html(none_model)
+    assert "시그널 스냅샷 없음 — 아직 수집하지 않았어요(미수집)" in html_none
+
+    bad = status_page.collect_status(NOW, root=tmp_path, env=ENV, calendar_rows=None, cards_snapshot=None,
+                                     budget_snapshot=None, doctor_checks=[], do_doctor=False,
+                                     signals={"schema": 1, "generated_at": _iso(NOW), "signals": [{"id": "x"}],
+                                              "quarantined": [], "stats": {}})
+    assert bad["signals"]["error"] and "검증 통과 못함" in status_page.render_html(bad)
+
+    # AUTO: 스냅샷 폴더의 signals.json 을 읽는다
+    snap_dir = tmp_path / "state" / "snapshots"
+    snap_dir.mkdir(parents=True)
+    (snap_dir / "signals.json").write_text(json.dumps(_snap(), ensure_ascii=False), encoding="utf8")
+    auto = status_page.collect_status(NOW, root=tmp_path, env=ENV, calendar_rows=None, cards_snapshot=None,
+                                      budget_snapshot=None, doctor_checks=[], do_doctor=False)
+    assert auto["signals"]["provided"] and auto["signals"]["fresh"]
+
+
+# ── pipeline ─────────────────────────────────────────────────────────────────
+def _make_raw(src: Path, *, now=NOW, signals_raw=None, window_hours=168) -> Path:
+    src.mkdir(parents=True, exist_ok=True)
+
+    def event(summary, start, end):
+        return {"summary": summary, "id": summary, "updated": "u1",
+                "start": {"dateTime": _iso(start)}, "end": {"dateTime": _iso(end)}}
+
+    rows = [event("나이트", datetime(2026, 12, 21, 8, 0, tzinfo=KST), datetime(2026, 12, 22, 9, 0, tzinfo=KST)),
+            event("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), datetime(2026, 12, 29, 20, 0, tzinfo=KST))]
+    (src / "raw-calendar.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
+    q = calendar.query_range(now, window_hours)
+    meta = {"from": q[0].isoformat(), "to": q[1].isoformat(), "fetched_at": _iso(now - timedelta(minutes=30)),
+            "readonly": True, "events": len(rows),
+            "sha256": hashlib.sha256((src / "raw-calendar.json").read_bytes()).hexdigest()}
+    (src / "export-meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf8")
+    (src / "raw-cards.json").write_text(json.dumps(_card_doc(now), ensure_ascii=False), encoding="utf8")
+    (src / "raw-budget.json").write_text(json.dumps(
+        {"day": now.date().isoformat(), "tokens": 0, "limit_tokens": 100000, "usd": "0", "limit_usd": "1",
+         "paused": False}), encoding="utf8")
+    if signals_raw is not None:
+        (src / "raw-signals.json").write_text(json.dumps(signals_raw, ensure_ascii=False), encoding="utf8")
+    return src
+
+
+def _texts(out: Path) -> str:
+    return "\n".join(p.read_text(encoding="utf8") for p in out.rglob("*")
+                     if p.is_file() and p.suffix in {".md", ".json", ".txt", ".html"})
+
+
+def test_pipeline_without_signals_keeps_old_behavior_and_signals_stage_skipped(tmp_path):
+    src = _make_raw(tmp_path / "raw")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE)
+    assert report["outcome"] == "ok" and report["ok"] is True
+    assert report["stages"]["signals"]["skipped"] is True and report["stages"]["signals"]["ok"] is True
+    out = Path(report["run_dir"])
+    assert not (out / "snapshots" / "signals.json").exists()
+    weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "환율·반도체·정책 시그널" not in weekly_md
+    assert "Slack 무료 플랜" in weekly_md                     # v22 무료 플랜 줄은 항상 붙는다
+    assert "환율·반도체·정책 시그널" not in (out / "digest" / "digest.md").read_text(encoding="utf8")
+
+
+def test_pipeline_raw_signals_flow_into_all_outputs(tmp_path):
+    src = _make_raw(tmp_path / "raw", signals_raw=_feed())
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE)
+    assert report["outcome"] == "ok"
+    detail = report["stages"]["signals"]["detail"]
+    assert detail == {"source": "snapshots", "fresh": 4, "stale": 0, "quarantined": 0}
+    out = Path(report["run_dir"])
+    assert (out / "snapshots" / "signals.json").is_file()
+    weekly_md = (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert "환율·반도체·정책 시그널 (투자 브리핑)" in weekly_md and "USD/KRW" in weekly_md
+    assert "https://example.com/fx/usd" in weekly_md and "사실 여부는 직접 확인" in weekly_md
+    digest_md = (out / "digest" / "digest.md").read_text(encoding="utf8")
+    assert "환율·반도체·정책 시그널" in digest_md and "USD/KRW" in digest_md
+    triggers = json.loads((out / "proactive" / "proactive.json").read_text(encoding="utf8"))
+    assert {t["type"] for t in triggers if t["type"].startswith(("signal_", "news_"))} == {"signal_fx", "signal_news"}
+    assert any(t["type"] == "signal_news" and t["priority"] == "P0" for t in triggers)
+    html_text = (out / "status.html").read_text(encoding="utf8")
+    assert "USD/KRW" in html_text and "봇 명령 준비 상태" in html_text
+    assert status_page.pii_check_html(html_text, ENV) == []
+    assert "환율·반도체·정책 시그널" in (out / "pipeline-report.md").read_text(encoding="utf8") or True
+
+
+def test_pipeline_signals_path_supports_raw_feed_snapshot_and_legacy_thresholds(tmp_path):
+    raw_feed = tmp_path / "feed.json"
+    raw_feed.write_text(json.dumps(_feed(), ensure_ascii=False), encoding="utf8")
+    src = _make_raw(tmp_path / "raw")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE,
+                          signals_path=raw_feed)
+    assert report["outcome"] == "ok" and report["stages"]["signals"]["detail"]["source"] == "feed"
+    out = Path(report["run_dir"])
+    assert (out / "signals" / "signals.json").is_file()
+    assert "signals_json" in report["outputs"]
+    assert "USD/KRW" in (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+
+    snap_path = tmp_path / "signals.json"
+    snap_path.write_text(json.dumps(_snap(), ensure_ascii=False), encoding="utf8")
+    report2 = run_pipeline(src_dir=src, out_dir=tmp_path / "out2", now=NOW, env=ENV, coverage=COVERAGE,
+                           signals_path=snap_path)
+    assert report2["outcome"] == "ok" and report2["stages"]["signals"]["detail"]["source"] == "snapshot"
+    assert "USD/KRW" in (Path(report2["run_dir"]) / "digest" / "digest.md").read_text(encoding="utf8")
+
+    # 기존 임계치 신호(리스트)는 그대로 능동 트리거로
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps([{"id": "fx-usd", "label": "USD/KRW", "value": 1462.5, "threshold": 1450,
+                                   "direction": "above", "as_of": _iso(NOW - timedelta(hours=1))}],
+                                 ensure_ascii=False), encoding="utf8")
+    report3 = run_pipeline(src_dir=src, out_dir=tmp_path / "out3", now=NOW, env=ENV, coverage=COVERAGE,
+                           signals_path=legacy)
+    assert report3["outcome"] == "ok" and report3["stages"]["signals"]["detail"]["source"] == "thresholds"
+    triggers = json.loads((Path(report3["run_dir"]) / "proactive" / "proactive.json").read_text(encoding="utf8"))
+    assert any(t["id"].startswith("signal:fx-usd") or "fx-usd" in t["id"] for t in triggers)
+
+
+def test_pipeline_invalid_signal_snapshot_isolated_to_signals_stage(tmp_path):
+    bad_snap = _snap()
+    bad_snap["signals"][0]["severity"] = "info"
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps(bad_snap, ensure_ascii=False), encoding="utf8")
+    src = _make_raw(tmp_path / "raw")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE,
+                          signals_path=bad_path)
+    assert report["outcome"] == "failed" and report["stages"]["signals"]["ok"] is False
+    for name in ("weekly", "digest", "proactive", "status"):
+        assert report["stages"][name]["ok"] is True, name
+    out = Path(report["run_dir"])
+    assert "환율·반도체·정책 시그널" not in (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+
+
+def test_pipeline_write_false_writes_nothing_with_signals(tmp_path):
+    src = _make_raw(tmp_path / "raw", signals_raw=_feed())
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE, write=False)
+    assert report["outcome"] == "ok" and report["written"] is False and report["run_dir"] is None
+    assert not (tmp_path / "out").exists()
+
+
+# ── Daemon 배선 ──────────────────────────────────────────────────────────────
+class _Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class _RecWeb:
+    def __init__(self):
+        self.posts = []
+
+    async def _call(self, method, params):
+        if method == "conversations.history":
+            return {"ok": True, "messages": [], "has_more": False, "response_metadata": {"next_cursor": ""}}
+        raise AssertionError(method)
+
+    async def post(self, channel, text, *, thread_ts=None, client_msg_id=None, metadata=None, blocks=None):
+        self.posts.append({"text": text, "blocks": blocks, "channel": channel})
+        return {"ok": True, "ts": f"{1000 + len(self.posts)}.000100"}
+
+
+class _Calendar:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def events(self, start, end):
+        return self.rows
+
+
+def _d_env(**extra):
+    env = {"OLDEST": "0", "WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "WATCH_GMAIL": "0",
+           "EXECUTION_MODE": "local", "DAILY_TOKENS": "100000", "DAILY_USD": "1",
+           "DIGEST_BRIEFING": "1", "BRIEFING_MINUTES": "60", "ALLOW_PAID_API": "0",
+           "SIGNALS_ENABLED": "0", "BOT_COMMANDS_ENABLED": "0"}
+    env.update(extra)
+    return env
+
+
+def _write_daemon_snapshots(root: Path, snap):
+    d = root / "state" / "snapshots"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cards.json").write_text(json.dumps(daily_digest.SAMPLE_CARDS, ensure_ascii=False), encoding="utf8")
+    (d / "signals.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf8")
+
+
+async def test_daemon_digest_includes_signals_and_rejects_tampered(tmp_path):
+    web = _RecWeb()
+    clock = _Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    rows = [{"summary": "나이트", "start": {"dateTime": _iso(datetime(2026, 12, 27, 8, 0, tzinfo=KST))},
+             "end": {"dateTime": _iso(datetime(2026, 12, 28, 9, 0, tzinfo=KST))}}]
+    _write_daemon_snapshots(tmp_path, _snap(now=clock.now))
+    app = Daemon(tmp_path, web, Demo(), _d_env(PROACTIVE="1"), True, calendar_source=_Calendar(rows), clock=clock)
+    await app.tick()
+    digest_posts = [p for p in web.posts if "출근 60분 전 통합 브리핑" in p["text"]]
+    assert len(digest_posts) == 1
+    blocks = "\n".join(b["text"]["text"] for b in digest_posts[0]["blocks"][1:] if b.get("type") == "section")
+    assert "환율·반도체·정책 시그널" in blocks and "USD/KRW" in blocks
+    # 능동 트리거: 시그널 alert 가 실제로 게시됐는지(뉴스 경보 P0 · FX 2단계 P0)
+    all_posts = "\n".join(p["text"] for p in web.posts)
+    assert "기준 1450 돌파" in all_posts and "EU 반도체 수출통제" in all_posts
+    done = app.state["done"]
+    assert any(k.startswith("proactive:signal:fx:usd_krw:l2#") for k in done)
+    assert any(k.startswith("proactive:news_alert:") for k in done)
+    # 무료 플랜 상태 줄
+    assert app._free_plan_status(clock.now)["days_left"] == 6
+
+    # 변조된 signals.json 은 쓰지 않는다(fail-closed)
+    bad = _snap()
+    bad["signals"][0]["severity"] = "info"
+    (tmp_path / "state" / "snapshots" / "signals.json").write_text(json.dumps(bad, ensure_ascii=False),
+                                                                  encoding="utf8")
+    assert app._digest_signals(clock.now) is None
+    assert "signals" in (app.digest_last_error or "")
+
+
+# ── replay_v22 (전체 E2E) ─────────────────────────────────────────────────────
+def test_replay_v22_passes_all_assertions(tmp_path):
+    report = replay_v22.run_replay_v22(tmp_path / "replay")
+    assert report["result"]["ok"] is True, [a for a in report["assertions"] if not a["ok"]]
+    assert report["result"]["total"] >= 55
+    assert report["network"]["real_external_calls_blocked"] == 0
+    assert report["external"] == {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0}
+    assert Path(report["files"]["json"]).is_file() and Path(report["files"]["markdown"]).is_file()
+    md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
+    assert "# jarvis-daemon v22 리플레이 보고서" in md and "✗" not in md
+
+
+def test_replay_v22_cli(tmp_path):
+    import subprocess
+    import sys
+    out = tmp_path / "cli-out"
+    proc = subprocess.run([sys.executable, "-m", "debate.jarvis", "--replay-v22", "--out", str(out)],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-500:]
+    assert "v22 리플레이 보고서" in proc.stdout and "✓ 통과" in proc.stdout

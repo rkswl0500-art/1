@@ -1574,6 +1574,39 @@ def stale_count(data, *, now: datetime | None = None, env=None) -> int:
 
 
 # ── 읽기 · 쓰기 · 사람용 요약 ─────────────────────────────────────────────────
+def looks_like_snapshot(data) -> bool:
+    """signals.json 스냅샷 모양인가(schema·generated_at·signals·quarantined·stats)."""
+    if not isinstance(data, dict) or data.get("schema") != SIGNAL_SCHEMA:
+        return False
+    if not isinstance(data.get("generated_at"), str) or not isinstance(data.get("signals"), list):
+        return False
+    records = data["signals"]
+    return all(isinstance(rec, dict) and "verified" in rec for rec in records[:5]) and "quarantined" in data
+
+
+def looks_like_signal_feed(data) -> bool:
+    """v20 원본 피드(raw-signals.json 모양: type/category/pair/symbol/title 항목)인가.
+
+    """
+    def _items(value):
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            for key in ("signals", "items", "results"):
+                if isinstance(value.get(key), list):
+                    return value[key]
+            if value.get("type") or value.get("category") or value.get("pair"):
+                return [value]
+        return []
+
+    items = _items(data)
+    for item in items[:10]:
+        if isinstance(item, dict) and any(k in item for k in ("type", "category", "pair", "symbol", "title",
+                                                                "published_at", "observed_at")):
+            return True
+    return False
+
+
 def read_snapshot(path: Path | str) -> dict:
     """signals.json (또는 그 폴더) 읽기 — 없거나 깨졌으면 SignalError."""
     p = Path(path)

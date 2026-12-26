@@ -25,7 +25,7 @@ import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import archive, daily_digest, doctor, lease, pii_guard, shifts, snapshots
+from . import archive, daily_digest, doctor, lease, pii_guard, shifts, signals as signals_mod, snapshots
 from .connectors import StateBudgetSource
 from .watchers.calendar import KST
 
@@ -108,7 +108,8 @@ def _clip(text, limit: int) -> str:
 def collect_status(now: datetime | None = None, root: Path | str | None = None, env: dict | None = None, *,
                    calendar_rows=AUTO, cards_snapshot=AUTO, budget_snapshot=AUTO,
                    doctor_checks=AUTO, free_plan_date: str | None = None, do_doctor: bool = True,
-                   show_texts: bool = False, calendar_coverage=None) -> dict:
+                   show_texts: bool = False, calendar_coverage=None,
+                   signals=AUTO, bot_checks=AUTO) -> dict:
     """대시보드에 그릴 값 묶음. 입력이 없으면 "없음"으로 둔다(지어내지 않는다).
 
     show_texts=False(기본)면 폴백 큐·능동 알림의 **본문은 표시하지 않는다**(상태·건수·키만) —
@@ -314,12 +315,46 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
             checks = None
             doctor_note = "doctor 생략(--status-no-doctor)"
 
+    # v22 — 환율·반도체·정책 시그널 (스냅샷 있으면 검증·신선도만 보여 준다)
+    sig_data = signals
+    if sig_data is AUTO:
+        sig_data = _read_json(snapshot_dir / "signals.json", None)
+    signal_model: dict = {"provided": False, "fresh": [], "stale": 0, "future": 0, "quarantined": 0,
+                          "error": None, "note": None}
+    if sig_data is not None:
+        signal_model["provided"] = True
+        try:
+            summary = signals_mod.validate_signals(sig_data, now=now, env=env)
+            usable = signals_mod.usable_signals(sig_data, now=now, env=env)
+            signal_model["fresh"] = [{"line": signals_mod.render_signal_line(rec), "severity": rec.get("severity"),
+                                      "category": rec.get("category")} for rec in usable[:8]]
+            signal_model["stale"] = summary["stale"]
+            signal_model["future"] = summary["future"]
+            signal_model["quarantined"] = summary["quarantined"]
+        except signals_mod.SignalError as exc:
+            signal_model["error"] = str(exc)[:120]
+            notes.append(f"시그널 스냅샷 거부: {signal_model['error']}")
+    else:
+        signal_model["note"] = "시그널 스냅샷 없음 — 아직 수집하지 않았어요(미수집)"
+
+    # v22 — 봇 명령 준비 상태 (읽기 전용 · 기본 OFF · 허용 목록 설정 여부만)
+    if bot_checks is AUTO:
+        from . import bot_commands                       # 지연 임포트 — 순환 임포트 방지
+        enabled = str(env.get("BOT_COMMANDS_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+        bot_checks = {
+            "enabled": enabled,
+            "allowed_users": bool((env.get("BOT_ALLOWED_USERS") or "").strip()),
+            "allowed_channels": bool((env.get("BOT_ALLOWED_CHANNELS") or "").strip()),
+            "commands": list(bot_commands.COMMANDS),
+        }
+
     return {
         "generated_at": now.isoformat(), "now": now, "root_name": root.name,
         "engine": engine, "plan": plan, "cards": cards, "cards_age_hours": cards_age_hours,
         "show_texts": bool(show_texts),
         "budget": budget, "proactive": {"records": proactive_records[:8], "jobs": proactive_jobs},
         "fallback": fallback, "free_plan": free_plan,
+        "signals": signal_model, "bot": bot_checks,
         "doctor": checks, "doctor_note": doctor_note, "notes": notes,
     }
 
@@ -562,6 +597,37 @@ def render_html(model: dict) -> str:
                      f"<div class='chips'>{''.join(chips)}</div></section>")
     else:
         parts.append(f"<section><h2>doctor 체크 배지</h2><p class='empty'>{_esc(model.get('doctor_note') or '없음')}</p></section>")
+
+    # v22 — 시그널 패널 (XSS-safe: 모든 문자열 _esc)
+    sigm = model.get("signals") or {"provided": False}
+    if sigm.get("error"):
+        parts.append(f"<section><h2>환율·반도체·정책 시그널</h2><p class='empty warn-t'>검증 통과 못함 — 쓰지 않았어요: "
+                     f"{_esc(sigm['error'])}</p></section>")
+    elif sigm.get("provided"):
+        rows = sigm.get("fresh") or []
+        if rows:
+            items = "".join(f"<li class='sig-{_esc(r.get('severity') or 'info')}'>{_esc(r.get('line'))}</li>"
+                            for r in rows)
+            body = f"<ul class='list'>{items}</ul>"
+        else:
+            body = "<p class='empty'>지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.</p>"
+        extra = [f"오래됨 {_esc(sigm.get('stale', 0))}건 제외 · 미래 {_esc(sigm.get('future', 0))}건 제외 · "
+                 f"격리 {_esc(sigm.get('quarantined', 0))}건"]
+        parts.append("<section><h2>환율·반도체·정책 시그널 <span class='muted'>(신선·검증만 · 출처 링크 포함)</span></h2>"
+                     + body + f"<p class='note'>{''.join(extra)} · 형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님</p></section>")
+    else:
+        parts.append(f"<section><h2>환율·반도체·정책 시그널</h2><p class='empty'>{_esc(sigm.get('note') or '없음')}</p></section>")
+
+    # v22 — 봇 명령 준비 상태 패널
+    botm = model.get("bot")
+    if isinstance(botm, dict):
+        state_txt = "켜짐 (BOT_COMMANDS_ENABLED=1)" if botm.get("enabled") else "꺼짐 — 기본값 (BOT_COMMANDS_ENABLED=0)"
+        allow_txt = (f"사용자 허용 목록 {'설정됨' if botm.get('allowed_users') else '미설정(제한 없음)'} · "
+                     f"채널 허용 목록 {'설정됨' if botm.get('allowed_channels') else '미설정(제한 없음)'}")
+        cmds = " · ".join(_esc(c) for c in (botm.get("commands") or []))
+        parts.append(f"<section><h2>봇 명령 준비 상태 <span class='muted'>(읽기 전용 · 외부 호출 0)</span></h2>"
+                     f"<p class='note'>Slack 응답: {_esc(state_txt)} · {_esc(allow_txt)}</p>"
+                     f"<p class='note'>명령: {cmds} · 로컬 테스트: <code>--ask \"상태\"</code></p></section>")
 
     if model.get("notes"):
         parts.append("<section><h2>참고</h2><ul class='list'>" + "".join(
