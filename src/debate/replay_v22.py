@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -23,6 +24,7 @@ from zoneinfo import ZoneInfo
 from . import bot_commands, notify, proactive, signals, status_page
 from .pipeline import coverage_range, run_pipeline
 from .watchers import calendar
+from .jarvis import Daemon, Demo
 
 KST = ZoneInfo("Asia/Seoul")
 NOW = datetime(2026, 12, 27, 21, 0, tzinfo=KST)        # 일요일 21:00 주간 브리핑 창
@@ -114,7 +116,8 @@ def _replay_feeds(rp, work: Path) -> dict:
                   [r["category"] for r in signals.usable_signals(fresh, now=now + timedelta(hours=30), env=BASE_ENV)]
                   == ["news", "news"])
 
-    # 형식 오류
+    # 형식 오류 (+ 개인정보가 섞인 뉴스는 'pii' 로 격리)
+    phone = "010-" + "1234-" + "5678"
     malformed = [
         _fx("USD/KRW", "많음", now - timedelta(hours=1)),
         {"type": "fx", "pair": "USD/KRW", "value": 1462.5, "source": "x", "url": FX_URL},  # observed_at 없음
@@ -123,14 +126,16 @@ def _replay_feeds(rp, work: Path) -> dict:
         _news("토큰 URL 뉴스", now - timedelta(hours=1), url="https://example.com/n?%74oken=SECRET"),
         _fx("USD/KRW", 1462.5, now + timedelta(hours=2)),                                     # 미래 시각
         _fx("USD/KRW", 8.8, now - timedelta(hours=1), unit="USD/100JPY"),                      # 단위 충돌
+        _news(f"수출통제 기사 문의 {phone}", now - timedelta(hours=1), url="https://example.com/news/pii"),
     ]
     bad = signals.build_snapshot([("리플레이 피드", malformed)], now=now, env=BASE_ENV)
     reasons = sorted(q["reason"] for q in bad["quarantined"])
-    _report_check(rp, "형식 오류 7건 모두 격리(값·시각·발행시각·https·민감쿼리·미래·단위)",
+    _report_check(rp, "형식 오류·개인정보 포함 8건 모두 격리(값·시각·발행시각·https·민감쿼리·미래·단위·pii)",
                   bad["signals"] == [] and reasons == sorted(["invalid_value", "missing_timestamp",
                                                               "missing_published", "unsafe_url", "unsafe_url",
-                                                              "future_timestamp", "unit_conflict"]), reasons)
-    _report_check(rp, "격리 목록에 민감 값(SECRET) 미노출", "SECRET" not in json.dumps(bad))
+                                                              "future_timestamp", "unit_conflict", "pii"]), reasons)
+    _report_check(rp, "격리 목록에 민감 값(SECRET·전화번호) 미노출",
+                  "SECRET" not in json.dumps(bad) and phone not in json.dumps(bad))
 
     # 모순 — 같은 시각 같은 id 에 0.5% 넘게 다른 값
     contra_items = [_fx("USD/KRW", 1455.0, now - timedelta(hours=1)), _fx("USD/KRW", 1480.0, now - timedelta(hours=1))]
@@ -386,18 +391,25 @@ def _replay_network(rp, work: Path) -> dict:
 
 # ── ⑤ 조용한 시간 — P0 통과 vs P1 보류 · 쿨다운/멱등 · 재검증 ─────────────────
 def _replay_quiet(rp, work: Path) -> dict:
-    # 조용한 시간용 스냅샷: FX 1단계(watch → P1) + 뉴스 alert(P0) + 뉴스 watch(트리거 없음)
+    # 조용한 시간용 스냅샷: FX 1단계(watch → P1) + 뉴스 alert(P0 승인 시) + 뉴스 watch(트리거 없음)
     feed = [_fx("USD/KRW", 1430.0, NOW - timedelta(hours=1)),
             _news("EU 반도체 수출통제 새 규정 발표", NOW - timedelta(hours=2)),
             _news("ASML EUV 장비 공급 확대", NOW - timedelta(hours=3), url="https://example.com/news/asml")]
     snap = signals.build_snapshot([("리플레이 피드", feed)], now=NOW, env=BASE_ENV)
     assert snap["stats"]["accepted"] == 3, snap["quarantined"]
-    triggers = proactive.signal_feed_triggers(snap, QUIET, env=BASE_ENV)
+    # 기본은 외부 시그널 알림이 전부 P1 — 피드가 alert 라 적었다고 수면 시간을 뚫지 않는다
+    default_triggers = proactive.signal_feed_triggers(snap, QUIET, env=BASE_ENV)
+    _report_check(rp, "기본 설정(PROACTIVE_SIGNAL_P0 미설정) → 외부 시그널 트리거 전부 P1",
+                  len(default_triggers) == 2 and {t["priority"] for t in default_triggers} == {"P1"})
+    env_p0 = {**BASE_ENV, "PROACTIVE_SIGNAL_P0": "1"}
+    triggers = proactive.signal_feed_triggers(snap, QUIET, env=env_p0)
     by_type = {t["type"]: t for t in triggers}
-    _report_check(rp, "시그널 트리거: 뉴스 alert → P0 · FX 1단계 watch → P1 · 뉴스 watch 는 트리거 없음",
+    _report_check(rp, "승인 설정(PROACTIVE_SIGNAL_P0=1) 시: 뉴스 alert → P0 · FX 1단계 watch → P1 · 뉴스 watch 없음",
                   len(triggers) == 2 and by_type["signal_news"]["priority"] == "P0"
                   and by_type["signal_fx"]["priority"] == "P1",
                   [(t["id"], t["priority"]) for t in triggers])
+    _report_check(rp, "시그널 트리거 본문에 사실 미검증 문구 포함",
+                  all("사실 미검증" in t["message"] for t in triggers))
 
     quiet_cfg = notify.QuietConfig(auto=False, start=23 * 60, end=7 * 60)
     q_default = notify.evaluate(QUIET, [], quiet_cfg)
@@ -431,25 +443,24 @@ def _replay_quiet(rp, work: Path) -> dict:
                   q_sleep["reason"] == "post_night_sleep" and q_sleep["allowed"] == {"P0"}
                   and notify.priority(p1_job) not in q_sleep["allowed"])
 
-    # 멱등: 활성 작업 있으면 다시 안 넣음 · 전달 뒤 쿨다운 · 뉴스 alert 는 같은 기사 재발화 없음
+    # 멱등: 활성 작업 있으면 다시 안 넣음
     again = proactive.queue_triggers(triggers, state=state, now=QUIET + timedelta(minutes=5))
     _report_check(rp, "같은 트리거 재평가 → 활성 작업이 있어 추가 큐 0(멱등)", again == [])
-    # 전달 완료 시뮬레이션
+    # 전달 완료 시뮬레이션(실제 경로는 아래 _replay_daemon 이 Daemon.tick 으로 검증한다)
     for key in list(state["jobs"].keys()):
         job = state["jobs"].pop(key)
         state.setdefault("done", []).append(key)
         state["proactive"]["records"].setdefault(job["proactive_id"], {})["last_delivered"] = QUIET.isoformat()
     fx_trigger = by_type["signal_fx"]
-    news_trigger = by_type["signal_news"]
     ok_1h, reason_1h = proactive.should_fire(fx_trigger, state=state, now=QUIET + timedelta(hours=1))
     ok_13h, _ = proactive.should_fire(fx_trigger, state=state, now=QUIET + timedelta(hours=13),
                                       existing_keys={fx_trigger["dedupe_keys"][0] + ":moved"})
-    ok_news, reason_news = proactive.should_fire(news_trigger, state=state,
-                                                 existing_keys=set(news_trigger["dedupe_keys"]),
-                                                 now=QUIET + timedelta(days=10))
-    _report_check(rp, "쿨다운: FX 1시간 뒤 억제 · 13시간 뒤(새 날짜 키) 재가능 · 뉴스 alert 는 영구 억제(같은 기사)",
-                  (not ok_1h and reason_1h == "cooldown") and ok_13h and (not ok_news and reason_news == "dedupe"),
-                  f"1h={ok_1h}/{reason_1h} 13h={ok_13h} news={ok_news}/{reason_news}")
+    _report_check(rp, "쿨다운: FX 1시간 뒤 억제 · 13시간 뒤(새 날짜 키) 재가능",
+                  (not ok_1h and reason_1h == "cooldown") and ok_13h,
+                  f"1h={ok_1h}/{reason_1h} 13h={ok_13h}")
+    _report_check(rp, "트리거 지문: 같은 ID 라도 값이 다르면 지문이 달라진다(발송 직전 내용 대조용)",
+                  proactive.trigger_digest(fx_trigger) != proactive.trigger_digest(
+                      {**fx_trigger, "message": fx_trigger["message"].replace("1430", "1435")}))
 
     # fail-closed 재검증: 스냅샷이 변조·부재면 트리거 0 → 대기 작업은 발송 대상에서 빠진다
     tampered = json.loads(json.dumps(snap))
@@ -504,12 +515,14 @@ def _make_raw(src: Path, now: datetime) -> None:
         {"day": now.date().isoformat(), "tokens": 0, "limit_tokens": 100000, "usd": "0", "limit_usd": "1",
          "paused": False}), encoding="utf8")
     t = now - timedelta(hours=2)
+    phone = "010-" + "1234-" + "5678"
     feed = [
         _fx("USD/KRW", 1462.5, t),
         _fx("JPY/100KRW", 880.5, t),
         _asset("SOX", 5120.5, t),
         _news("<script>alert(1)</script> EU 반도체 수출통제 새 규정 <!channel> <@U9>", now - timedelta(hours=3)),
         _news("ASML EUV 장비 공급 확대", now - timedelta(hours=4), url="https://example.com/news/asml"),
+        _news(f"기사 문의 {phone}", now - timedelta(hours=1), url="https://example.com/news/pii"),    # pii → 격리
         {"type": "asset", "symbol": "GOLD", "value": 2650.0, "observed_at": _iso(now - timedelta(hours=30)),
          "source": "리플레이 예시 출처", "url": "https://example.com/idx/gold"},     # 오래됨 → 격리
     ]
@@ -520,7 +533,7 @@ def _replay_pipeline(rp, work: Path) -> dict:
     raw = work / "raw"
     _make_raw(raw, NOW)
     out_root = work / "out"
-    env = dict(BASE_ENV)
+    env = {**BASE_ENV, "PROACTIVE_SIGNAL_P0": "1"}
     report = run_pipeline(src_dir=raw, out_dir=out_root, now=NOW, env=env, coverage=COVERAGE)
     out = Path(report["run_dir"])
     stages = report["stages"]
@@ -536,7 +549,7 @@ def _replay_pipeline(rp, work: Path) -> dict:
                                                "사실 여부는 직접 확인", "Slack 무료 플랜", "D-",
                                                "지난 7일 근무")))
     _report_check(rp, "주간: 오래된·격리된 항목 제외 안내",
-                  "검증에서 격리한 항목 1건" in weekly_md and "오래된" not in weekly_md)   # 오래된 GOLD 는 수집 단계에서 격리됨
+                  "검증에서 격리한 항목 2건" in weekly_md and "오래된" not in weekly_md)   # GOLD(오래됨)·PII 뉴스가 수집 단계에서 격리됨
     digest_md = (out / "digest" / "digest.md").read_text(encoding="utf8")
     _report_check(rp, "출근 브리핑: 시그널 절 포함 · 검증 한계 문구",
                   "환율·반도체·정책 시그널" in digest_md and "USD/KRW" in digest_md
@@ -556,8 +569,9 @@ def _replay_pipeline(rp, work: Path) -> dict:
     _report_check(rp, "대시보드 개인정보 검사(pii_check_html) 0건", status_page.pii_check_html(html_text, env) == [])
     all_text = "\n".join(p.read_text(encoding="utf8") for p in out.rglob("*")
                          if p.is_file() and p.suffix in {".md", ".json", ".txt", ".html"})
-    _report_check(rp, "산출물 전체에 일정 제목 비노출 · <script> 없음",
-                  PERSONAL_TITLE not in all_text and "예약" not in all_text and "<script" not in all_text)
+    _report_check(rp, "산출물 전체에 일정 제목·전화번호 비노출 · <script> 없음",
+                  PERSONAL_TITLE not in all_text and "예약" not in all_text and "<script" not in all_text
+                  and ("010-" + "1234-") not in all_text)
     saved = json.loads((out / "pipeline-report.json").read_text(encoding="utf8"))
     _report_check(rp, "파이프라인 보고서 저장 · signals 산출물 경로 기록",
                   saved["stages"]["signals"]["ok"] and "signals_json" in (saved.get("outputs") or {}))
@@ -566,6 +580,168 @@ def _replay_pipeline(rp, work: Path) -> dict:
 
 
 # ── 리포트 ───────────────────────────────────────────────────────────────────
+# ── ⑤-b 실제 Daemon.tick 경로 — 보류·내용 변경·dedupe 이력·재시작·폴백 ──────────────
+class _DaemonWeb:
+    """Slack 스텁(실제 게시 0) — fail=True 인 동안 글쓰기가 실패해 폴백 경로를 탄다."""
+
+    def __init__(self):
+        self.posts: list[dict] = []
+        self.fail = False
+
+    async def _call(self, method, params):
+        if method == "conversations.history":
+            return {"ok": True, "messages": [], "has_more": False, "response_metadata": {"next_cursor": ""}}
+        raise AssertionError(method)
+
+    async def post(self, channel, text, **kwargs):
+        if self.fail:
+            raise RuntimeError("Slack 503 service unavailable")
+        self.posts.append({"text": text, "channel": channel, "priority": kwargs.get("priority")})
+        return {"ok": True, "ts": f"{3000 + len(self.posts)}.000100"}
+
+
+class _DaemonCalendar:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def events(self, start, end):
+        return self.rows
+
+
+class _Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _daemon_env(**extra) -> dict:
+    env = {"OLDEST": "0", "WATCH_SLACK": "0", "WATCH_CALENDAR": "1", "WATCH_GMAIL": "0",
+           "EXECUTION_MODE": "local", "DAILY_TOKENS": "100000", "DAILY_USD": "1", "ALLOW_PAID_API": "0",
+           "DIGEST_BRIEFING": "0", "WEEKLY_BRIEF": "0", "PROACTIVE": "1", "PROACTIVE_SIGNAL_P0": "1",
+           "QUIET_START": "23:00", "QUIET_END": "07:00", "SLACK_FREE_PLAN_DATE": "2027-01-02"}
+    env.update(extra)
+    return env
+
+
+def _write_daemon_root(root: Path, when: datetime, *, usd: float) -> None:
+    snap = root / "state" / "snapshots"
+    snap.mkdir(parents=True, exist_ok=True)
+    feed = [_fx("USD/KRW", usd, when - timedelta(hours=1)),
+            _news("EU 반도체 수출통제 새 규정 발표", when - timedelta(hours=2))]
+    data = signals.build_snapshot([("리플레이 피드", feed)], now=when, env=BASE_ENV)
+    (snap / "signals.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf8")
+    cards = {"as_of": _iso(when), "cards": [{"name": "카드A", "spend": 100000, "target": 100000,
+                                               "rate": 1.0, "cap": 0, "cashback_so_far": 0,
+                                               "deadline": "2027-02-28"}], "fixed_costs": []}
+    (snap / "cards.json").write_text(json.dumps(cards, ensure_ascii=False), encoding="utf8")
+    (root / "state" / "budget.json").write_text(json.dumps(
+        {"day": when.date().isoformat(), "tokens": 0, "limit_tokens": 100000, "usd": "0", "limit_usd": "1",
+         "paused": False}), encoding="utf8")
+
+
+def _proactive_jobs(app) -> dict:
+    return {k: j for k, j in (app.state.get("jobs") or {}).items()
+            if isinstance(j, dict) and j.get("notice") == "proactive"}
+
+
+async def _replay_daemon(rp, work: Path) -> dict:
+    root = work / "daemon-root"
+    root.mkdir(parents=True, exist_ok=True)
+    t0 = QUIET                                             # 12/28 00:30 — 기본 조용한 시간(23:00~07:00)
+    _write_daemon_root(root, t0, usd=1430.0)
+    rows = [{"summary": "데이", "start": {"dateTime": _iso(datetime(2026, 12, 29, 8, 0, tzinfo=KST))},
+             "end": {"dateTime": _iso(datetime(2026, 12, 29, 20, 0, tzinfo=KST))}}]
+    clock = _Clock(t0)
+    web = _DaemonWeb()
+    app = Daemon(root, web, Demo(), _daemon_env(), True, calendar_source=_DaemonCalendar(rows), clock=clock)
+    await app.tick()
+    posted = "\n".join(p["text"] for p in web.posts)
+    jobs = _proactive_jobs(app)
+    fx_jobs = [j for j in jobs.values() if j.get("proactive_id") == "signal:fx:usd_krw:l1"]
+    fx_job_keys = [k for k, j in jobs.items() if j.get("proactive_id") == "signal:fx:usd_krw:l1"]
+    _report_check(rp, "Daemon tick @조용한 시간: 뉴스 alert(P0 승인) 는 게시 · FX watch(P1) 는 보류",
+                  "EU 반도체 수출통제" in posted and len(fx_jobs) == 1 and fx_jobs[0].get("deferred") is True
+                  and "1430" in fx_jobs[0]["body"],
+                  f"posts={len(web.posts)} fx_jobs={len(fx_jobs)}")
+    alert_keys = app.state.get("alert_keys") or {}
+    _report_check(rp, "전달된 뉴스 alert 의 dedupe_key 가 state.alert_keys 에 실제 기록됨",
+                  any(k.startswith("news_alert:") for k in alert_keys))
+
+    # 같은 조용한 시간에 환율이 1430→1435 로 바뀜(같은 레벨 1) — 옛 1430 본문은 취소, 새 1435 로 새 회차
+    t1 = t0 + timedelta(minutes=5)
+    _write_daemon_root(root, t1, usd=1435.0)
+    clock.now = t1
+    await app.tick()
+    jobs2 = _proactive_jobs(app)
+    fx_jobs2 = [j for j in jobs2.values() if j.get("proactive_id") == "signal:fx:usd_krw:l1"]
+    _report_check(rp, "보류 중 내용이 바뀐 FX 작업 → 옛 1430 작업 취소 · 새 1435 회차 생성",
+                  len(fx_jobs2) == 1 and "1435" in fx_jobs2[0]["body"]
+                  and all("1430" not in j["body"] for j in fx_jobs2)
+                  and all(k in (app.state.get("done") or []) for k in fx_job_keys)
+                  and not any(k in jobs2 for k in fx_job_keys),
+                  [j["body"][:24] for j in fx_jobs2])
+    _report_check(rp, "취소된(미전송) FX 는 alert_keys 에 기록되지 않았다",
+                  not any(k.startswith("signal:fx:usd_krw:l1:") for k in alert_keys))
+
+    # 낮에 깨어 있을 때(13:30) — 보류된 1435 가 전달되고 날짜 얹제 키가 기록된다
+    t2 = datetime(2026, 12, 28, 13, 30, tzinfo=KST)
+    _write_daemon_root(root, t2, usd=1435.0)
+    clock.now = t2
+    await app.tick()
+    posted2 = "\n".join(p["text"] for p in web.posts)
+    fx_key = "signal:fx:usd_krw:l1:2026-12-28"
+    _report_check(rp, "낮(awake) 도래 → 보류 FX 1435 전달 · dedupe_key 가 실제 이력에 기록됨",
+                  "1435" in posted2 and fx_key in (app.state.get("alert_keys") or {})
+                  and len(_proactive_jobs(app)) == 0, list((app.state.get("alert_keys") or {}))[:5])
+
+    # 같은 날 13:45 — 같은 단계 반복 → 날짜 얹제 키로 중복 큐 금지
+    t3 = t2 + timedelta(minutes=15)
+    clock.now = t3
+    _write_daemon_root(root, t3, usd=1435.0)
+    await app.tick()
+    _report_check(rp, "같은 날 같은 FX 단계(13:45) → 날짜 얹제 키로 중복 큐 0",
+                  len(_proactive_jobs(app)) == 0 and len(web.posts) == 2,
+                  f"posts={len(web.posts)} jobs={len(_proactive_jobs(app))}")
+
+    # 재시작: 새 Daemon 인스턴스가 같은 state 를 읽어도 같은 날 중복 없음
+    t4 = t2 + timedelta(minutes=20)
+    clock2 = _Clock(t4)
+    web2 = _DaemonWeb()
+    app2 = Daemon(root, web2, Demo(), _daemon_env(), True, calendar_source=_DaemonCalendar(rows), clock=clock2)
+    await app2.tick()
+    _report_check(rp, "재시작 뒤(tick)에도 같은 날 같은 FX 단계 중복 게시 0",
+                  len(web2.posts) == 0 and len(_proactive_jobs(app2)) == 0, f"posts={len(web2.posts)}")
+
+    # 다음 날 10:00 — 새 날짜 키. Slack 장애 → 폴백 보관(이력 기록) → 복구되면 전달, 뉴스는 같은 기사라 재발화 없음
+    t5 = datetime(2026, 12, 29, 10, 0, tzinfo=KST)
+    _write_daemon_root(root, t5, usd=1435.0)
+    clock2.now = t5
+    web2.fail = True
+    await app2.tick()
+    fb_entries = [e for e in app2.notifier.entries if str(e.get("key") or "").startswith("proactive:")]
+    day2_key = "signal:fx:usd_krw:l1:2026-12-29"
+    _report_check(rp, "다음 날(12/29) 새 날짜 키로 1회만 시도 · Slack 장애 → 폴백 보관 · 뉴스는 같은 기사라 재발화 0",
+                  len(fb_entries) == 1 and "1435" in str(fb_entries[0].get("text") or "")
+                  and day2_key in (app2.state.get("alert_keys") or {}) and len(web2.posts) == 0,
+                  f"fb={len(fb_entries)}")
+    clock2.now = t5 + timedelta(minutes=30)
+    web2.fail = False
+    await app2.tick()
+    delivered = [e for e in app2.notifier.entries if e.get("status") == "delivered" and str(e.get("key") or "").startswith("proactive:")]
+    fx_posts = [p for p in web2.posts if "USD/KRW" in p["text"]]
+    _report_check(rp, "복구 뒤 폴백 큐에서 그 1건이 전달된다(복구 안내 포함 1회)",
+                  len(delivered) == 1 and len(fx_posts) == 1 and "1435" in fx_posts[0]["text"],
+                  f"delivered={len(delivered)} fx_posts={len(fx_posts)}")
+    clock2.now = t5 + timedelta(minutes=45)
+    await app2.tick()
+    _report_check(rp, "폴백 전달 뒤 재틱에도 중복 없음",
+                  len([p for p in web2.posts if "USD/KRW" in p["text"]]) == 1,
+                  f"fx_posts={len([p for p in web2.posts if 'USD/KRW' in p['text']])}")
+    return {"root": str(root)}
+
+
 def _new_run_dir(out: Path) -> Path:
     for _ in range(50):
         candidate = out / f"run-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
@@ -605,6 +781,7 @@ def run_replay_v22(out_dir: Path | str | None = None) -> dict:
         net_info = _replay_network(rp, work)
         _replay_quiet(rp, work)
         pipe_info = _replay_pipeline(rp, work)
+        daemon_info = asyncio.run(_replay_daemon(rp, work))
         _report_check(rp, "리플레이 중 실제 외부 HTTP·DNS 호출 0회", net["blocked"] == 0,
                       f"blocked={net['blocked']} · 가짜 전송 호출={net_info['stub_calls']}")
         _report_check(rp, "ALLOW_PAID_API=0 · 유료 호출 0회",
@@ -620,6 +797,7 @@ def run_replay_v22(out_dir: Path | str | None = None) -> dict:
                           "quarantined": len(feeds["fresh"]["quarantined"])},
                 "bot_root": str(bot_info["root"]),
                 "pipeline": pipe_info,
+                "daemon_root": daemon_info["root"],
             },
             "assertions": rp,
             "files": {"json": str(out / "replay-v22-report.json"), "markdown": str(out / "replay-v22-report.md")},

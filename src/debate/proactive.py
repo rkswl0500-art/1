@@ -25,10 +25,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from datetime import date, datetime, timedelta
 
-from . import daily_digest, shifts, snapshots, signals as signal_mod
+from . import daily_digest, pii_guard, shifts, snapshots, signals as signal_mod
 from .watchers.calendar import KST
 
 DEFAULT_COOLDOWN_HOURS = 24
@@ -38,6 +40,21 @@ D1_COOLDOWN_HOURS = 12
 #: 월요일에 보냈으면 같은 주 일요일에도 쿨다운 안이라 다시 나가지 않는다(6일이면 144h 뒤 재발송 됨).
 WEEKLY_FATIGUE_COOLDOWN_HOURS = 168
 SIGNAL_MAX_AGE_HOURS = 24
+#: 외부 피드 시그널을 P0(조용한 시간·수면 시간 통과)로 올리려면 이 설정을 명시적으로 켜야 한다(기본 P1)
+SIGNAL_P0_ENV = "PROACTIVE_SIGNAL_P0"
+
+
+def _truthy(value) -> bool:
+    return str(value if value is not None else "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def trigger_digest(trigger: dict) -> str:
+    """트리거 내용 지문 — 발송 직전에 ID 뿐 아니라 본문·우선순위·만료까지 같은지 대조한다."""
+    core = {key: trigger.get(key) for key in ("id", "type", "priority", "title", "message", "score",
+                                               "expires", "cooldown_hours")}
+    core["dedupe_keys"] = list(trigger.get("dedupe_keys") or [])
+    raw = json.dumps(core, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf8")).hexdigest()[:16]
 #: v22 — 시그널 피드 트리거 쿨다운(시간): FX 단계 돌파 12시간, 뉴스 경보 168시간(같은 기사는 한 번만)
 FX_SIGNAL_COOLDOWN_HOURS = 12
 NEWS_ALERT_COOLDOWN_HOURS = 168
@@ -294,11 +311,13 @@ def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
         usable = signal_mod.usable_signals(signal_feed, now=now, env=env)
     except signal_mod.SignalError:
         return []
+    # P0(수면 시간 통과)는 별도 승인 설정이 있을 때만 — 외부 피드가 스스로 alert 라 적었다고 조용한 시간을 뚫지 않는다(기본 P1)
+    p0_allowed = _truthy((env or {}).get(SIGNAL_P0_ENV))
     out: list[dict] = []
     day = now.date().isoformat()
     for rec in usable:
         severity = rec.get("severity")
-        priority = "P0" if severity == "alert" else "P1"
+        priority = "P0" if (p0_allowed and severity == "alert") else "P1"
         if rec.get("category") in {"fx", "asset"} and isinstance(rec.get("level"), int) and rec["level"] >= 1:
             if severity == "info":
                 continue
@@ -315,7 +334,10 @@ def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
             if rec.get("delta") is not None:
                 sign = "+" if rec["delta"] >= 0 else ""
                 message += f"변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%). "
-            message += f"출처 {rec.get('source')} · {str(rec.get('observed_at'))[:16].replace('T', ' ')}"
+            message += (f"출처 {rec.get('source')} · {str(rec.get('observed_at'))[:16].replace('T', ' ')} "
+                        "· 자동 형식·신선도 검증만 통과(사실 미검증)")
+            if pii_guard.scan_text(title + "\n" + message, source="signal-trigger"):
+                continue                                        # 개인정보 의심 값이 섞이면 트리거하지 않는다
             tid = f"signal:{rec['id']}:l{rec['level']}"
             out.append(_trigger(
                 tid, "signal_fx", 66 + min(rec["level"] * 6, 18), title,
@@ -324,11 +346,15 @@ def signal_feed_triggers(signal_feed, now: datetime, *, env=None) -> list[dict]:
             ))
         elif rec.get("category") == "news" and severity == "alert":
             dedupe = rec.get("dedupe_key") or rec.get("id")
+            message = (f"{rec.get('title')} · 출처 {rec.get('source')} · "
+                       f"{str(rec.get('published_at'))[:16].replace('T', ' ')} · 자동 형식·신선도 검증만 통과(사실 미검증)")
+            if pii_guard.scan_text(message, source="signal-trigger"):
+                continue
             out.append(_trigger(
                 f"news_alert:{dedupe}", "signal_news", 85, "반도체·정책 경보",
-                f"{rec.get('title')} · 출처 {rec.get('source')} · {str(rec.get('published_at'))[:16].replace('T', ' ')}",
+                message,
                 cooldown=NEWS_ALERT_COOLDOWN_HOURS, expires=now + timedelta(hours=72),
-                dedupe_keys=[f"news_alert:{dedupe}"], source="signals", priority="P0",
+                dedupe_keys=[f"news_alert:{dedupe}"], source="signals", priority=priority,
             ))
     return out
 
@@ -520,6 +546,8 @@ def queue_triggers(triggers: list[dict], *, state: dict, entries=(), now: dateti
             "proactive_id": trigger["id"], "proactive_type": trigger["type"],
             "score": trigger["score"], "priority": trigger.get("priority", "P1"),
             "expires": trigger.get("expires"),
+            "proactive_digest": trigger_digest(trigger),      # 발송 직전 내용 대조용(바뀌면 취소)
+            "dedupe_keys": list(trigger.get("dedupe_keys") or []),   # 전달되면 alert_keys 에 기록된다
         }
         records[trigger["id"]] = {"last_attempt": now.isoformat(), "score": trigger["score"],
                                   "type": trigger["type"]}

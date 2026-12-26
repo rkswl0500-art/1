@@ -425,12 +425,18 @@ def api_section(budget: dict | None, deferred: list | None, *, thresholds=(50, 8
 
 
 # ── ④ 환율·반도체·정책 시그널 (v22) ─────────────────────────────────────────
-def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None) -> dict:
-    """시그널 스냅샷 → 짧은 줄 목록. **신선·검증 항목만** 보여 주고 오래됨/미수집은 숨기지 않는다.
+def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None, signals_error=None) -> dict:
+    """시그널 스냅샷 → 짧은 줄 목록. **신선·검증 항목만** 보여 주고 오래됨/미수집/검증 오류를 숨기지 않는다.
 
-    실패·미수집·오래됨을 '없음'으로 뭉개지 않고 그대로 드러낸다. 출처 링크·시각은 레코드에 있던 값 그대로.
+    `env` 는 수집 때와 같은 설정(커스텀 FX 규칙 등)으로 재검증하기 위해 반드시 같이 넘긴다.
+    `signals_error` 는 스냅샷을 못 믿는 사유(검증 실패) — 오류 안내 절을 따로 보여 준다.
     """
     now = now.astimezone(KST)
+    if signals_error:
+        return {"lines": ["시그널 스냅샷이 검증을 통과하지 못했어요 — 쓰지 않았어요.",
+                         f"({str(signals_error)[:120]})",
+                         "형식·신선도 검증만 통과한 항목 — 출처 내용의 사실 검증은 아님"],
+                "warnings": ["시그널 스냅샷 검증 실패"], "fresh": 0, "stale": 0, "quarantined": 0}
     if signals_data is None:
         return {"lines": ["시그널 스냅샷 없음 — 아직 수집하지 않았어요(미수집)"], "warnings": [],
                 "fresh": 0, "stale": 0, "quarantined": 0}
@@ -445,7 +451,7 @@ def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None) -> di
     if not usable:
         lines.append("지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.")
     for rec in usable[:limit]:
-        lines.append(signal_mod.render_signal_line(rec))
+        lines.append(signal_mod.safe_signal_line(rec))
     if len(usable) > limit:
         lines.append(f"· 외 {len(usable) - limit}건")
     if summary["stale"]:
@@ -466,7 +472,7 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
                  paid_allowed: bool = False, lead_minutes: int = SHIFT_LEAD_MINUTES,
                  sample_sources: list[str] | None = None, agenda: list[str] | None = None,
                  mail: list[str] | None = None, window_hours: int = SHIFT_HORIZON_HOURS,
-                 signals=None) -> dict:
+                 signals=None, signals_error: str | None = None, env=None) -> dict:
     """세 갈래 입력을 한 통의 출근 전 브리핑으로 조립한다. 네트워크를 쓰지 않는다."""
     now = now.astimezone(KST)
     plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes, horizon_hours=window_hours)
@@ -479,8 +485,8 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
         {"id": "api", "title": "API 한도·비용·결제", "lines": api["warnings"] + api["lines"]},
     ]
     sig_block = None
-    if signals is not None:
-        sig_block = signal_lines(signals, now)
+    if signals is not None or signals_error:
+        sig_block = signal_lines(signals, now, env=env, signals_error=signals_error)
         sections.append({"id": "signals", "title": "환율·반도체·정책 시그널",
                          "lines": sig_block["lines"]})
     if mail:

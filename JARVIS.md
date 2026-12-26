@@ -446,5 +446,13 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **`pipeline`** — `STAGE_ORDER` 에 `signals` 단계 추가(선택 · 실패해도 다른 단계 계속). `src/raw-signals.json → snapshots/signals.json` 또는 `--pipeline-signals`(스냅샷·원본 피드·기존 임계치 리스트 자동 구분)으로 시그널을 받아 주간·통합 브리핑·능동 트리거·대시보드에 연결. `render_report` 산출물에 `signals_json` 추가.
 - **Daemon 배선** — `DIGEST_SNAPSHOT_DIR/signals.json` 을 검증해 통합 브리핑·주간 브리핑·능동 평가(`signal_feed`)에 넘긴다. 검증 실패·없음이면 시그널 절 없음 · 시그널 트리거 0(fail-closed). `SLACK_FREE_PLAN_DATE` 로 무료 플랜 상태 줄 계산.
 - **봇 (v21 보강)** — `브리핑`/`주간` 응답이 시그널·무료 플랜 절을 포함하고, `시그널` 응답 끝에 "형식·신선도 검증만 통과 — 사실 검증은 아님" 문구를 붙인다.
-- **`replay_v22.py` (`--replay-v22`)** — 63개 단언: 신선/오래됨/형식오류/모순 피드 · 중복 시그널·중복 Slack 이벤트 · 허용목록(팀·사용자·채널) 밖 차단·일반 대화 무응답 · 429/타임아웃 회로 차단기(기존 스냅샷 보존) · 조용한 시간 P0 통과/P1 보류 · 쿨다운·멱등·발송 전 재검증 · `ALLOW_PAID_API=0`·실제 외부 HTTP 0 · 파이프라인 통합 · HTML·응답 XSS/PII 검사. 실행 중 `signals._default_http_get`/`_default_resolver` 를 차단 함수로 바꿔 실제 외부 호출 시도를 실측(0회)한다.
-- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 18건.
+- **`replay_v22.py` (`--replay-v22`)** — 76개 단언: 신선/오래됨/형식오류/모순 피드 · 중복 시그널·중복 Slack 이벤트 · 허용목록(팀·사용자·채널) 밖 차단·일반 대화 무응답 · 429/타임아웃 회로 차단기(기존 스냅샷 보존) · 조용한 시간 P0 통과/P1 보류 · 쿨다운·멱등·발송 전 재검증 · `ALLOW_PAID_API=0`·실제 외부 HTTP 0 · 파이프라인 통합 · HTML·응답 XSS/PII 검사. 실행 중 `signals._default_http_get`/`_default_resolver` 를 차단 함수로 바꿔 실제 외부 호출 시도를 실측(0회)한다.
+- **기본 OFF** — `SIGNALS_ENABLED=0` · `BOT_COMMANDS_ENABLED=0` 유지. GO-LIVE.md·START-HERE.md 에 선택 스위치·롤백 안내 추가. `tests/test_jarvis_v22.py` 24건.
+
+- **v22 리뷰 보강 (아스트라 5건)** —
+  ① **외부 시그널 P0 승인제**: `PROACTIVE_SIGNAL_P0`(기본 0) — 켜지 않으면 피드가 `severity="alert"` 라 적어도 시그널 트리거는 전부 P1(조용한 시간 보류). 켜면 alert 만 P0. 트리거 본문에 "자동 형식·신선도 검증만 통과(사실 미검증)" 문구. 외부 피드 텍스트에 개인정보(전화번호 등)가 있으면 수집 단계에서 `pii` 로 격리 + 표시 직전 `safe_signal_line`·트리거 생성 시 PII 검사(방어 이중화).
+  ② **발송 직전 내용 재검증**: `proactive.trigger_digest(trigger)`(ID·본문·우선순위·만료 지문)를 작업에 저장(`proactive_digest`), `_proactive_job_state(pid, digest, body)` 가 ID 뿐 아니라 지문·본문을 대조. 같은 ID 라도 관측값이 바뀌면 옛 작업을 취소하고(쿨다운 기록 지움) 같은 틱에서 새 회차로 다시 큐에 넣는다. `ambiguous` 폴백 항목은 기존 규칙 유지.
+  ③ **날짜별 얹제 키 실제 기록**: 전달(게시 또는 폴백 보관) 시 작업의 `dedupe_keys` 를 `state.alert_keys` 에 기록 — 같은 날 같은 FX 단계·같은 뉴스 기사 재발화 0. 리플레이는 실제 `Daemon.tick` 경로로 보류→내용 변경→낮 전달→같은 날 재틱→재시작→다음 날 폴백→복구까지 검증.
+  ④ **파이프라인 스냅샷 재해석 금지**: `signals.is_snapshot_shaped`(schema·generated_at·quarantined·stats 중 하나 + signals 목록)면 스키마가 틀려도 스냅샷으로만 검증 — 원본 피드로 다시 읽어 통과시키지 않는다.
+  ⑤ **설정·오류 일관성**: `build_digest`·`build_weekly` 가 `env`·`signals_error` 를 받아 같은 설정(커스텀 FX 규칙)으로 재검증하고, Daemon·pipeline·봇 모두 같은 env 를 넘긴다(pipeline `build_snapshots(env=env)` 포함). 손상된 시그널 스냅샷은 None 으로 뭉개지 않고 `_digest_signals_state` 가 사유를 돌려줘 브리핑에 "검증을 통과하지 못했어요" 절이 남는다(파일 없음=미수집과 구분).
+  `replay_v22` 76개 단언 · `tests/test_jarvis_v22.py` 24건 · `tests/test_jarvis_v14.py` 2건은 v22 변경-내용 시맨틱(옛 작업 취소+새 회차)에 맞춰 조정.

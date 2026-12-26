@@ -335,7 +335,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
             export_meta, meta_err = _export_meta_check(staged, now)
             if meta_err and (staged / "raw-calendar.json").is_file():
                 notes.append(f"캘린더 export-meta 확인 불가: {meta_err}")
-            built = snapshots.build_snapshots(staged, snap_dir, now=now, calendar_window_hours=window)
+            built = snapshots.build_snapshots(staged, snap_dir, now=now, calendar_window_hours=window, env=env)
             if not built.get("ok"):
                 stage_err = "; ".join(str(e) for e in (built.get("errors") or ["검증 실패"]))[:400]
                 stages["snapshots"] = {"ok": False, "skipped": False, "error": stage_err}
@@ -393,7 +393,8 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     elif signals_path is not None:
         try:
             raw = json.loads(Path(signals_path).read_text(encoding="utf8"))
-            if signals_mod.looks_like_snapshot(raw):
+            if signals_mod.is_snapshot_shaped(raw):
+                # 스냅샷 모양이면 스키마가 틀렸어도 **스냅샷으로만** 검증한다(원본 피드로 재해석해 통과시키지 않는다)
                 summary = signals_mod.validate_signals(raw, now=now, env=env)
                 signal_feed = raw
                 stages["signals"] = {"ok": True, "skipped": False,
@@ -431,7 +432,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             coverage=cov, paid_allowed=paid_allowed, show_titles=show_titles,
-            signals=signal_feed, free_plan=free_plan,
+            signals=signal_feed, free_plan=free_plan, env=env,
         )
         paths = weekly_brief.write_outputs(weekly, out / "weekly")
         outputs.update({f"weekly_{k}": str(v) for k, v in paths.items()})
@@ -445,7 +446,7 @@ def run_pipeline(*, src_dir: Path | str, out_dir: Path | str, now=None, env=None
     try:
         digest = daily_digest.build_digest(
             now, calendar_rows=cal_rows, cards_snapshot=cards, budget=budget,
-            fallback_status=None, paid_allowed=paid_allowed, window_hours=window, signals=signal_feed,
+            fallback_status=None, paid_allowed=paid_allowed, window_hours=window, signals=signal_feed, env=env,
         )
         paths = daily_digest.write_outputs(digest, out / "digest")
         outputs.update({f"digest_{k}": str(v) for k, v in paths.items()})

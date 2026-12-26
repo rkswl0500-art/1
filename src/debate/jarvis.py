@@ -160,6 +160,7 @@ class Daemon:
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
         self._proactive_valid = None
+        self._proactive_bodies = None
         self._proactive_shift_checked = False
         snapshot_dir = (env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip()
         snapshot_path = Path(snapshot_dir)
@@ -424,17 +425,25 @@ class Daemon:
             return None
         return daily_digest.load_json(path)
 
-    def _digest_signals(self, now):
-        """v22 — DIGEST_SNAPSHOT_DIR/signals.json 을 지금 규칙으로 검증해 돌려준다(없거나 못 믿으면 None)."""
+    def _digest_signals_state(self, now):
+        """v22 — (검증된 스냅샷 | None, 오류 사유 | None). 파일이 없으면 (None, None) = 미수집.
+
+        손상된 스냅샷은 None 으로 뭉개지 않고 사유를 돌려줘 브리핑에 오류 안내 절이 남게 한다.
+        """
         try:
             data = self._digest_snapshot("signals")
             if data is None:
-                return None
+                return None, None
             signals.validate_signals(data, now=now, env=self._env)
-            return data
+            return data, None
         except (daily_digest.DigestInputError, signals.SignalError, ValueError, TypeError) as exc:
+            reason = f"{type(exc).__name__}: {str(exc)[:100]}"[:160]
             self.digest_last_error = f"signals: {type(exc).__name__}"[:160]
-            return None
+            return None, reason
+
+    def _digest_signals(self, now):
+        """v22 — 검증된 signals.json (없거나 못 믿으면 None)."""
+        return self._digest_signals_state(now)[0]
 
     def _free_plan_status(self, now):
         """v22 — 주간 브리핑의 무료 플랜 상태 줄(실패하면 None)."""
@@ -486,12 +495,14 @@ class Daemon:
         cards = self._digest_snapshot("cards")
         budget = self._digest_budget()
         mail_subjects = [m for m in (mail or []) if m not in {"조회 실패", "감지 꺼짐"}]
+        sig_data, sig_error = self._digest_signals_state(now)
         digest = daily_digest.build_digest(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget,
             deferred=self._digest_deferred(), cost_line=monitor.usage_line(self.root, self.budget, now),
             fallback_status=self.notifier.status_line(), paid_allowed=self.paid_allowed,
             lead_minutes=self.lead, agenda=self._digest_agenda(events, now), mail=mail_subjects or None,
-            window_hours=self.calendar_window_hours, signals=self._digest_signals(now),
+            window_hours=self.calendar_window_hours, signals=sig_data, signals_error=sig_error,
+            env=self._env,
         )
         return daily_digest.render_markdown(digest), daily_digest.render_slack_blocks(digest)
 
@@ -603,18 +614,21 @@ class Daemon:
         # v17: 캘린더를 지난 7일까지 조회했으면 그 범위를 넘겨 주간 피로도(주 48시간 힌트)도 검증된 숫자로 낸다.
         coverage = self._calendar_coverage if calendar_rows is not None else None
         try:
+            sig_data, _sig_error = self._digest_signals_state(now)
             triggers = proactive.evaluate(
                 now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, signals=signals,
                 thresholds=self.thresholds, lead_minutes=self.lead, paid_allowed=self.paid_allowed,
-                coverage=coverage, signal_feed=self._digest_signals(now), env=self._env,
+                coverage=coverage, signal_feed=sig_data, env=self._env,
             )
         except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
             self._proactive_valid = None
+            self._proactive_bodies = None
             self._proactive_shift_checked = False
             return []
-        # 지금도 유효한 트리거 id — 보내기 직전 재검증(보류·대기·폴백 큐의 무효화된 알림 취소·보류)에 쓴다
-        self._proactive_valid = {t["id"] for t in triggers}
+        # 지금도 유효한 트리거 — ID 뿐 아니라 **내용 지문(digest)** 과 본문까지 기억해 발송 직전에 대조한다
+        self._proactive_valid = {t["id"]: proactive.trigger_digest(t) for t in triggers}
+        self._proactive_bodies = {t["id"]: str(t.get("message") or "") for t in triggers}
         self._proactive_shift_checked = calendar_rows is not None
         fired = proactive.queue_triggers(
             triggers, state=s, entries=self.notifier.entries, now=now,
@@ -624,21 +638,38 @@ class Daemon:
             self.save()
         return fired
 
-    def _proactive_job_state(self, pid) -> str:
+    def _proactive_job_state(self, pid, digest=None, body=None) -> str:
         """능동 알림 하나를 이번 틱에 보내도 되는지 — 'send' | 'cancel' | 'hold'.
 
         - 이번 틱 평가를 못 했으면(`_proactive_valid is None`) → hold (fail-closed: 검증 없이 보내지 않는다).
-        - 지금도 유효한 트리거면 send. 캘린더 기반 트리거인데 캘린더를 못 읽었으면 hold.
-        - 그 밖에는 cancel.
+        - 지금도 유효하고 등록 당시 **내용 지문이 같은** 트리거면 send.
+        - 같은 ID 라도 내용(관측값·시각·우선순위·만료)이 바뀌었으면 cancel — 바뀐 트리거가 새 회차로 다시 큐에 들어간다.
+        - 캘린더 기반 트리거인데 캘린더를 못 읽었으면 hold. 그 밖에는 cancel.
         """
         if self._proactive_valid is None:
             return "hold"
         pid = str(pid or "")
         if pid in self._proactive_valid:
+            expected = self._proactive_valid[pid]
+            if digest is not None and digest != expected:
+                return "cancel"                                  # 내용이 바꿔 저장된 옛 본문은 보내지 않는다
+            if body is not None and str(body).strip() != str((self._proactive_bodies or {}).get(pid, "")).strip():
+                return "cancel"
             return "send"
         if not self._proactive_shift_checked and pid.startswith(proactive.SHIFT_TRIGGER_PREFIXES):
             return "hold"
         return "cancel"
+
+    def _proactive_job_changed(self, pid, digest=None, body=None) -> bool:
+        """같은 ID 라도 등록 당시와 내용(지문·본문)이 달라졌는가 — 바뀐 미전송 작업은 취소하고 새 회차로 만든다."""
+        if self._proactive_valid is None or str(pid or "") not in self._proactive_valid:
+            return False
+        pid = str(pid)
+        if digest is not None and digest != self._proactive_valid[pid]:
+            return True
+        if body is not None and str(body).strip() != str((self._proactive_bodies or {}).get(pid, "")).strip():
+            return True
+        return False
 
     def _proactive_entry_allowed(self, entry) -> bool:
         """폴백 큐 항목이 지금 전달돼도 되는지 — 능동 알림이면 전달 전에 재검증한다(fail-closed).
@@ -651,7 +682,7 @@ class Daemon:
         if not self.proactive_enabled:
             return False
         pid = key[len("proactive:"):].split("#", 1)[0]
-        return self._proactive_job_state(pid) == "send"
+        return self._proactive_job_state(pid, entry.get("proactive_digest"), entry.get("text")) == "send"
 
     def cancel_invalid_proactive(self, now):
         """보내기 직전 재검증 — 대기(state.jobs)·폴백 큐(queued)에 있던 능동 알림이 더 이상 유효하지 않으면
@@ -670,12 +701,16 @@ class Daemon:
             if job.get("sending"):
                 continue                               # 게시 중(불명)인 작업은 기존 복구 규칙에 맡긴다 — 삭제 금지
             pid = job.get("proactive_id")
-            if self._proactive_job_state(pid) != "cancel":
+            if self._proactive_job_state(pid, job.get("proactive_digest"), job.get("body")) != "cancel":
                 continue
+            changed = self._proactive_job_changed(pid, job.get("proactive_digest"), job.get("body"))
             del s["jobs"][key]
             s["done"].append(key)
             rec = (s.setdefault("proactive", {}).setdefault("records", {})).setdefault(pid or key, {})
             rec["cancelled_at"] = now.isoformat()
+            if changed:                                        # 내용 변경 — 쿨다운 기록을 지우고 새 회차 허용
+                rec.pop("last_attempt", None)
+                rec["replaced_at"] = now.isoformat()
             cancelled.append(key)
 
         def _queued_invalid(entry) -> bool:
@@ -683,10 +718,13 @@ class Daemon:
             if not isinstance(key, str) or not key.startswith("proactive:"):
                 return False
             pid = key[len("proactive:"):].split("#", 1)[0]
-            if self._proactive_job_state(pid) != "cancel":
+            if self._proactive_job_state(pid, entry.get("proactive_digest"), entry.get("text")) != "cancel":
                 return False
             rec = (s.setdefault("proactive", {}).setdefault("records", {})).setdefault(pid, {})
             rec["cancelled_at"] = now.isoformat()
+            if self._proactive_job_changed(pid, entry.get("proactive_digest"), entry.get("text")):
+                rec.pop("last_attempt", None)
+                rec["replaced_at"] = now.isoformat()
             return True
 
         cancelled += self.notifier.cancel_queued(_queued_invalid, reason="condition_resolved")
@@ -861,11 +899,12 @@ class Daemon:
         usage_rows = monitor.load_usage(self.root, None) if log_path.is_file() else None
         # 이 틱의 캘린더 watcher 가 실제로 조회한 범위(v17: [지금-7일, 지금+창(기본 168시간)]) — 없으면 None(부분 표시).
         coverage = self._calendar_coverage if calendar_rows is not None else None
+        sig_data, sig_error = self._digest_signals_state(now)
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             thresholds=self.thresholds, paid_allowed=self.paid_allowed, coverage=coverage,
-            show_titles=self.weekly_show_titles, signals=self._digest_signals(now),
-            free_plan=self._free_plan_status(now),
+            show_titles=self.weekly_show_titles, signals=sig_data, signals_error=sig_error,
+            free_plan=self._free_plan_status(now), env=self._env,
         )
         markdown = weekly_brief.render_markdown(weekly)
         payload = weekly_brief.render_slack_blocks(weekly)
@@ -992,6 +1031,14 @@ class Daemon:
                 rec.setdefault("last_attempt", now.isoformat())
                 if job.get("posted"):
                     rec["last_delivered"] = now.isoformat()
+                # 날짜별 얹제 키(dedupe_keys)는 실제 전달·폴백 보관 이력에 기록한다 — 같은 날 같은 트리거 재발화 금지
+                if job.get("posted") or job.get("fallback_id") is not None:
+                    alert_keys = self.state.setdefault("alert_keys", {})
+                    for dkey in job.get("dedupe_keys") or []:
+                        alert_keys[dkey] = now.isoformat()
+                    if len(alert_keys) > 500:
+                        for old in sorted(alert_keys, key=lambda k: str(alert_keys[k]))[:-400]:
+                            alert_keys.pop(old, None)
             del job["sending"]
             self.save()
         if job.get("notice") == "urgent" and job.get("topic") and not job.get("debate_queued"):
@@ -1136,6 +1183,7 @@ class Daemon:
         self._now = None
         # 이번 틱 재검증 전에는 능동 알림을 보내지 않는다(fail-closed) — 다음 줄에서 비운다.
         self._proactive_valid = None
+        self._proactive_bodies = None
         self._proactive_shift_checked = False
         self._calendar_coverage = None
         # v17 — 일정 알림 재검증 상태: 이번 틱에 캘린더를 읽었는지와 지금 유효한 일정 키
@@ -1300,7 +1348,9 @@ class Daemon:
             # v5 예산 경고를 먼저 큐에 넣고 alert_keys 를 기록한 뒤에 평가한다 — 같은 예산 경고를 두 번 말하지 않게.
             try:
                 self.queue_proactive(now, calendar_rows)
-                self.cancel_invalid_proactive(now)          # 보내기 직전 재검증 — 무효가 된 보류·대기 알림 취소
+                cancelled = self.cancel_invalid_proactive(now)          # 보내기 직전 재검증 — 무효가 된 보류·대기 알림 취소
+                if any(str(k).startswith("proactive:") for k in cancelled):
+                    self.queue_proactive(now, calendar_rows)             # 내용이 바뀐 트리거는 새 회차로 다시 큐에
             except Exception as exc:  # noqa: BLE001 - 트리거 평가 실패가 틱 전체를 막지 않게
                 self.proactive_last_error = f"proactive: {type(exc).__name__}"[:160]
                 errors.append(("proactive", type(exc).__name__))
@@ -1355,7 +1405,8 @@ class Daemon:
             if job.get("notice") == "proactive" and not job.get("sending"):
                 # 보내기 직전 재검증: 취소 대상은 cancel_invalid_proactive 가 이미 지웠고,
                 # hold(검증 못 함 · 캘린더 없음)는 이번 틱에 보내지 않고 다음 틱으로 미룬다.
-                if self._proactive_job_state(job.get("proactive_id")) != "send":
+                if self._proactive_job_state(job.get("proactive_id"), job.get("proactive_digest"),
+                                             job.get("body")) != "send":
                     continue
             cal_parent = self._calendar_parent_key(ts)
             if cal_parent is not None and not job.get("sending"):

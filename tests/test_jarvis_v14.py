@@ -481,10 +481,12 @@ async def test_proactive_respects_quiet_hours_then_sends_after(tmp_path):
     await app.tick()
     assert web.posts == [] and app.state["jobs"][key]["deferred"] is True
     assert "last_delivered" not in app.state["proactive"]["records"][tid]
-    # 조용한 시간이 끝나면(다음 날 07:05) 같은 작업이 그대로 나간다 — 쿨다운은 실제 전달 시각 기준으로 기록된다
+    # 조용한 시간이 끝나면(다음 날 07:05) — v22: 내용이 바뀐(D-1 → 마감 당일) 옛 작업은 취소하고 같은 트리거 ID 의 새 회차로 보낸다
     clock.now = datetime(2026, 12, 29, 7, 5, tzinfo=KST)
     await app.tick()
-    assert len(_posts_for(web, key)) == 1 and key in app.state["done"]
+    new_key = _job_key(tid, clock.now)
+    assert key in app.state["done"] and _posts_for(web, key) == []       # 옛 본문(1430/ D-1)은 취소
+    assert len(_posts_for(web, new_key)) == 1 and new_key in app.state["done"]
     assert app.state["proactive"]["records"][tid]["last_delivered"] == "2026-12-29T07:05:00+09:00"
 
 
@@ -831,7 +833,10 @@ async def test_proactive_fail_closed_when_reevaluation_fails(tmp_path, monkeypat
     clock.now = clock.now + timedelta(minutes=5)
     _write_cards(tmp_path, _cards(clock.now, deadline_days=0))
     await app.tick()
-    assert len(_posts_for(web, key)) == 1 and key in app.state["done"]
+    # v22 — 내용이 바뀐 옛 작업은 취소되고 같은 트리거 ID 의 새 회차가 나간다
+    new_key = _job_key(f"card:예시카드A:{deadline}:1", clock.now)
+    assert key in app.state["done"] and _posts_for(web, key) == []
+    assert len(_posts_for(web, new_key)) == 1 and new_key in app.state["done"]
 
 
 def test_weekly_coverage_future_start_boundary():

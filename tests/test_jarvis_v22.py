@@ -131,8 +131,15 @@ def test_weekly_default_keeps_sections_and_adds_signals_and_free_plan_when_given
 # ── proactive: signal_feed_triggers ──────────────────────────────────────────
 def test_signal_feed_triggers_priorities_and_scope():
     snap = _snap()                                        # USD 1462.5 alert l2 · SOX info · 뉴스 alert + watch
-    triggers = proactive.signal_feed_triggers(snap, QUIET, env=ENV)
-    kinds = {t["type"]: t for t in triggers}
+    # 기본은 전부 P1 — 외부 피드가 스스로 alert 라 적어도 조용한 시간·수면 시간을 뚫지 않는다
+    default = proactive.signal_feed_triggers(snap, QUIET, env=ENV)
+    assert {t["type"] for t in default} == {"signal_fx", "signal_news"}
+    assert {t["priority"] for t in default} == {"P1"}
+    assert all("사실 미검증" in t["message"] for t in default)
+
+    # PROACTIVE_SIGNAL_P0=1 을 명시적으로 켜야 alert 만 P0
+    flagged = proactive.signal_feed_triggers(snap, QUIET, env={**ENV, "PROACTIVE_SIGNAL_P0": "1"})
+    kinds = {t["type"]: t for t in flagged}
     assert set(kinds) == {"signal_fx", "signal_news"}     # 뉴스 watch·SOX info 는 트리거 없음
     assert kinds["signal_fx"]["priority"] == "P0" and kinds["signal_fx"]["id"] == "signal:fx:usd_krw:l2"
     assert "USD/KRW" in kinds["signal_fx"]["title"] and "1462.5" in kinds["signal_fx"]["message"]
@@ -140,9 +147,9 @@ def test_signal_feed_triggers_priorities_and_scope():
     assert kinds["signal_news"]["priority"] == "P0" and kinds["signal_news"]["id"].startswith("news_alert:")
     assert kinds["signal_news"]["cooldown_hours"] == proactive.NEWS_ALERT_COOLDOWN_HOURS
 
-    # 1단계 watch → P1
+    # 1단계 watch → 승인 설정과 상관없이 P1
     watch = _snap(_feed(usd=1430.0, news=False))
-    t_watch = proactive.signal_feed_triggers(watch, NOW, env=ENV)
+    t_watch = proactive.signal_feed_triggers(watch, NOW, env={**ENV, "PROACTIVE_SIGNAL_P0": "1"})
     assert [t["priority"] for t in t_watch] == ["P1"] and t_watch[0]["cooldown_hours"] == 12
     # 0단계(info)면 트리거 없음
     assert proactive.signal_feed_triggers(_snap(_feed(usd=1390.0, news=False)), NOW, env=ENV) == []
@@ -161,7 +168,8 @@ def test_signal_feed_triggers_fail_closed():
 
 
 def test_evaluate_includes_signal_feed_and_priority_roundtrip():
-    triggers = proactive.evaluate(QUIET, signal_feed=_snap(), env=ENV)
+    env_p0 = {**ENV, "PROACTIVE_SIGNAL_P0": "1"}
+    triggers = proactive.evaluate(QUIET, signal_feed=_snap(), env=env_p0)
     assert {t["type"] for t in triggers} == {"signal_fx", "signal_news"}
     assert triggers[0]["id"].startswith("news_alert:")        # 점수 높은 순
     state = {"jobs": {}, "proactive": {"records": {}}}
@@ -170,8 +178,15 @@ def test_evaluate_includes_signal_feed_and_priority_roundtrip():
     jobs = list(state["jobs"].values())
     assert {j["priority"] for j in jobs} == {"P0"}
     assert all(j["notice"] == "proactive" for j in jobs)
+    # 작업에 내용 지문과 얹제 키를 저장해 발송 직전 내용 대조·전달 뒤 중복 얹제에 쓴다
+    assert all(j.get("proactive_digest") and j.get("dedupe_keys") for j in jobs)
+    assert next(j for j in jobs if j["proactive_type"] == "signal_fx")["proactive_digest"] == \
+        proactive.trigger_digest(next(t for t in triggers if t["type"] == "signal_fx"))
     # 활성 작업이 있으면 재적재 0
     assert proactive.queue_triggers(triggers, state=state, now=QUIET + timedelta(minutes=1)) == []
+    # 기본 설정(승인 없음)에서는 전부 P1
+    default = proactive.evaluate(QUIET, signal_feed=_snap(), env=ENV)
+    assert {t["priority"] for t in default} == {"P1"}
 
 
 def test_signal_triggers_cooldown_and_news_dedupe():
@@ -297,7 +312,8 @@ def test_pipeline_without_signals_keeps_old_behavior_and_signals_stage_skipped(t
 
 def test_pipeline_raw_signals_flow_into_all_outputs(tmp_path):
     src = _make_raw(tmp_path / "raw", signals_raw=_feed())
-    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE)
+    env = {**ENV, "PROACTIVE_SIGNAL_P0": "1"}
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=env, coverage=COVERAGE)
     assert report["outcome"] == "ok"
     detail = report["stages"]["signals"]["detail"]
     assert detail == {"source": "snapshots", "fresh": 4, "stale": 0, "quarantined": 0}
@@ -467,3 +483,122 @@ def test_replay_v22_cli(tmp_path):
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr[-500:]
     assert "v22 리플레이 보고서" in proc.stdout and "✓ 통과" in proc.stdout
+
+
+# ── v22 리뷰 보강 (아스트라 5건) ────────────────────────────────────────────────
+def test_signal_p0_requires_explicit_approval_and_defaults_to_p1():
+    snap = _snap()
+    assert {t["priority"] for t in proactive.signal_feed_triggers(snap, QUIET, env=ENV)} == {"P1"}
+    assert {t["priority"] for t in proactive.signal_feed_triggers(
+        snap, QUIET, env={**ENV, "PROACTIVE_SIGNAL_P0": "1"})} == {"P0"}
+    # 승인 설정 값이 모호하면 꺼짐으로 본다
+    assert {t["priority"] for t in proactive.signal_feed_triggers(
+        snap, QUIET, env={**ENV, "PROACTIVE_SIGNAL_P0": "maybe"})} == {"P1"}
+
+
+def test_pii_in_feed_quarantined_and_masked_from_all_outputs(tmp_path):
+    phone = "010-" + "1234-" + "5678"
+    items = _feed() + [{"type": "news", "title": f"수출통제 문의 {phone}", "published_at": _iso(NOW - timedelta(hours=1)),
+                        "observed_at": _iso(NOW - timedelta(hours=1)), "source": "테스트 출처",
+                        "url": "https://example.com/news/pii"}]
+    snap = _snap(items)
+    assert [q["reason"] for q in snap["quarantined"]] == ["pii"]
+    assert phone not in json.dumps(snap, ensure_ascii=False)
+    assert phone not in "\n".join(daily_digest.signal_lines(snap, NOW, env=ENV)["lines"])
+    # 이미 들어 있는 스냅샷(방어 이중화) — 제목에 전화번호가 있으면 표시 줄 자체를 숨긴다
+    tampered = _snap(_feed(news=False, usd=1390.0))
+    news = {"category": "news", "title": f"수출통제 {phone}", "severity": "alert", "source": "s",
+            "url": "https://example.com/n", "published_at": _iso(NOW - timedelta(hours=1)),
+            "observed_at": _iso(NOW - timedelta(hours=1)), "verified": True, "stale": False,
+            "freshness": "fresh", "value": None, "unit": "", "direction": None, "threshold": None,
+            "level": None, "delta": None, "delta_pct": None, "id": "news:x", "label": "뉴스",
+            "dedupe_key": "news:x", "verification": "format"}
+    tampered["signals"].append(news)
+    block = daily_digest.signal_lines(tampered, NOW, env=ENV)
+    assert phone not in "\n".join(block["lines"]) and "표시하지 않았어요" in "\n".join(block["lines"])
+    # 능동 트리거도 PII 가 섞인 본문은 만들지 않는다
+    assert proactive.signal_feed_triggers(tampered, NOW, env=ENV) == []
+    # 대시보드 HTML 에도 안 나온다
+    model = status_page.collect_status(NOW, root=Path("/tmp/nonexistent-v22"), env=ENV, calendar_rows=None,
+                                       cards_snapshot=None, budget_snapshot=None, doctor_checks=[],
+                                       do_doctor=False, signals=tampered)
+    assert phone not in status_page.render_html(model)
+
+
+def test_digest_and_weekly_show_error_notice_instead_of_silently_dropping():
+    err = "SignalError: signals[0].severity: 규칙에서 계산한 심각도(watch)와 다릅니다"
+    block = daily_digest.signal_lines(None, NOW, env=ENV, signals_error=err)
+    assert "검증을 통과하지 못했어요" in "\n".join(block["lines"]) and block["warnings"]
+    digest = daily_digest.build_digest(NOW, signals=None, signals_error=err, env=ENV)
+    sec = next(s for s in digest["sections"] if s["id"] == "signals")
+    assert "검증을 통과하지 못했어요" in "\n".join(sec["lines"]) and "상세" not in "\n".join(sec["lines"])
+    weekly = weekly_brief.build_weekly(NOW, signals=None, signals_error=err, env=ENV)
+    wsec = next(s for s in weekly["sections"] if s["id"] == "signals")
+    assert "검증을 통과하지 못했어요" in "\n".join(wsec["lines"])
+
+
+def test_custom_fx_rules_same_env_across_digest_weekly_pipeline(tmp_path):
+    custom = {**ENV, "SIGNALS_FX_RULES": json.dumps({"USD/KRW": {"levels": [1300, 1500]}})}
+    snap = _snap(_feed(news=False), now=NOW)           # 기본 규칙으로 만든 스냅샷
+    # 기본 규칙으로 만든 스냅샷은 커스텀 설정에서 거부되고(다시 수집 필요), 기본 env 에서는 통과
+    bad = daily_digest.signal_lines(snap, NOW, env=custom)
+    assert "검증을 통과하지 못했어요" in "\n".join(bad["lines"])
+    assert "USD/KRW" in "\n".join(daily_digest.signal_lines(snap, NOW, env=ENV)["lines"])
+    # 커스텀 규칙으로 수집한 스냅샷은 커스텀 env 가 전달되면 브리핑·주간 모두 통과
+    custom_snap = signals.build_snapshot([("테스트 피드", _feed(news=False))], now=NOW, env=custom)
+    assert custom_snap["signals"][0]["threshold"] == 1300 and custom_snap["signals"][0]["level"] == 1
+    digest = daily_digest.build_digest(NOW, signals=custom_snap, env=custom)
+    sec = next(s for s in digest["sections"] if s["id"] == "signals")
+    assert "USD/KRW 1462.5" in "\n".join(sec["lines"]) and "기준 1300" in "\n".join(sec["lines"])
+    weekly = weekly_brief.build_weekly(NOW, signals=custom_snap, env=custom)
+    assert "USD/KRW 1462.5" in "\n".join(next(s for s in weekly["sections"] if s["id"] == "signals")["lines"])
+    # 파이프라인: 원본 피드가 커스텀 규칙으로 산출되고 같은 env 로 주간·통합까지 이어진다
+    src = _make_raw(tmp_path / "rawc", signals_raw=_feed(news=False))
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "outc", now=NOW, env=custom, coverage=COVERAGE)
+    assert report["outcome"] == "ok" and report["stages"]["signals"]["ok"]
+    out = Path(report["run_dir"])
+    assert "USD/KRW 1462.5" in (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    # 브리핑 쪽 env 가 빠지면 스냅샷 검증 실패 안내가 뜬다(조용히 사라지지 않는다)
+    assert not _has_default_env_line(out / "weekly" / "weekly.md", "기준 1340")
+
+
+def _has_default_env_line(path: Path, needle: str) -> bool:
+    return needle in path.read_text(encoding="utf8")
+
+
+def test_pipeline_schema_tampered_snapshot_is_not_reinterpreted_as_feed(tmp_path):
+    snap = _snap()
+    snap["schema"] = 99
+    p = tmp_path / "tampered-snapshot.json"
+    p.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf8")
+    src = _make_raw(tmp_path / "raw")
+    report = run_pipeline(src_dir=src, out_dir=tmp_path / "out", now=NOW, env=ENV, coverage=COVERAGE,
+                          signals_path=p)
+    assert report["stages"]["signals"]["ok"] is False and report["outcome"] == "failed"
+    out = Path(report["run_dir"])
+    assert "환율·반도체·정책 시그널" not in (out / "weekly" / "weekly.md").read_text(encoding="utf8")
+    assert not (out / "signals" / "signals.json").exists()
+    # 스냅샷 모양 판별은 스키마와 무관하게 '스냅샷'으로 본다
+    assert signals.is_snapshot_shaped(snap) and not signals.looks_like_signal_feed(snap)
+
+
+async def test_daemon_digest_shows_signals_error_notice_when_snapshot_corrupt(tmp_path):
+    web = _RecWeb()
+    clock = _Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    rows = [{"summary": "나이트", "start": {"dateTime": _iso(datetime(2026, 12, 27, 8, 0, tzinfo=KST))},
+             "end": {"dateTime": _iso(datetime(2026, 12, 28, 9, 0, tzinfo=KST))}}]
+    bad = _snap(now=clock.now)
+    bad["signals"][0]["severity"] = "info"                 # 변조 → 검증 실패
+    _write_daemon_snapshots(tmp_path, bad)
+    app = Daemon(tmp_path, web, Demo(), _d_env(), True, calendar_source=_Calendar(rows), clock=clock)
+    await app.tick()
+    digest_posts = [p for p in web.posts if "출근 60분 전 통합 브리핑" in p["text"]]
+    assert len(digest_posts) == 1
+    blocks = "\n".join(b["text"]["text"] for b in digest_posts[0]["blocks"][1:] if b.get("type") == "section")
+    assert "시그널 스냅샷이 검증을 통과하지 못했어요" in blocks
+    assert "USD/KRW" not in blocks                           # 손상된 스냅샷 숫자는 쓰지 않는다
+    data, error = app._digest_signals_state(clock.now)
+    assert data is None and error
+    # 파일 자체가 없으면 미수집(None, None) — 오류와 구분
+    (tmp_path / "state" / "snapshots" / "signals.json").unlink()
+    assert app._digest_signals_state(clock.now) == (None, None)

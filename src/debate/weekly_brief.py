@@ -116,7 +116,7 @@ def _shift_line(s: dict) -> str:
 def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
                  coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
                  sample_sources: list[str] | None = None, show_titles: bool = False,
-                 signals=None, free_plan=None) -> dict:
+                 signals=None, free_plan=None, signals_error: str | None = None, env=None) -> dict:
     """주간 요약을 한 통으로 조립한다(네트워크 0).
 
     usage_rows=None 은 '토큰 사용 로그 파일 없음'을 뜻한다(0회로 지어내지 않는다).
@@ -196,8 +196,8 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
 
     # ③-b 시그널 (v22) — 일요일 21:00 투자 브리핑 연계: 신선·검증 항목만 + 출처 링크 + 주의 문구
     sig_block = None
-    if signals is not None:
-        sig_block = daily_digest.signal_lines(signals, now, limit=8)
+    if signals is not None or signals_error:
+        sig_block = daily_digest.signal_lines(signals, now, limit=8, env=env, signals_error=signals_error)
         sig_lines = sig_block["lines"] + ["⚠ 신선도·형식 검증은 자동 검사 기준 — 출처 내용의 사실 여부는 직접 확인하세요"]
         sections.append({"id": "signals", "title": "환율·반도체·정책 시그널 (투자 브리핑)", "lines": sig_lines})
         warnings += list(sig_block["warnings"])

@@ -523,7 +523,7 @@ def _signal_lines(ctx: dict) -> list[str]:
         lines.append("- 지금 쓸 수 있는(신선하고 검증된) 시그널이 없어요.")
         return lines
     for rec in usable[:6]:
-        lines.append(f"  · {signals.render_signal_line(rec)}")
+        lines.append(f"  · {signals.safe_signal_line(rec)}")
     if len(usable) > 6:
         lines.append(f"  · 외 {len(usable) - 6}건")
     lines.append("(형식·신선도 검증만 통과 — 출처 내용의 사실 검증은 아님)")
@@ -537,6 +537,7 @@ def _briefing_lines(ctx: dict) -> list[str]:
         now, calendar_rows=ctx.get("calendar_rows"),
         cards_snapshot=ctx.get("cards") if cards_ok else None,
         budget=ctx.get("budget"), signals=ctx.get("signals"), paid_allowed=bool(ctx.get("paid_allowed")),
+        signals_error=ctx.get("signals_error"), env=ctx.get("env"),
     )
     lines = [digest["title"]]
     if ctx.get("paid_allowed"):
@@ -562,6 +563,7 @@ def _weekly_lines(ctx: dict) -> list[str]:
         cards_snapshot=ctx.get("cards") if cards_ok else None,
         budget=ctx.get("budget"), usage_rows=None, signals=ctx.get("signals"),
         free_plan=ctx.get("free_plan"), paid_allowed=bool(ctx.get("paid_allowed")),
+        signals_error=ctx.get("signals_error"), env=ctx.get("env"),
     )
     lines = [weekly["title"] + " (미리보기)"]
     if ctx.get("paid_allowed"):
