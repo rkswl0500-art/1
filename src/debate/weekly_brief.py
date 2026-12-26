@@ -11,6 +11,10 @@
 CLI: `python -m debate.jarvis --weekly [--weekly-now ISO] [--weekly-calendar FILE] [--weekly-cards FILE]
                                   [--weekly-budget FILE] [--dry-run] [--out DIR]`
 데몬: `.env` `WEEKLY_BRIEF=1` 이면 일요일 21:00~21:59 창에서 키 `weekly:YYYY-MM-DD` 로 한 번 게시(P1).
+
+v17 — 데몬 캘린더 조회 창이 7일(168시간, `CALENDAR_WINDOW_HOURS`)로 넓어져 `coverage` 가 `[지금-7일, 지금+168시간]`을
+덮으면 '다음 주 3교대'가 전체 합계로 나오고, 다음 주 3교대와 겹치는 일반 일정은 '다음 주 챙길 것'에 `⚠ 근무 충돌`
+으로 붙는다. 창을 48시간으로 줄이면(`.env` `CALENDAR_WINDOW_HOURS=48`) 예전처럼 '일부만 보일 수 있음'을 밝힌다.
 """
 
 from __future__ import annotations
@@ -29,6 +33,10 @@ SCHEMA = 1
 WEEKLY_WEEKDAY = 6            # 일요일 (월=0)
 WEEKLY_HOUR = 21
 SLACK_SECTION_LIMIT = 2800
+CLASH_LIMIT = 10
+#: v17 보강 — 일반 일정(근무가 아닌 일정)의 제목 기본값. 데몬은 실제 캘린더 원본을 넘기므로
+#: 제목은 기본적으로 익명화하고 `show_titles=True`(명시적 설정)일 때만 원문을 보인다.
+ANON_EVENT_TITLE = "일정"
 FUTURE_SKEW_MINUTES = 5
 MOCK_MODEL_PREFIXES = ("fake", "mock")
 
@@ -105,7 +113,7 @@ def _shift_line(s: dict) -> str:
 
 def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
                  coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
-                 sample_sources: list[str] | None = None) -> dict:
+                 sample_sources: list[str] | None = None, show_titles: bool = False) -> dict:
     """주간 요약을 한 통으로 조립한다(네트워크 0).
 
     usage_rows=None 은 '토큰 사용 로그 파일 없음'을 뜻한다(0회로 지어내지 않는다).
@@ -232,6 +240,19 @@ def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
                         + ("자동납부" if f["autopay"] else "수동 납부"))
         for f in cards.get("overdue_fixed_costs") or []:
             todo.append(f"⚠ {f['name']} {f['amount']:,}원 납부일({f['due']:%m/%d}) 경과")
+    # v17 — 다음 주 3교대와 겹치는 일반 일정(근무 충돌). 일정 제목은 스냅샷에서 이미 익명화('일정')돼 있다.
+    clashes: list[dict] = []
+    if calendar_rows is not None:
+        try:
+            clashes = shifts.conflicts(calendar_rows, now)
+        except (KeyError, TypeError, ValueError):
+            clashes = []
+        for c in clashes[:CLASH_LIMIT]:
+            title = c["title"] if show_titles else ANON_EVENT_TITLE
+            todo.append(f"⚠ 근무 충돌: {c['start']:%m/%d %H:%M}~{c['end']:%m/%d %H:%M} {title} "
+                        f"({', '.join(c['kinds'])} 근무와 겹침)")
+        if len(clashes) > CLASH_LIMIT:
+            todo.append(f"⚠ 근무 충돌 외 {len(clashes) - CLASH_LIMIT}건")
     if api is not None:
         todo += api["warnings"]
     sections.append({"id": "todo", "title": "다음 주 챙길 것", "lines": todo or ["없음"]})

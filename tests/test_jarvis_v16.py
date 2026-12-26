@@ -15,12 +15,15 @@ from debate import replay_week
 
 def _run_cli(tmp_path: Path, out: Path | None = None) -> tuple[subprocess.CompletedProcess, dict]:
     out = out or (tmp_path / "week")
+    before = set(out.glob("run-*")) if out.exists() else set()
     proc = subprocess.run(
         [sys.executable, "-m", "debate.jarvis", "--replay-week", "--out", str(out)],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=240,
     )
-    reports = sorted(out.glob("run-*/replay-week-report.json"))
-    report = json.loads(reports[-1].read_text(encoding="utf8")) if reports else {}
+    # 같은 초에 두 번 돌면 run-<시각>-<hex> 이름 정렬로는 새 폴더를 못 고를 수 있다 — 실행 전후 차이로 찾는다
+    new = sorted(set(out.glob("run-*")) - before) if out.exists() else []
+    target = new[-1] if new else (sorted(out.glob("run-*"))[-1] if out.exists() and sorted(out.glob("run-*")) else None)
+    report = json.loads((target / "replay-week-report.json").read_text(encoding="utf8")) if target else {}
     return proc, report
 
 

@@ -1,4 +1,4 @@
-# jarvis-daemon v16 운영 안내
+# jarvis-daemon v17 운영 안내
 
 클라우드 및 하이브리드 운영은 [CLOUD.md](CLOUD.md)를 참고한다. 아래 로컬 설정은 EXECUTION_MODE=local 기준이다.
 
@@ -84,7 +84,7 @@ WATCH_GMAIL=1
 GMAIL_MODEL=qwen2.5:14b
 ```
 
-- 기본 캘린더에서 오피스, 데이, 나이트 또는 데이 근무, [나이트] 같은 제목으로 근무 시간을 등록한다. 자정을 넘는 근무는 다음 날 종료로 등록한다. 종일 일정은 KST 자정부터 종료일 자정 직전까지로 본다. 향후 48시간과 겹치는 일정 중 근무와 겹치거나 2시간 이내 시작하는 일반 일정을 선별한다. 종료와 시작이 맞닿으면 충돌이 아니다. calendar:<event_id>:<updated> 단위로 한 번만 알리므로 충돌을 이미 알린 일정은 임박 시 재공지하지 않는다.
+- 기본 캘린더에서 오피스, 데이, 나이트 또는 데이 근무, [나이트] 같은 제목으로 근무 시간을 등록한다. 자정을 넘는 근무는 다음 날 종료로 등록한다. 종일 일정은 KST 자정부터 종료일 자정 직전까지로 본다. 앞으로 캘린더 조회 창(v17: `CALENDAR_WINDOW_HOURS`, 기본 168시간=7일 · 48로 줄이면 v16 이전과 같음)과 겹치는 일정 중 근무와 겹치거나 2시간 이내 시작하는 일반 일정을 선별한다. 종료와 시작이 맞닿으면 충돌이 아니다. calendar:<event_id>:<updated> 단위로 한 번만 알리므로 충돌을 이미 알린 일정은 임박 시 재공지하지 않는다.
 - 받은편지함 최근 2일을 조회한다. 발신자, 제목, 라벨과 제공되는 미리보기만 로컬 Ollama로 분류한다. GMAIL_MODEL은 qwen2.5:14b 또는 llama3.1:8b다. 분류 오류 시 유료 모델로 전환하지 않고 조회 기간 내 다시 시도한다. 제외한 메일도 gmail:<message_id>로 done에 기록한다. 분류 토큰은 비용 0으로 일일 한도 및 TOKEN-LOG에 포함한다.
 - 선별된 제목은 토론 모델과 브리핑 채널, 원장에 전달될 수 있다. 외부 모델 전송을 피하려면 MODELS도 기본 Ollama로 유지한다. 외부 신호는 DONE으로만 게시한다. REQ는 기존 Slack 승인 조건을 따른다.
 - --dry-run은 세 입력과 분류기를 모의 구현으로 대체하고 두 번 폴링한다. 실제 계정 권한, gog 버전 호환성, 모델 분류 정확도는 별도 확인이 필요하다. --once는 실제 게시와 원장 쓰기가 발생할 수 있다.
@@ -318,3 +318,31 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **패키징**: 최종 ZIP 은 **허용 파일 목록 기반** — `git ls-files` 로 추적 중인 소스·문서만 담는다. 실데이터 HTML(`--render-status` 출력)·`.env`·`state/`·`logs/`·`archive/`·`reports/`·`data/` 는 구조적으로 제외된다. PII 스캔 0건은 보증이 아니라 보조 확인이다(스캔에 안 걸리는 개인정보는 여전히 가능 — 그래서 목록 기반으로 담는다).
 - 기본값은 그대로: `PROACTIVE=0` · `WEEKLY_BRIEF=0` · `DIGEST_BRIEFING=0` — 실운영 활성화는 정렬님 승인 후에만.
 - **v16 리뷰 보강 2** — ① **사용 로그 엄격 검증**: `_usage_summary()` 가 빈 객체·손상 JSON·필수 필드(`model`·`input`·`output`·`at`·`usd`) 누락·음수·비숫자 USD 행을 `corrupt_rows` 로 세고, 판정 14 는 `corrupt_rows == 0` 도 요구한다(손상 행이 하나라도 있으면 FAIL). ② **리포트 덮어쓰기 방지**: 실행마다 `--out/run-<시각>-<hex>/` 새 폴더를 만들어 그 안에 `replay-week-report.{json,md}` 와 `state-root/` 를 둔다 — 고정 경로 덮어쓰기 없음, 기존 폴더·파일·리포트 보존. 저장은 `archive._atomic_text`(O_EXCL 임시 파일 · 0600 · 원자적 교체). `--out` 검증(심볼릭 링크 거부 · Git 무시 경로 확인)은 **디렉터리 생성 전에** 한다. ③ **알림 유실 최종 판정**: 기대 알림 9종의 **실제 게시 메시지 ID**(`_key_id(key)`)가 게시 목록 또는 폴백 `delivered` 엔트리에 있는지 대조하고, 종료 시 폴백 큐에 `queued`·`ambiguous`·`dead` 잔존 0 · 남은 jobs 0 을 함께 확인한다.
+
+## v17 — 캘린더 조회 창 48시간 → 7일(168시간) 확장
+
+- **`src/debate/watchers/calendar.py`** — 조회 창을 설정 가능하게 바꿨다. 기본 **7일(168시간)** · 상한 14일(336) · 하한 1시간.
+  - `CALENDAR_WINDOW_HOURS` 환경변수 (`.env`) · `calendar.parse_window_hours()` / `window_from_env(env)` / `WINDOW_HOURS` 상수. 빈 값은 168, 정수 아님·범위 밖은 `ValueError("CALENDAR_WINDOW_HOURS")`.
+  - `calendar.coverage_range(now, window)` = **[지금-7일, 지금+창]** — 주간 근무시간·다음 주 합계를 숫자로 내도 되는지 판정하는 **검증 범위**(coverage)다.
+  - `calendar.query_range(now, window)` = **요청 범위 [지금-7일-24시간, 지금+창+24시간]** — 나이트 08:00 로깅→20:00 보정처럼 원본 시각과 정규화된 근무 시각이 최대 하루 가까이 어긋나므로 양쪽에 하루 여유를 붙여 받는다. 계산은 정규화된 근무 범위로 `coverage_range` 안에서만 자른다(hours_in).
+  - `poll(source, now, window_hours=168)` · `detect(entries, now, window_hours=168)` — 충돌·2시간 임박 알림도 같은 창을 본다. 경계는 열린 구간(종료 ≤ now · 시작 ≥ 지금+창 제외), 맞닿음(start == 근무 종료)은 충돌 아님. `CALENDAR_WINDOW_HOURS=48` 이면 v16 이전 동작 그대로.
+- **`src/debate/jarvis.py` (데몬)** — `Daemon.calendar_window_hours` 를 `CALENDAR_WINDOW_HOURS` 에서 읽고(기본 168, 잘못된 값은 생성 시 `ValueError`), 매 틱 캘린더를 `query_range`(여유 포함) 로 요청하고 `coverage_range` 를 `state.last_calendar_coverage` 에 남기며 같은 틱의 주간 브리핑 · 능동 트리거에 `coverage` 로 넘긴다.
+  - **일정 알림 보내기 직전 재검증(`revalidate_calendar_jobs`)** — 조회 창이 7일로 넓어진 만큼 오래된 충돌 알림이 남을 수 있어, 이번 틱 조회 결과로 발송 전에 다시 검증한다. ① 일정 알림(`calendar:<id>:<updated>`)은 이번 틱 `calendar.detect` 유효 키일 때만 보내고, 아니면 취소·변경(updated)·지나간 일정의 대기 작업과 폴백 큐 `queued` 항목을 버린다(`cancel_queued(reason="calendar_stale")`). ② **일시적 조건 해소와 영구 폐기를 구분** — 충돌 근무가 잠깐 바뀌어 이유가 없어진 일정은 `calendar_cancelled` 에만 남기고 `done` 에는 넣지 않는다(나중에 같은 일정이 2시간 이내로 임박하면 같은 키로 P0 임박 알림이 다시 나간다). 취소·updated 변경·종료·사라짐만 `done`(다시 안 온다). ③ **파생 대응안 토론(`debate:calendar:…`)은 부모 일정이 아직 살아있을 때(행에 있고 종료 전)** 만 유지한다. ④ **TOKEN-LOG(`…:log:<hash>`) 키는 일정 키가 아니다** — 재검증·취소 대상에서 뺀다. ⑤ 조회 실패 틱과 캘린더 감시를 꺼 둔 설치(`WATCH_CALENDAR=0`)는 `_calendar_checked=False` → 미검증 일정 알림은 **발송 보류(hold)**, 아무것도 취소하지 않는다. 폴백 큐 `ambiguous` 는 이력 대조 규칙에 맡겨 건드리지 않는다.
+- **`src/debate/daily_digest.py`** — 앞으로의 근무 목록 기본 범위 `SHIFT_HORIZON_HOURS` 를 72시간 → 168시간(7일)으로 넓히고 `build_digest(window_hours=...)` 로 조절한다. 빈 목록 문구는 `앞으로 7일 안에 예정된 근무 없음` 처럼 읽기 쉽게. CLI `--digest-window-hours`.
+- **`src/debate/weekly_brief.py`** — 데몬 `coverage` 가 앞으로 7일을 덮으면 '다음 주 3교대'를 **전체 합계**(`합계 N교대 · X시간`, 겹침 합집합 · 나이트 08:00→20:00 보정 포함)로 렌더링하고, **다음 주 3교대와 겹치는 일반 일정은 '다음 주 챙길 것'에 `⚠ 근무 충돌`** 로 붙인다(`shifts.conflicts`). 조회 창이 짧으면(예: 48시간 설정) 예전처럼 '일부만 보일 수 있음'을 밝히고 합계를 내지 않는다.
+- **`src/debate/shifts.py`** — `conflicts(rows, now, days=7)` 추가: 정규화된 근무와 겹치는 비(非)근무 일정 목록(맞닿음 제외 · 종일 일정은 KST 자정 기준 · 과거 제외).
+- **`src/debate/status_page.py`** — `collect_status(..., calendar_coverage=...)` 로 **그 행들을 실제로 조회한 범위를 함께 넘겼을 때만** `shifts.plan(coverage=...)` 에 써서 '최근 7일 근무시간'을 숫자로 표시한다(CLI `--status-coverage-start/--status-coverage-end`, v18 파이프라인은 같은 조회에서 나온 스냅샷과 범위를 함께 넘김). 데몬 state 의 실시간 `last_calendar_coverage` 를 별도 `calendar.json` 에 적용하지 않는다 — 오래된 스냅샷이 검증된 데이터인 척하지 않게. 없으면 예전처럼 '계산 불가'.
+- **`src/debate/snapshots.py`** — `sanitize_calendar` 기본 창을 과거 24시간 → **과거 7일**로 넓혔다(과거 7일을 남겨야 주간 브리핑의 지난 7일 근무시간이 조회 범위와 같은 데이터로 계산된다). 미래 8일은 그대로.
+- **`src/debate/connectors.py`** — 커넥터 상태 문구의 '앞으로 72시간 근무'는 `shift_plan(horizon_hours=72)` 로 그대로 72시간 기준을 유지한다(표시 문구와 실제 범위가 어긋나지 않게).
+- **`src/debate/proactive.py`** — 조회 범위가 검증된 이제 `weekly_high`(최근 7일 48시간 이상) 트리거가 실제로 발동한다. 다른 피로도 힌트와 달리 **ISO 주 단위 id**(`fatigue:weekly_high:2026-W53`)와 **168시간(7일) 쿨다운**을 써서 같은 ISO 주에는 한 번만 말을 건다(144시간이면 월요일 발송 뒤 같은 주 일요일에 다시 나가서 7일로 정했다).
+- **`src/debate/briefing.py`** — `schedule()` 이 종일(날짜만) 근무 기록도 나이트처럼 **최대 12시간**으로 묶는다(데이·오피스 08:00~20:00, 나이트 20:00~익일 08:00). 종일 데이 일정이 24시간 교대로 계산되던 것을 막는다.
+- **`src/debate/weekly_brief.py` 보강** — 근무 충돌 줄의 일반 일정 제목은 **기본 익명화('일정')** 하고 `show_titles=True`(CLI `--weekly-show-titles`, 데몬 `.env` `WEEKLY_SHOW_TITLES=1`)일 때만 원문을 보인다. 데몬은 실제 캘린더 원본을 넘기므로 기본값으로는 제목이 Slack·Markdown 으로 나가지 않는다.
+- **`tests/test_jarvis_v17.py` (23건)** — 창 상수·환경변수·범위 검증 · poll/detect 창과 경계(종료==now · 시작==horizon · 맞닿음 · 2시간 임박 경계) · 데몬이 여유 포함 `[지금-7일-24h, 지금+168h+24h]`를 요청하고 `last_calendar_coverage`(검증 범위)를 남기며 주간 브리핑이 전체 합계로 나오는지 · `CALENDAR_WINDOW_HOURS=48` 이면 48시간 부분 표시로 돌아가고 잘못된 값은 `ValueError` · 주간 브리핑 7일 전체 렌더(나이트 보정·합계·근무 충돌) · 경계(now+7일 정각 제외·now 종료 제외) · 중복 근무 1회 · KST 변환(UTC 행) · 조회 범위 경계(정확히 7일=전체, 1분 모자라면 부분) · 종일 일정은 근무로 안 세고 충돌로만 · 과거 7일 스냅샷 유지 · 주간 과로 트리거 주 1회 · 대시보드가 실시간 coverage 를 별도 스냅샷에 섞지 않고 명시적 `calendar_coverage` 일 때만 근무시간을 표시 · 통합 브리핑 7일 목록.
+- **v17 리뷰 보강 5** — 회차 키(`#r2`) 재검증 정규화: `_calendar_parent_key()` 가 `#r<숫자>` 접미사를 떼어 **논리적 부모 키**(`calendar:<id>:<updated>`)를 돌려주고(메시지 ID 에는 회차 접미사 유지), `_calendar_job_allowed()` 도 부모 키로 비교한다 — 정상 일정의 `#r2` 폴백 알림이 재검증에서 잘못 cancelled 되거나 `debate:calendar:…#r2` 가 부모 확인을 못 받던 문제. 회귀 테스트: 회차 2 P0 가 Slack 503 으로 실패 → 다음 틱 정상 복구·1회 전달 · `#r2` 부모 정규화.
+- **v17 리뷰 보강 4** — 재활성화 회차의 메시지 ID 충돌 수정: 일시적 해소로 취소된 일정이 다시 알려질 때는 같은 논리 키(`calendar:<id>:<updated>`)를 유지하되 `state.calendar_rounds` 로 회차를 세어 **첫 게시 시도 전에 회차별 메시지 키**(`calendar:<id>:<updated>#r2` · 파생 토론은 `debate:` 접두사)를 정하고, Slack 메시지 ID·폴백 큐 항목 ID 를 모두 그 키로 만든다(취소된 회차 ID 와 `-2` 로 어긋나 이력 대조가 unknown 이 되던 문제). 취소된 회차의 `pending_ledger` 도 정리한다. 회귀 테스트: Slack 503 → 큐 보관 → 충돌 해소 → 일정 임박 → P0 게시(응답까지 유실·폴백 ambiguous) → 새 회차 ID 로 이력 대조 → delivered · 재전송 0.
+- **v17 리뷰 보강 3** — 폴백 큐 경로의 임박 알림 유실 수정: Slack 장애로 P1 일정 알림이 폴백 큐에 보관되면 `process()` 가 이미 그 키를 `done` 에 넣는다. 일시적 충돌 해소로 큐 항목을 취소할 때 그 키를 `done` 에서도 빼서(`queued` 항목만 — 이미 전달·ambiguous 는 `cancel_queued` 가 건드리지 않아 재활성화하지 않음) 나중에 같은 일정이 임박하면 같은 키로 P0 임박 알림이 다시 나가게 했다. 회귀 테스트: Slack 503 → 큐 보관 → 충돌 해소 → 일정 임박 → P0 전달 1회.
+- **v17 리뷰 보강 2** — ① 일시적 조건 해소로 폐기한 일정 키를 `done` 에 넣어 이후 임박 P0 알림이 막히던 회귀 수정: 영구 폐기(취소·updated 변경·종료·사라짐)만 `done`, 일시적 해소는 `calendar_cancelled(permanent=false)` 만.
+  ② 파생 작업 재검증: `debate:calendar:…` 는 부모 일정이 살아있을 때만 유지, TOKEN-LOG `…:log:<hash>` 는 재검증 제외, `WATCH_CALENDAR=0`(감시 OFF)은 미검증 일정 알림을 보류(hold). 회귀 테스트 3건 추가(임박 재알림·파생 토론·TOKEN-LOG/감시 OFF).
+- **v17 리뷰 보강 1** — ① 나이트 보정과 조회 경계: 요청 범위에 ±24시간 여유(`query_range`)를 붙이고 검증 범위(`coverage_range`)는 그대로 두어, 원본 08:00 로깅 나이트처럼 정규화가 원본과 어긋나 경계에 걸친 근무가 빠지지 않게 했다(최근 7일 근무시간 11시간 누락 재현 케이스 회귀 테스트). ② 대시보드 coverage 와 별도 스냅샷을 섞지 않는다(`collect_status(calendar_coverage=...)` 명시 시에만). ③ `weekly_high` 쿨다운 144h→168h. ④ 일정 알림 보내기 직전 재검증(취소·변경 폐기, 조회 실패 hold, ambiguous 유지). ⑤ 주간 브리핑 충돌 제목 기본 익명화.
+- **v16 리플레이 보강** — 7일 창으로 데이 브리핑 본문에도 '예정 나이트'가 실려 나이트 글을 본문 단어로 고르면 오탐이 생기던 판정을 **나이트 브리핑 메시지 키** 기준으로 바꿨고, 주간 브리핑 판정에 `합계 1교대 · 12.0시간`(다음 주 전체 합계) 확인을 더했다. `tests/test_jarvis_v16.py` 의 `_run_cli` 는 같은 초에 두 번 돌면 이름 정렬로 새 폴더를 못 고를 수 있던 것을 실행 전후 차이로 찾게 고쳤다.
+- 기본값은 그대로: `PROACTIVE=0` · `WEEKLY_BRIEF=0` · `DIGEST_BRIEFING=0`. `CALENDAR_WINDOW_HOURS` 를 넣지 않아도 기본 창이 7일이며, 48시간으로 되돌리려면 `.env` 에 `CALENDAR_WINDOW_HOURS=48` 한 줄을 넣는다.

@@ -108,7 +108,7 @@ def _clip(text, limit: int) -> str:
 def collect_status(now: datetime | None = None, root: Path | str | None = None, env: dict | None = None, *,
                    calendar_rows=AUTO, cards_snapshot=AUTO, budget_snapshot=AUTO,
                    doctor_checks=AUTO, free_plan_date: str | None = None, do_doctor: bool = True,
-                   show_texts: bool = False) -> dict:
+                   show_texts: bool = False, calendar_coverage=None) -> dict:
     """대시보드에 그릴 값 묶음. 입력이 없으면 "없음"으로 둔다(지어내지 않는다).
 
     show_texts=False(기본)면 폴백 큐·능동 알림의 **본문은 표시하지 않는다**(상태·건수·키만) —
@@ -178,8 +178,20 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
         if rows is None:
             notes.append(f"캘린더 스냅샷 없음 ({snapshot_dir.name}/calendar.json)")
     plan = None
+    # v17 — 조회 범위(coverage)는 **이 행들이 실제로 조회된 범위**와 함께만 넘긴다(예: v18 파이프라인이
+    # 같은 조회 결과로 스냅샷과 같이 넘김). 데몬 state 의 실시간 coverage 를 별도 calendar.json 에 적용하지 않는다 —
+    # 오래된 스냅샷이 검증된 데이터인 척하는 것을 막기 위해서다.
+    coverage = None
+    if calendar_coverage is not None:
+        try:
+            cov_start, cov_end = calendar_coverage
+            cov_start, cov_end = _kst(cov_start), _kst(cov_end)
+            if cov_start < cov_end:
+                coverage = (cov_start, cov_end)
+        except (TypeError, ValueError):
+            coverage = None
     try:
-        plan = shifts.plan(rows if rows is not None else None, now)
+        plan = shifts.plan(rows if rows is not None else None, now, coverage=coverage)
     except (ValueError, KeyError, TypeError) as exc:
         notes.append(f"캘린더 스냅샷을 읽지 못함: {type(exc).__name__}")
 

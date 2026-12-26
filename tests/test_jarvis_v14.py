@@ -642,8 +642,8 @@ async def test_weekly_brief_default_off_and_sunday_2100_once(tmp_path):
     assert "weekly:2026-12-27" in app2.state["done"]
     blocks_text = "\n".join(b["text"]["text"] for b in posts[0]["blocks"][1:])
     assert "현재 스냅샷 기준" in blocks_text and "다음 주 3교대" in blocks_text
-    # 데몬 캘린더는 미래 48시간만 조회 → 다음 주 전체 합계를 내지 않고 일부만 보인다고 밝힌다
-    assert "앞으로 48시간까지만 덮어요" in blocks_text and "합계 1교대" not in blocks_text
+    # v17 — 데몬 캘린더 조회 창이 7일(168시간)이라 다음 주 3교대를 전체 합계로 낸다(예전 48시간 부분 표시 없음)
+    assert "합계 1교대" in blocks_text and "일부만 보일 수 있음" not in blocks_text
     # 모의(fake) 사용 로그는 합계에서 제외한다
     assert "모의 호출 1회 제외" in blocks_text and "5,100" not in blocks_text
     # 같은 창 재틱 · 재시작 → 추가 없음

@@ -406,7 +406,7 @@ class ConnectorSet:
             try:
                 src = FileCalendarSource(path, now=now)
                 rows = src.rows()
-                plan = daily_digest.shift_plan(rows, now)
+                plan = daily_digest.shift_plan(rows, now, horizon_hours=CALENDAR_HORIZON_HOURS)
                 as_of, age = _file_as_of(path, now)
                 info[CALENDAR] = ConnectorInfo(
                     name=CALENDAR, source="file", path=str(path), ok=True, as_of=as_of, age_hours=age,
