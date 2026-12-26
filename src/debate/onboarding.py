@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -207,18 +208,19 @@ def check_env(env_path: Path | str = ".env", *, env: dict | None = None) -> dict
     if rates_raw:
         try:
             rates = json.loads(rates_raw)
-            if not isinstance(rates, dict) or not rates:
+            if not isinstance(rates, dict):
                 raise ValueError
             for model, pair in rates.items():
                 if not isinstance(model, str) or not model.strip() or not isinstance(pair, list) or len(pair) != 2:
                     raise ValueError
                 for num in pair:
-                    if isinstance(num, bool) or not isinstance(num, (int, float)) or num < 0 or num != num:
-                        raise ValueError
+                    if (isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(num)
+                            or num < 0):
+                        raise ValueError                               # Infinity·NaN 거부, 빈 객체 {} 는 허용
             checks.append(_check("RATES", "ok", f"{len(rates)}개 모델 단가"))
         except (ValueError, TypeError):
-            checks.append(_check("RATES", "fail", "JSON 객체({모델:[in,out] 숫자})가 아님",
-                                 "RATES='{\"gemini-free/gemini-3.6-flash\":[0,0]}'"))
+            checks.append(_check("RATES", "fail", "JSON 객체({모델:[in,out] 유한한 숫자})가 아님",
+                                 "RATES='{\"gemini-free/gemini-3.6-flash\":[0,0]}' (비어 있으면 {})"))
     for key, low, high in (("INTERVAL", 300, 600), ("BRIEFING_MINUTES", 1, 1440)):
         raw = (eff.get(key) or "").strip()
         if not raw:
@@ -484,6 +486,17 @@ def _apply_card(raw: dict, *, alias: str, spent: Decimal, target, rate, cap, cas
     return data, created
 
 
+def _precheck_existing(out: Path, now: datetime, skip_file: str) -> None:
+    """v25 — 고치지 않는 다른 스냅샷(budget·calendar·signals)이 이미 깨져 있으면 쓰기 전에 멈춘다(부분 변경 방지)."""
+    if not out.is_dir():
+        return
+    report = snapshots.validate_snapshots(out, now=now)
+    bad = [e for e in report.get("errors") or []
+           if not e.startswith(skip_file + ":") and "검증할 스냅샷 파일이 없습니다" not in e]
+    if bad:
+        raise QuickUpdateError("기존 스냅샷 검증 실패 — 아무것도 수정하지 않았습니다: " + "; ".join(bad[:3]))
+
+
 def _write_all(writes: list[tuple[Path, dict]]) -> list[str]:
     """검증을 마친 스냅샷들을 차례로 원자적(0600) 저장. 중간에 실패하면 이미 저장된 파일을 밝히고 중단."""
     written: list[str] = []
@@ -533,6 +546,7 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
             raise QuickUpdateError(f"기존 cards.json 이 검증을 통과하지 못해 수정하지 않았습니다: {exc}") from None
     else:
         existing = {"as_of": now.isoformat(), "cards": [], "fixed_costs": []}
+    _precheck_existing(out, now, "cards.json")                      # 다른 스냅샷이 깨져 있으면 쓰지 않는다
     old_as_of = existing.get("as_of") if isinstance(existing.get("as_of"), str) else None
     frozen = _freeze_cards(existing, old_as_of)                      # 다른 항목의 관측 시각 고정
     updated, created = _apply_card(frozen, alias=name, spent=spent_d, target=target_d, rate=rate_d, cap=cap_d,
@@ -652,6 +666,7 @@ def update_budget(out_dir: Path | str, *, now: datetime | None = None, day: str 
         hint = f" ({state_note})" if state_note else ""
         raise QuickUpdateError("예산 갱신에 필요한 값이 없습니다: " + ", ".join(missing) +
                                " — 사용량을 0 으로 지어내지 않습니다" + hint)
+    _precheck_existing(out, now, "budget.json")                     # 다른 스냅샷이 깨져 있으면 쓰지 않는다
     updated = _apply_budget(existing, day=day_value, tokens=tokens_d, usd=usd_d, limit_tokens=limit_tokens_d,
                             limit_usd=limit_usd_d, paused=paused)
     try:

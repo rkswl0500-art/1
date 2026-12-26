@@ -551,3 +551,10 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **P1 부분 저장 방지·드라이런** — 모든 대상(raw 포함) 검증을 쓰기 전에 마치고, 쓰기 실패 시 이미 저장된 파일을 밝힌 오류. `update_card/update_budget(dry_run=True)`·CLI `--dry-run` 은 아무 파일도 쓰지 않는다.
 - **P1 온보딩 정확성** — `RATES` 숫자 검증(비숫자 거부), `JARVIS_ROLE=pc|cloud` 필수 점검(템플릿에 `JARVIS_ROLE=pc`), `deploy/first-run.ps1` 는 `--replay-v22`·`START-HERE.md` 만 안내하고 자동 시작 등록(register.ps1)은 운영자 승인 뒤로 분리.
 - v24 리뷰 정책에 맞춰 v19 테스트의 제한·증분 사슬 기대값 갱신(사슬 유효는 `backup_status(require_full=False)` 로 확인, 무료 전환 준비는 exit 2 + "제한·증분 백업" 사유). `tests/test_jarvis_v25.py` 22건.
+
+### v25 리뷰 2 보강 (아스트라 4건)
+- **P0 sanitize_cards observed_at 보존** — `sanitize_cards` 가 카드·고정비의 `observed_at` 을 검증 후 그대로 남긴다(raw → 스냅샷 재빌드에도 관측 시각 유지).
+- **P0 공통 최신성 검증기** — `daily_digest.item_freshness(observed_at, as_of, now)` 하나로 판정: 관측 시각(항목 → 없으면 스냅샷 as_of)이 없거나·형식 오류·미래(5분 초과)·48시간 초과면 신선하지 않음. `card_summary` 는 오래된 항목을 `observed_stale`·`stale_reason` 으로 표시하고 **합계에서 제외**(`totals.stale_excluded`). `fresh_cards_snapshot` 을 데몬 `_proactive_cards` 와 `proactive.evaluate` 직접 호출 모두에 적용해 오래된 카드·고정비 트리거를 막는다. as_of 가 없으면 더 이상 now 로 채워 신선 취급하지 않는다.
+- **P1 쓰기 전 다른 스냅샷 검증** — `update_card`·`update_budget` 은 고치지 않는 다른 스냅샷(budget·calendar·signals)이 깨져 있으면 쓰기 전에 멈춘다(아무 파일도 변경하지 않음).
+- **P1 RATES 유한수** — `Infinity`·`NaN` 거부(`math.isfinite`), 빈 객체 `{}` 는 정상 허용.
+- v10 합계 테스트에 `stale_excluded: 0` 반영·납부일 경계 픽스처를 신선한 as_of 로 정리. `tests/test_jarvis_v25.py` 26건.
