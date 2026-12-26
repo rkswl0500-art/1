@@ -37,9 +37,10 @@ git pull origin claude/ai-debate-room-architecture-749t6v
 .\.venv\Scripts\python.exe -m debate.jarvis --update-card --card-alias "신한 B.Big" --spent 247990 --target 270000
 ```
 
-- 없으면 새 카드로 추가, 있으면 그 카드만 갱신 → **0600 원자 저장 → `as_of`=지금 → `--validate-snapshots` 즉시 통과**.
-- 카드번호(원본)·전화번호·이메일·4자리 숫자가 섞인 별칭은 **거부**됩니다(카드 별칭만).
-- 예산이 오래됐으면: `--update-budget` (데몬 `state/budget.json` 값을 읽어 오늘 날짜로 갱신).
+- 새 카드면 추가, 있으면 **그 카드 한 장만** 갱신 → `observed_at`=지금(파일 `as_of`=쓰기 시각). 다른 카드·고정비의 옛 관측 시각은 그대로 → 48시간 넘은 항목은 브리핑에서 ⚠ 관측 오래됨·합계 제외.
+- 카드번호(원본)·전화번호·이메일·4자리 숫자가 섞인 별칭은 **거부**됩니다(카드 별칭만). 같은 이름 카드가 둘이면 거부.
+- 예산 갱신(값을 지어내지 않으니 6개 모두): `--update-budget --tokens 1200 --usd 0 --limit-tokens 100000 --limit-usd 1 --paused 0` (같은 날짜 `state/budget.json` 이 있으면 그 값이 기본값, 같은 날이 아니면 옮기지 않음).
+- 미리 보기: 둘 다 `--dry-run` 을 붙이면 파일을 쓰지 않습니다.
 - 스냅샷이 신선한지: `python -m debate.jarvis --validate-snapshots state\snapshots`
 
 ## ④ 무료 플랜 전환 준비 — 다채널 아카이브 한 번에
@@ -49,7 +50,7 @@ git pull origin claude/ai-debate-room-architecture-749t6v
 .\.venv\Scripts\python.exe -m debate.jarvis --archive-all
 ```
 
-- 채널마다 24시간 안 최신 검증 백업이 있으면 건너뛰고, 없으면 증분(또는 전체)으로 받습니다. 일부 실패해도 나머지를 계속하고 **다시 실행하면 이어서** 받습니다(실패 시 종료 코드 2).
+- 채널마다 24시간 안 최신 검증 백업이 있으면 건너뛰고, 없으면 **전체 재수집**으로 받습니다(스레드 답글 누락 방지). 일부 실패해도 나머지를 계속하고 **다시 실행하면 이어서** 받습니다(실패 시 종료 코드 2).
 - 끝나면 `무료전환`(봇) · 주간 브리핑 `Slack 무료 플랜` 절에 **D-day · 아카이브 검증 X/Y · 연동 앱 수 안내**가 같은 숫자로 나옵니다.
 - 미리 보기(네트워크 0): `python -m debate.jarvis --archive-all --dry-run`
 
