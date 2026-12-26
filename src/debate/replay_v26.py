@@ -348,7 +348,8 @@ def _replay_card(rp: list[dict], work: Path) -> dict:
                   any("247,990원" in line and "91.8%" in line for line in card_sec["lines"])
                   and any("247,990원" in line for line in weekly_cards["lines"]),
                   card_sec["lines"][:2])
-    budget = onboarding.update_budget(out, now=NOW, tokens="1200", usd="0", limit_tokens="100000", limit_usd="1")
+    budget = onboarding.update_budget(out, now=NOW, tokens="1200", usd="0", limit_tokens="100000", limit_usd="1",
+                                      paused=False)
     budget_sec = next(s for s in daily_digest.build_digest(NOW, cards_snapshot=saved, budget=json.loads(
         (out / "budget.json").read_text(encoding="utf8")))["sections"] if s["id"] == "api")
     _report_check(rp, "--update-budget: 오늘 날짜·1,200/100,000 토큰으로 갱신 · 검증 통과 · 브리핑 한도 줄 반영",
@@ -369,6 +370,7 @@ def _replay_env(rp: list[dict], work: Path) -> dict:
         "SLACK_TEAM_ID": "T0ABC12", "SLACK_FREE_PLAN_DATE": "2027-01-02", "SLACK_CHANNEL_COUNT": "2",
         "SLACK_APP_COUNT": "3", "DIGEST_BRIEFING": "0", "SIGNALS_ENABLED": "0", "AUTO_REFRESH_SIGNALS": "0",
         "ARCHIVE_ALL_ENABLED": "0", "BOT_COMMANDS_ENABLED": "0", "PROACTIVE": "0", "WEEKLY_BRIEF": "0",
+        "JARVIS_ROLE": "pc",
     }
     env_path = work / "onboarding" / ".env"
     missing = onboarding.check_env(env_path, env={})
