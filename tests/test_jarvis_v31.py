@@ -1,0 +1,195 @@
+"""v31 — 승인 대기함·결정 일지 테스트 (로컬 · 실행 0 · 0600)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from debate import approval_queue, assistant_router
+
+KST = ZoneInfo("Asia/Seoul")
+NOW = datetime(2026, 12, 29, 12, 0, tzinfo=KST)
+REPO = Path(__file__).resolve().parents[1]
+CARD = " ".join(["4111"] * 4)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(KST).isoformat()
+
+
+def _row(summary: str, start: datetime, hours: float) -> dict:
+    return {"summary": summary, "start": {"dateTime": _iso(start)},
+            "end": {"dateTime": _iso(start + timedelta(hours=hours))}}
+
+
+def _make_root(tmp_path):
+    root = tmp_path / "root"
+    snap = root / "state" / "snapshots"
+    snap.mkdir(parents=True, exist_ok=True)
+    mon = datetime(2026, 12, 28, 8, 0, tzinfo=KST)
+    (snap / "calendar.json").write_text(json.dumps([_row("나이트", mon, 24)]), encoding="utf8")
+    (snap / "cards.json").write_text(json.dumps({"as_of": _iso(NOW), "cards": [
+        {"name": "신한 B.Big", "spend": 247990, "target": 270000, "rate": 0.05, "cap": 30000,
+         "deadline": (NOW.date() + timedelta(days=2)).isoformat(), "observed_at": _iso(NOW)}],
+        "fixed_costs": []}), encoding="utf8")
+    (root / "state" / "budget.json").write_text(json.dumps({
+        "day": NOW.date().isoformat(), "tokens": 0, "limit_tokens": 100000, "usd": "0",
+        "limit_usd": "1", "paused": False}), encoding="utf8")
+    env = {"ALLOW_PAID_API": "0"}
+    r1 = assistant_router.chat("오늘 브리핑 미리 보내", root=root, env=env, now=NOW)
+    r2 = assistant_router.chat("알림 잠시 꺼줘", root=root, env=env, now=NOW)
+    r3 = assistant_router.chat("신한카드 실적 갱신해 260000원", root=root, env=env, now=NOW)
+    return root, [r1["proposal"]["proposal_id"], r2["proposal"]["proposal_id"], r3["proposal"]["proposal_id"]]
+
+
+def _tree(root: Path, exclude: set[str]) -> dict[str, str]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            if rel in exclude or (rel.endswith(".lock") and rel[:-5] in exclude) or rel + ".lock" in exclude:
+                continue
+            out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+def test_queue_decide_decisions_and_file_mode(tmp_path):
+    root, (brief, snooze, card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    queue = approval_queue.list_queue(root)
+    assert queue["pending_count"] == 3 and queue["total"] == 3
+    assert {p["proposal_id"] for p in queue["pending"]} == {brief, snooze, card}
+
+    res = approval_queue.decide(root, brief, decision="approved", reason="아침에 볼 것", now=NOW, env=env)
+    assert res["ok"] and res["executed"] is False and res["prepared_argv"]
+    assert "--digest --dry-run" in " ".join(res["prepared_argv"])
+    assert res["proposal"]["status"] == "approved" and res["decision"]["decision"] == "approved"
+    assert res["decision"]["decision_id"].startswith("dec-")
+
+    # 카드 갱신은 확인용(preview) — argv 없음 → 승인해도 실행 명령 없음
+    res2 = approval_queue.decide(root, card, decision="approved", now=NOW, env=env)
+    assert res2["ok"] and res2["prepared_argv"] is None and res2["executed"] is False
+
+    # 거절 + PII 사유는 가림
+    res3 = approval_queue.decide(root, snooze, decision="rejected", reason="연락처 " + "010" + "-1234-5678",
+                                 now=NOW, env=env)
+    assert res3["ok"] and res3["decision"]["reason"] == approval_queue.REDACTED_REASON
+    assert "010" not in json.dumps(res3, ensure_ascii=False)
+
+    # 이미 결정된 제안은 다시 결정 불가
+    again = approval_queue.decide(root, brief, decision="rejected", now=NOW, env=env)
+    assert again["ok"] is False and "이미 결정" in again["error"]
+    # 잘못된 ID 형식은 입력을 되풀이하지 않는다
+    bad = approval_queue.decide(root, "카드 " + CARD, decision="approved", now=NOW, env=env)
+    assert bad["ok"] is False and "4111" not in json.dumps(bad, ensure_ascii=False)
+
+    decisions = approval_queue.load_decisions(root)
+    assert len(decisions) == 3
+    summary = approval_queue.summarize_decisions(decisions)
+    assert summary["total"] == 3 and summary["approved"] == 2 and summary["rejected"] == 1
+    assert summary["by_action"]["briefing_preview"] == {"approved": 1, "rejected": 0}
+    assert summary["by_action"]["snooze_alerts"] == {"approved": 0, "rejected": 1}
+    queue2 = approval_queue.list_queue(root)
+    assert queue2["pending_count"] == 0 and len(queue2["decided"]) == 3
+    if os.name != "nt":
+        assert stat.S_IMODE(approval_queue.decisions_path(root).stat().st_mode) == 0o600
+        assert stat.S_IMODE(assistant_router.proposals_path(root).stat().st_mode) == 0o600
+
+
+def test_approve_never_executes_anything(tmp_path):
+    root, (brief, snooze, _card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    exclude = {"state/proposals.jsonl", "state/decisions.jsonl"}
+    before = _tree(root, exclude)
+    res = approval_queue.decide(root, brief, decision="approved", now=NOW, env=env)
+    assert res["executed"] is False
+    approval_queue.decide(root, snooze, decision="approved", now=NOW, env=env)
+    assert _tree(root, exclude) == before           # 스냅샷·기억·세션·예산 어떤 것도 바뀌지 않음
+    # 준비된 명령은 출력용이고 자동 실행 경로(--execute 류)는 없다
+    assert not hasattr(approval_queue, "execute_proposal")
+    assert "--execute" not in (REPO / "src" / "debate" / "jarvis.py").read_text(encoding="utf8")
+    # 기억 파일은 여전히 없다(브리핑 미리보기·일시중지 모두 실행되지 않음)
+    assert not (root / "state" / "memory.jsonl").exists()
+
+
+def test_dry_run_and_corrupt_state_preserved(tmp_path):
+    root, (brief, _snooze, _card) = _make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    before_props = assistant_router.proposals_path(root).read_bytes()
+    res = approval_queue.decide(root, brief, decision="approved", now=NOW, env=env, dry_run=True)
+    assert res["ok"] and res["dry_run"] is True
+    assert assistant_router.proposals_path(root).read_bytes() == before_props
+    assert not approval_queue.decisions_path(root).exists()
+
+    # 결정 저장소 손상 → 원본 보존·중단
+    dpath = approval_queue.decisions_path(root)
+    dpath.write_text("{broken\n", encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root)
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.decide(root, brief, decision="approved", now=NOW, env=env)
+    assert dpath.read_text(encoding="utf8") == "{broken\n"
+    # 스키마 위반 결정 줄
+    bad = json.dumps({"decision_id": "dec-12345678", "proposal_id": brief, "action": "x", "title": "t",
+                      "decision": "approved", "reason": "", "decided_at": _iso(NOW), "argv": None,
+                      "status_after": "approved", "extra": 1}) + "\n"
+    dpath.write_text(bad, encoding="utf8")
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.load_decisions(root)
+    assert dpath.read_text(encoding="utf8") == bad
+    # 결정 저장소가 심볼릭 링크면 거부
+    target = tmp_path / "target.jsonl"
+    target.write_text("", encoding="utf8")
+    dpath.unlink()
+    dpath.symlink_to(target)
+    with pytest.raises(approval_queue.ApprovalError):
+        approval_queue.decide(root, brief, decision="approved", now=NOW, env=env)
+    assert target.read_text(encoding="utf8") == ""
+    # 제안 저장소가 손상돼도 목록·결정 모두 중단(원본 보존)
+    dpath.unlink()
+    assistant_router.proposals_path(root).write_text("[{oops\n", encoding="utf8")
+    with pytest.raises(assistant_router.RouterStateError):
+        approval_queue.list_queue(root)
+    assert assistant_router.proposals_path(root).read_text(encoding="utf8") == "[{oops\n"
+
+
+def test_approval_cli_end_to_end(tmp_path):
+    root, (brief, snooze, _card) = _make_root(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k not in ("DIGEST_SNAPSHOT_DIR", "JARVIS_MEMORY_PATH")}
+    env.update({"PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-m", "debate.jarvis", *args], cwd=root,
+                              capture_output=True, text=True, timeout=60, env=env)
+
+    p = run("--proposals", "--decision-json")
+    assert p.returncode == 0, p.stderr
+    data = json.loads(p.stdout)
+    assert data["pending_count"] == 3
+    p = run("--approve", brief, "--reason", "아침 확인", "--decision-now", _iso(NOW))
+    assert p.returncode == 0 and "승인 기록" in p.stdout and "직접 실행" in p.stdout
+    assert "자동 실행하지 않았어요" in p.stdout and "--digest --dry-run" in p.stdout
+    p = run("--approve", brief)
+    assert p.returncode == 2 and "이미 결정" in p.stdout
+    p = run("--reject", snooze, "--reason", "필요 없음", "--decision-now", _iso(NOW))
+    assert p.returncode == 0 and "거절 기록" in p.stdout and "실행 명령은 준비하지 않았어요" in p.stdout
+    assert "--remember" not in p.stdout
+    p = run("--decisions", "--decision-json")
+    assert p.returncode == 0
+    d = json.loads(p.stdout)
+    assert d["summary"]["approved"] == 1 and d["summary"]["rejected"] == 1
+    # 보조 인자 단독 · 상호 배타 · 다른 작업 명령과 충돌
+    assert run("--reason", "x").returncode == 2
+    assert run("--approve", brief, "--reject", snooze).returncode == 2
+    assert run("--proposals", "--remember", "x", "--tag", "fact").returncode == 2
+    assert run("--decisions", "--rollback-switches").returncode == 2
+    assert run("--approve", "not-an-id").returncode == 2
