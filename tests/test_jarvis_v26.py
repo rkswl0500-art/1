@@ -20,7 +20,10 @@ def test_replay_v26_passes_offline_with_zero_external_and_paid_calls(tmp_path):
     assert report["result"]["passed"] == report["result"]["total"]
     assert report["network"]["real_external_calls_blocked"] == 0
     assert report["network"]["httpx_calls_blocked"] == 0
-    assert report["external"] == {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0}
+    ext = report["external"]
+    assert ext["paid_api_calls"] == 0 and ext["paid_usage_files"] == 0          # 실측: 사용 로그 0
+    assert ext["slack_posts"] == 0 and ext["slack_read_calls"] > 0               # 실측: 읽기만, 게시 0
+    assert ext["not_exercised"] == ["sheet_writes", "cloud_deploys"]             # 경로 미실행을 0 으로 지어내지 않음
     names = "\n".join(a["name"] for a in report["assertions"])
     for needle in ("다중 출처 환율", "타임아웃", "429", "회로 열림", "archive-all", "resume", "무료 플랜 게이트",
                    "update-card", "환경 점검", "--write-env-template", "기본 OFF"):
@@ -47,18 +50,20 @@ def test_tonight_start_checklist_is_one_page_and_covers_all_steps():
         "git pull origin claude/ai-debate-room-architecture-749t6v",  # ① 3명령
         "pip install -e", "--init-env-check", "first-run.ps1", "--replay-v26",
         "SLACK_BOT_TOKEN", "SLACK_CHANNEL", "SHEET_ID", "GEMINI_API_KEY", "SLACK_TARGET_CHANNELS",
-        "SLACK_FREE_PLAN_DATE", "SLACK_APP_COUNT", "JARVIS_ROLE",
+        "SLACK_FREE_PLAN_DATE", "SLACK_APP_COUNT", "SLACK_TEAM_ID", "SLACK_CHANNEL_COUNT", "JARVIS_ROLE",
+        "--rollback-switches", "운영자 승인",
         "ALLOW_PAID_API=0", "DAILY_TOKENS", "DAILY_USD",
         '--update-card --card-alias "신한 B.Big" --spent 247990 --target 270000',   # ③ 카드 10초
         "--update-budget", "--validate-snapshots", "--archive-all", "ARCHIVE_ALL_ENABLED=1",
         "DIGEST_BRIEFING=1", "WATCH_CALENDAR=1", "--digest --dry-run",             # ⑤ 1단계 켜기
-        "DIGEST_BRIEFING=0", "Stop-ScheduledTask", "Unregister-ScheduledTask",      # ⑥ 한 줄 롤백
+        "Stop-ScheduledTask", "Start-ScheduledTask", "Unregister-ScheduledTask",   # ⑥ v19 롤백 절차
         "오프라인", "유료 호출 0",
     ):
         assert needle in text, needle
-    # 비밀값·실제 토큰·전화번호 같은 예시는 넣지 않는다
+    # 비밀값·실제 토큰·전화번호 같은 예시는 넣지 않는다 / 문자 치환 롤백 금지
     assert "xoxb-" in text and "xoxb-A" not in text
     assert "010-" not in text
+    assert "Get-Content" not in text and "Set-Content" not in text
 
 
 def test_first_run_ps1_points_to_replay_v26_and_keeps_encoding():

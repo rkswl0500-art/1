@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -301,17 +302,32 @@ async def _archive_scenario(rp: list[dict], work: Path) -> dict:
                   and archive.verified_channels(base) == sorted(channels))
     gate_after = archive.free_plan_summary(LATER, env=env, out_root=base)
     gate_after_text = "\n".join(gate_after["lines"])
-    _report_check(rp, "무료 플랜 게이트(완료 상태): 아카이브 검증 3/3 · 모두 통과 · D-7",
+    _report_check(rp, "무료 플랜 게이트(완료 상태): 아카이브 검증 3/3 · D-7 · 앱 수 미지정이면 gate_ok False(남은 항목 안내)",
                   gate_after["archive"]["verified"] == 3 and gate_after["archive"]["ok"] is True
                   and "아카이브 검증 3/3 채널 — 최신·무결성·조회 범위 모두 통과" in gate_after_text
-                  and "D-7" in gate_after_text and gate_after["days_left"] == 7)
+                  and "D-7" in gate_after_text and gate_after["days_left"] == 7
+                  and gate_after["gate_ok"] is False and "무료 전환 준비 미완료" in gate_after_text
+                  and "연동 앱 수 미지정" in gate_after_text, gate_after_text)
+    gate_with_app = archive.free_plan_summary(LATER, env={**env, "SLACK_APP_COUNT": "3"}, out_root=base)
+    _report_check(rp, "무료 플랜 전체 게이트: 앱 수 정상(3/10) 입력 → gate_ok True · 미완료 안내 없음",
+                  gate_with_app["gate_ok"] is True and gate_with_app["archive"]["ok"] is True
+                  and "연동 앱 3/10 — 한도 내" in "\n".join(gate_with_app["lines"])
+                  and "무료 전환 준비 미완료" not in "\n".join(gate_with_app["lines"]),
+                  gate_with_app["lines"])
     weekly = weekly_brief.build_weekly(LATER, free_plan=gate_after)
     fp_sec = next(s for s in weekly["sections"] if s["id"] == "free_plan")
     _report_check(rp, "주간 브리핑 무료 플랜 절에 D-day · 아카이브 3/3 · 앱 수 안내가 그대로 들어간다",
                   any("아카이브 검증 3/3 채널" in line for line in fp_sec["lines"])
                   and any("연동 앱 수 미지정" in line for line in fp_sec["lines"])
                   and any("D-7" in line for line in fp_sec["lines"]))
-    return {"out": str(base), "channels": channels, "sleeps": sleeps}
+    read_methods = {"conversations.history", "conversations.replies"}
+    all_calls = list(web.calls) + list(web2.calls)
+    write_calls = [m for m, _ in all_calls if m not in read_methods]
+    _report_check(rp, "Slack 호출 실측 — 읽기 전용 호출만(읽기 N회 · 게시/수정 등 쓰기 0회)",
+                  len(write_calls) == 0 and len(all_calls) > 0,
+                  f"read={len(all_calls) - len(write_calls)} write={len(write_calls)}")
+    return {"out": str(base), "channels": channels, "sleeps": sleeps,
+            "slack_read_calls": len(all_calls) - len(write_calls), "slack_write_calls": len(write_calls)}
 
 
 # ── ④ --update-card: 카드번호 거부 → 별칭 수용 → 브리핑 반영 ─────────────────────────
@@ -335,11 +351,12 @@ def _replay_card(rp: list[dict], work: Path) -> dict:
     result = onboarding.update_card(out, alias="신한 B.Big", spent="247990", target="270000", rate="0.05",
                                     cap="30000", deadline="2026-12-31", now=NOW)
     saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
-    _report_check(rp, "별칭 카드 갱신(0600 · as_of=now · 바로 validate_snapshots 통과 · 남은 실적 22,010원)",
+    cards_mode = stat.S_IMODE((out / "cards.json").stat().st_mode)
+    _report_check(rp, "별칭 카드 갱신(파일 0600 실측 · as_of=now · 바로 validate_snapshots 통과 · 남은 실적 22,010원)",
                   result["ok"] is True and result["observed_at"] == NOW.isoformat() and saved["as_of"] == NOW.isoformat()
                   and result["remaining_to_target"] == 22010 and result["progress_pct"] == 91.8
-                  and result["verification"]["ok"] is True,
-                  f"remaining={result['remaining_to_target']} verification={result['verification'].get('ok')}")
+                  and result["verification"]["ok"] is True and cards_mode == 0o600,
+                  f"remaining={result['remaining_to_target']} mode={oct(cards_mode)} verification={result['verification'].get('ok')}")
     digest = daily_digest.build_digest(NOW, cards_snapshot=saved)
     card_sec = next(s for s in digest["sections"] if s["id"] == "cards")
     weekly = weekly_brief.build_weekly(NOW, cards_snapshot=saved)
@@ -352,10 +369,11 @@ def _replay_card(rp: list[dict], work: Path) -> dict:
                                       paused=False)
     budget_sec = next(s for s in daily_digest.build_digest(NOW, cards_snapshot=saved, budget=json.loads(
         (out / "budget.json").read_text(encoding="utf8")))["sections"] if s["id"] == "api")
-    _report_check(rp, "--update-budget: 오늘 날짜·1,200/100,000 토큰으로 갱신 · 검증 통과 · 브리핑 한도 줄 반영",
-                  budget["ok"] is True and budget["day"] == NOW.date().isoformat()
+    budget_mode = stat.S_IMODE((out / "budget.json").stat().st_mode)
+    _report_check(rp, "--update-budget: 오늘 날짜·1,200/100,000 토큰 · 파일 0600 실측 · 검증 통과 · 브리핑 한도 줄 반영",
+                  budget["ok"] is True and budget["day"] == NOW.date().isoformat() and budget_mode == 0o600
                   and any("1,200 / 100,000" in line for line in budget_sec["lines"]),
-                  budget_sec["lines"][:2])
+                  [oct(budget_mode)] + budget_sec["lines"][:2])
     return {"out": str(out)}
 
 
@@ -381,10 +399,11 @@ def _replay_env(rp: list[dict], work: Path) -> dict:
                   and "--write-env-template" in onboarding.render_env_check(missing))
     created = onboarding.write_env_template(env_path)
     text = env_path.read_text(encoding="utf8")
-    _report_check(rp, "--write-env-template: 0600 · BOM 없는 UTF-8 · 비밀값 빈칸 · 아카이브 스위치 0",
-                  created == env_path and not env_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    env_mode = stat.S_IMODE(env_path.stat().st_mode)
+    _report_check(rp, "--write-env-template: 파일 0600 실측 · BOM 없는 UTF-8 · 비밀값 빈칸 · 아카이브 스위치 0",
+                  created == env_path and env_mode == 0o600 and not env_path.read_bytes().startswith(b"\xef\xbb\xbf")
                   and "SLACK_BOT_TOKEN=\n" in text and "ARCHIVE_ALL_ENABLED=0" in text
-                  and "ALLOW_PAID_API=0" in text)
+                  and "ALLOW_PAID_API=0" in text, f"mode={oct(env_mode)}")
     overwrite_refused = False
     try:
         onboarding.write_env_template(env_path, force=True)
@@ -407,7 +426,7 @@ def _replay_env(rp: list[dict], work: Path) -> dict:
 
 
 # ── ⑥ 기본 OFF 스위치 · 유료/외부 호출 0 ─────────────────────────────────────────
-def _replay_switches_and_offline(rp: list[dict], work: Path, net: dict, stub_calls: int) -> None:
+def _replay_switches_and_offline(rp: list[dict], work: Path, net: dict, stub_calls: int) -> dict:
     template = onboarding.env_template_text()
     pairs = dict(line.split("=", 1) for line in template.splitlines() if "=" in line and not line.startswith("#"))
     switches = ("DIGEST_BRIEFING", "PROACTIVE", "WEEKLY_BRIEF", "SIGNALS_ENABLED", "AUTO_REFRESH_SIGNALS",
@@ -430,8 +449,10 @@ def _replay_switches_and_offline(rp: list[dict], work: Path, net: dict, stub_cal
             if (row.get("tokens") or row.get("input_tokens") or row.get("output_tokens")
                     or float(row.get("usd") or 0) > 0):
                 usage_hits.append(f"{path.name}: paid usage")
-    _report_check(rp, "ALLOW_PAID_API=0 · 실제 사용 로그에 유료 호출 흔적 0",
-                  usage_hits == [] and len(list(work.rglob("token_usage.jsonl"))) == 0, usage_hits)
+    usage_files = len(list(work.rglob("token_usage.jsonl")))
+    _report_check(rp, "실측 — ALLOW_PAID_API=0 · token_usage.jsonl 0개 · 유료 사용 흔적 0건",
+                  usage_hits == [] and usage_files == 0, f"files={usage_files} hits={usage_hits}")
+    return {"usage_files": usage_files, "usage_hits": len(usage_hits)}
 
 
 def _new_run_dir(out: Path) -> Path:
@@ -481,6 +502,7 @@ def run_replay_v26(out_dir: Path | str | None = None) -> dict:
         out = Path(out_dir) if out_dir is not None else Path("reports") / f"replay-v26-{NOW:%Y-%m-%d}"
         if out.is_symlink():
             raise ValueError("출력 경로가 심볼릭 링크입니다")
+        out = archive.ensure_safe_out(out)                           # v26 — 공개 저장소 안이면 무시된 경로만(리플레이 리포트 보호)
         out = _new_run_dir(out)
         work = out / "work"
         work.mkdir(parents=True, exist_ok=True)
@@ -491,14 +513,18 @@ def run_replay_v26(out_dir: Path | str | None = None) -> dict:
         card_info = _replay_card(rp, work)
         env_info = _replay_env(rp, work)
         stub_calls = refresh_info["timeout_http_calls"] + refresh_info["rate_limited_http_calls"]
-        _replay_switches_and_offline(rp, work, net, stub_calls)
+        usage = _replay_switches_and_offline(rp, work, net, stub_calls)
+        slack_read = int(archive_info.get("slack_read_calls") or 0)
+        slack_write = int(archive_info.get("slack_write_calls") or 0)
         passed = sum(1 for a in rp if a["ok"])
         report = {
             "version": "26", "generated_at": NOW.isoformat(), "replay_at": datetime.now().isoformat(),
             "result": {"ok": passed == len(rp), "passed": passed, "total": len(rp)},
             "network": {"real_external_calls_blocked": net["blocked"],
                         "httpx_calls_blocked": net["httpx_blocked"], "stub_http_calls": stub_calls},
-            "external": {"paid_api_calls": 0, "slack_posts": 0, "sheet_writes": 0, "cloud_deploys": 0},
+            "external": {"paid_api_calls": usage["usage_hits"], "paid_usage_files": usage["usage_files"],
+                         "slack_posts": slack_write, "slack_read_calls": slack_read,
+                         "not_exercised": ["sheet_writes", "cloud_deploys"]},
             "scenarios": {
                 "spread": {"signals": len(snap["signals"]),
                            "spread": snap["signals"][0].get("spread") if snap["signals"] else None},
@@ -510,8 +536,8 @@ def run_replay_v26(out_dir: Path | str | None = None) -> dict:
             "assertions": rp,
             "files": {"json": str(out / "replay-v26-report.json"), "markdown": str(out / "replay-v26-report.md")},
         }
-        (out / "replay-v26-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
-        (out / "replay-v26-report.md").write_text(render_markdown(report), encoding="utf8")
+        archive._atomic_text(out / "replay-v26-report.json", json.dumps(report, ensure_ascii=False, indent=2))
+        archive._atomic_text(out / "replay-v26-report.md", render_markdown(report))   # 0600 · 원자적 저장
         return report
     finally:
         signals._default_http_get = original_get
@@ -530,7 +556,9 @@ def render_markdown(report: dict) -> str:
         f"- 기준 시각: {report['generated_at']}",
         f"- 외부 호출: 실제 HTTP·DNS {report['network']['real_external_calls_blocked']}회(차단) · "
         f"httpx 차단 {report['network']['httpx_calls_blocked']}회 · 스텁 http {report['network']['stub_http_calls']}회 · "
-        f"유료 API {report['external']['paid_api_calls']}회",
+        f"유료 사용 흔적 {report['external']['paid_api_calls']}건(token_usage.jsonl {report['external']['paid_usage_files']}개)",
+        f"- 실측 외부 효과: Slack 게시 {report['external']['slack_posts']}회 · Slack 읽기 {report['external']['slack_read_calls']}회 · "
+        f"시트 쓰기·클라우드 배포는 이 리플레이에서 경로 미실행({', '.join(report['external']['not_exercised'])})",
         "- 시나리오: 다중 출처 FX 스프레드 경고 · 브리핑 직전 재수집(성공 vs 타임아웃/429/회로 열림 폴백) · "
         "다채널 archive-all 부분 실패·resume + 무료 플랜 게이트 · update-card 카드번호 거부→브리핑 반영 · "
         "init-env-check 비밀값 미노출 · 기본 OFF 스위치",
