@@ -571,6 +571,9 @@ async def test_archive_complete_uses_verify_archive(tmp_path):
 def test_chatter_does_not_consume_cooldown_and_requires_strict_command(tmp_path):
     """경계 1 — 일반 대화는 쿨다운을 쓰지 않고, '카드 분실했어'·다른 사람 멘션은 명령이 아니다."""
     assert bot.normalize_command("카드 분실했어") is None
+    assert bot.normalize_command("카드해지했어") is None        # 붙은 꼬리말도 허용 목록만
+    assert bot.normalize_command("카드확인했어") is None
+    assert bot.normalize_command("카드해줘") == "카드"
     assert bot.normalize_command("카드 어때?") == "카드"
     assert bot.normalize_command("무료 플랜") == "무료전환"
     assert bot.normalize_command("<@U9> 카드", strip_mention=False) is None   # message 이벤트에서 다른 사람 멘션 → 명령 아님
@@ -601,7 +604,8 @@ def test_shift_empty_snapshot_without_coverage_not_definitive(tmp_path):
     root = make_root(tmp_path, calendar=[])
     reply = bot.answer("근무", _ctx(root))["reply"]
     assert "스냅샷 내 근무 없음 — 전체 조회 범위 미확인" in reply
-    assert "예정된 근무 없음" not in reply
+    assert "현재 근무 확인 불가 — 조회 범위 미확인" in reply
+    assert "예정된 근무 없음" not in reply and "근무 중 아님" not in reply
 
 
 async def test_corrupt_archive_index_is_not_complete(tmp_path):
