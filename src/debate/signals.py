@@ -107,6 +107,7 @@ DEFAULT_WATCH_KEYWORDS = (
 )
 DEFAULT_ASSET_SYMBOLS = ("SOX", "GOLD")
 
+PARTIAL_KEYS = ("sources", "fallback_items")
 RECORD_KEYS = (
     "id", "category", "label", "value", "unit", "direction", "threshold", "level", "severity",
     "delta", "delta_pct", "title", "url", "source", "published_at", "observed_at",
@@ -121,7 +122,8 @@ SPREAD_KEYS = ("min", "max", "spread_pct", "sources", "min_source", "max_source"
 SPREAD_WARN_PCT_DEFAULT = 0.3
 SPREAD_WARN_PCT_MAX = 50.0
 QUARANTINE_KEYS = ("index", "id", "reason")
-TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log")
+TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log",
+            "partial")
 STAT_KEYS = ("received", "accepted", "quarantined", "deduped", "filtered", "superseded")
 FETCH_LOG_KEYS = ("url", "ok", "error", "items", "attempts")
 ALLOWED_CONTENT_TYPES = (
@@ -787,8 +789,19 @@ def _spread_summary(group: list[dict], cfg: dict, now: datetime) -> dict | None:
     }
 
 
-def spread_warning(rec: dict) -> str | None:
-    """v23 — 출처 간 차이·오래된 출처 제외를 알리는 한 줄(아니면 None)."""
+def _safe_source_names(names: list, denylist=()) -> list[str]:
+    """출처 이름 중 개인정보(PII·금지어) 검사를 통과한 것만 — 걸리면 이름을 숨긴다(개수만 알린다)."""
+    safe = []
+    for name in names:
+        text = str(name)
+        if pii_guard.scan_text(text, denylist=denylist, source="spread-source"):
+            continue
+        safe.append(text)
+    return safe
+
+
+def spread_warning(rec: dict, *, env=None, denylist=None) -> str | None:
+    """v23 — 출처 간 차이·오래된 출처 제외를 알리는 한 줄(아니면 None). 출처 이름은 PII 검사를 통과한 것만 보여 준다."""
     spread = rec.get("spread")
     if not isinstance(spread, dict):
         return None
@@ -801,8 +814,11 @@ def spread_warning(rec: dict) -> str | None:
             line += f" · 오래된 출처 {len(stale)}곳은 범위에서 제외"
         return line
     if stale:
-        names = ", ".join(str(s) for s in stale[:2])
-        return (f"ℹ {rec.get('label')} 오래된 출처 {len(stale)}곳({names})은 값 비교에서 제외 — "
+        if denylist is None:
+            denylist = pii_guard.load_denylist(env)
+        safe = _safe_source_names(stale, denylist)
+        shown = f"({', '.join(safe[:2])})" if len(safe) == len(stale) else "(이름 숨김)"
+        return (f"ℹ {rec.get('label')} 오래된 출처 {len(stale)}곳{shown}은 값 비교에서 제외 — "
                 f"신선한 출처 {spread.get('sources')}곳만 범위 계산")
     return None
 
@@ -965,7 +981,7 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
         detail = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
         warnings.append(f"시그널 {len(quarantined)}건을 검증에서 제외했어요 ({detail})")
     for rec in accepted:
-        warning = spread_warning(rec)
+        warning = spread_warning(rec, denylist=cfg.get("denylist") or ())
         if warning:
             warnings.append(warning)
     if prev_invalid:
@@ -1626,8 +1642,8 @@ def _check_spread(rec: dict, idx: int, category: str, value: float, cfg: dict) -
         raise SignalError(f"signals[{idx}].spread.sources: 1 이상의 정수(신선한 출처 수)가 필요합니다")
     if sources == 1 and not (low == high == value and pct == 0):
         raise SignalError(f"signals[{idx}].spread: 신선한 출처가 1곳이면 min=max=value 이고 차이 0 이어야 합니다")
-    if sources >= 2 and low == high:
-        raise SignalError(f"signals[{idx}].spread: 신선한 출처가 2곳 이상이면 최저·최고가 같을 수 없습니다")
+    if sources >= 2 and low == high and (pct != 0 or not (low == value)):
+        raise SignalError(f"signals[{idx}].spread: 출처 여러 곳의 값이 같으면 차이 0·value=그 값이어야 합니다")
     stale = spread.get("stale_sources")
     if not isinstance(stale, list) or len(stale) > MAX_ITEMS:
         raise SignalError(f"signals[{idx}].spread.stale_sources: 출처 이름 목록이 필요합니다")
@@ -1740,12 +1756,25 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
         else:
             fresh += 1
     warnings: list[str] = []
+    partial = data.get("partial")
+    if partial is not None:
+        if not isinstance(partial, dict) or set(partial) != set(PARTIAL_KEYS):
+            raise SignalError("signals.partial: sources·fallback_items 만 있어야 합니다")
+        p_sources = partial["sources"]
+        if (not isinstance(p_sources, list) or not 1 <= len(p_sources) <= MAX_ITEMS
+                or any(not isinstance(x, str) or not x.strip() or len(x) > MAX_SOURCE for x in p_sources)
+                or len(set(p_sources)) != len(p_sources)):
+            raise SignalError("signals.partial.sources: 출처 이름 목록(중복 없음)이 필요합니다")
+        fb = partial["fallback_items"]
+        if isinstance(fb, bool) or not isinstance(fb, int) or not 1 <= fb <= MAX_ITEMS * 4:
+            raise SignalError("signals.partial.fallback_items: 1 이상의 정수가 필요합니다")
+        warnings.append(f"시그널 부분 갱신 — 실패한 출처 {len(p_sources)}곳은 직전 신선 데이터 {fb}건을 유지")
     if stale:
         warnings.append(f"시그널 스냅샷에 오래된 항목 {stale}건이 있습니다 — 쓰지 마세요(다시 수집)")
     if future:
         warnings.append(f"시그널 스냅샷에 미래 시각 항목 {future}건이 있습니다 — 검증할 수 없어 제외합니다")
     for rec in records:
-        warning = spread_warning(rec)
+        warning = spread_warning(rec, denylist=cfg.get("denylist") or ())
         if warning:
             warnings.append(warning)
     return {"signals": len(records), "fresh": fresh, "stale": stale, "future": future,

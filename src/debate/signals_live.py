@@ -322,6 +322,8 @@ def template_items(adapter: dict, *, data, text: str, now: datetime, url: str) -
                 if value is not None:
                     time_raw = value
                     break
+        if rate is None:
+            raise signals.SignalError("fx_json: rate_missing")      # 200 이어도 환율 값이 없으면 실패로 본다
         observed = _time_value(time_raw, adapter.get("time_format", "iso"))
         item: dict = {"type": "fx", "pair": adapter["pair"], "value": rate, "source": source, "url": url}
         if observed is not None:
@@ -476,6 +478,66 @@ def _fixture_text(fixture_dir: Path, adapter: dict) -> tuple[str, str] | None:
     return None
 
 
+def _item_passes_pii(item: dict, denylist) -> bool:
+    try:
+        blob = json.dumps(item, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return False
+    return not pii_guard.scan_text(blob, denylist=denylist, source="signal-fallback")
+
+
+def _previous_items(previous: dict | None, adapter: dict, denylist=()) -> list:
+    """실패한 어댑터의 직전 검증 레코드 → 원본 항목 모양(어댑터 설정과 같은 종류·통화쌍만).
+
+    시장(fx)은 어댑터의 통화쌍과 같은 레코드만 되돌려 다른 출처 값과 다시 비교(spread 포함)에 넣는다.
+    뉴스·자산(json_feed)은 같은 출처의 레코드를 되돌린다. 개인정보 검사를 통과한 항목만.
+    """
+    out: list = []
+    if not isinstance(previous, dict):
+        return out
+    source = adapter["source"]
+    tpl = adapter["template"]
+    fx_id = None
+    if tpl == "fx_json":
+        pair, _err = signals._normalize_pair(adapter.get("pair"), per=adapter.get("per"))
+        fx_id = f"fx:{pair}" if pair else None
+    for rec in previous.get("signals") or []:
+        if not isinstance(rec, dict) or rec.get("source") != source:
+            continue
+        category = rec.get("category")
+        rid = str(rec.get("id") or "")
+        if category == "fx":
+            if tpl != "fx_json" or fx_id is None or rid != fx_id:
+                continue
+        elif category == "asset":
+            if tpl != "json_feed":
+                continue
+        elif category == "news":
+            if tpl == "fx_json":
+                continue
+        else:
+            continue
+        item: dict | None = None
+        if category == "fx" and rid.startswith("fx:"):
+            item = {"type": "fx", "pair": rid[3:], "value": rec.get("value"), "observed_at": rec.get("observed_at"),
+                    "source": source, "url": rec.get("url") or ""}
+        elif category == "asset" and rid.startswith("asset:"):
+            item = {"type": "asset", "symbol": rid[6:], "value": rec.get("value"), "observed_at": rec.get("observed_at"),
+                    "source": source, "url": rec.get("url") or ""}
+        elif category == "news":
+            item = {"type": "news", "title": rec.get("title"), "url": rec.get("url"),
+                    "observed_at": rec.get("observed_at"), "source": source}
+            if rec.get("published_at"):
+                item["published_at"] = rec["published_at"]
+        if item is None:
+            continue
+        if category in ("fx", "asset") and rec.get("unit"):
+            item["unit"] = rec["unit"]
+        if _item_passes_pii(item, denylist):
+            out.append(item)
+    return out
+
+
 def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | None = None, env=None,
                      fixture_dir: Path | str | None = None, fetcher=None, write: bool = True,
                      allow_network: bool = True) -> dict:
@@ -507,7 +569,7 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             max_redirects=int(limits["max_redirects"]),
         )
     denylist = pii_guard.load_denylist(env)
-    cache = load_cache(out_dir) if live else _empty_cache()
+    cache = load_cache(out_dir)
     cache_changed = False
     payloads: list[tuple[str, list]] = []
     fetch_log: list[dict] = []
@@ -552,8 +614,18 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
                                                       items=0, attempts=attempts))
                     statuses.append(status)
                     continue
-                items = copy.deepcopy(entry["items"])
-                cache["adapters"][adapter["id"]] = {**entry, "etag": result.get("etag") or entry.get("etag"),
+                # 304 라도 지금 금지어(JARVIS_PII_DENYLIST) 기준으로 다시 걸러낸 뒤 쓴다·저장한다
+                items = _clean_cache_items(copy.deepcopy(entry["items"]), denylist)
+                if not items:
+                    cache["adapters"].pop(adapter["id"], None)      # 금지어에 걸린 캐시는 디스크에서도 지운다
+                    cache_changed = True
+                    status["error"] = "not_modified_no_cache"
+                    fetch_log.append(_fetch_log_entry(adapter["url"], ok=False, error="not_modified_no_cache",
+                                                      items=0, attempts=attempts))
+                    statuses.append(status)
+                    continue
+                cache["adapters"][adapter["id"]] = {**entry, "items": items,
+                                                    "etag": result.get("etag") or entry.get("etag"),
                                                     "last_modified": result.get("last_modified") or entry.get("last_modified")}
                 cache_changed = True
                 status.update({"ok": True, "status": "not_modified", "items": len(items)})
@@ -580,16 +652,36 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             fetch_log.append(_fetch_log_entry(adapter["url"], ok=False, error="parse", items=0, attempts=attempts))
             statuses.append(status)
             continue
+        if not items:
+            # 200 이어도 항목이 없으면 성공으로 치지 않는다 — 직전 데이터를 유지하도록 실패로 보낸다
+            status["error"] = "no_items"
+            fetch_log.append(_fetch_log_entry(adapter["url"], ok=False, error="no_items", items=0, attempts=attempts))
+            statuses.append(status)
+            continue
+        # 출처별 데이터 검증 — 이 어댑터의 항목만으로 정규화·검증을 통과하는 레코드가 하나도 없으면 실패로 본다
+        try:
+            probe = signals.collect_payloads([(adapter["source"], items)], now=now, env=env)
+        except signals.SignalError:
+            probe = None
+        if probe is None or not probe["signals"]:
+            reasons = sorted({str(q.get("reason")) for q in (probe or {}).get("quarantined") or [] if q.get("reason")})
+            status["error"] = "no_accepted" + (f":{reasons[0]}" if reasons else "")
+            fetch_log.append(_fetch_log_entry(adapter["url"], ok=False, error=status["error"], items=len(items),
+                                              attempts=attempts))
+            statuses.append(status)
+            continue
         status.update({"ok": True, "status": "ok", "items": len(items)})
         payloads.append((adapter["source"], items))
         fetch_log.append(_fetch_log_entry(adapter["url"], ok=True, error=None, items=len(items), attempts=attempts))
-        if live:
-            cache["adapters"][adapter["id"]] = {
-                "url": adapter["url"], "fingerprint": fingerprint,
-                "etag": result.get("etag"), "last_modified": result.get("last_modified"),
-                "fetched_at": now.isoformat(), "items": _clean_cache_items(items, denylist),
-            }
-            cache_changed = True
+        # live·픽스처 모두 마지막 성공 항목을 캐시에 남긴다 — 실패한 출처의 직전 신선 데이터 복구용
+        result = result if live else None
+        cache["adapters"][adapter["id"]] = {
+            "url": adapter["url"], "fingerprint": fingerprint,
+            "etag": result.get("etag") if result else None,
+            "last_modified": result.get("last_modified") if result else None,
+            "fetched_at": now.isoformat(), "items": _clean_cache_items(items, denylist),
+        }
+        cache_changed = True
         statuses.append(status)
 
     previous = None
@@ -601,34 +693,35 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             previous = candidate
         except signals.SignalError:
             previous = None
+    all_failed = bool(fetch_log) and not any(entry["ok"] for entry in fetch_log)
+    # v23 리뷰 — 부분 갱신: 실패한 어댑터의 출처는 **직전 성공 데이터**(신선 캐시 → 없으면 이전 스냅샷 레코드)를
+    #   원본 항목으로 돌려넣어 다시 비교한다. 그러면 같은 통화쌍의 다른 출처 값과의 스프레드도 그대로 다시 계산된다.
+    failed_sources: list[str] = []
+    fallback_items = 0
+    for adapter, st in zip(registry["adapters"], statuses):
+        if st["ok"]:
+            continue
+        source = adapter["source"]
+        chosen: list = []
+        cached = cache["adapters"].get(adapter["id"])
+        if (isinstance(cached, dict) and cached.get("url") == adapter["url"]
+                and cached.get("fingerprint") == adapter_fingerprint(adapter)):
+            chosen = _clean_cache_items(cached.get("items"), denylist)
+        if not chosen:
+            chosen = _previous_items(previous, adapter, denylist)
+        if chosen:
+            payloads.append((source, chosen))
+            if source not in failed_sources:
+                failed_sources.append(source)
+            fallback_items += len(chosen)
     snapshot = signals.collect_payloads(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
     clean = {k: v for k, v in snapshot.items() if not k.startswith("_")}
     warnings = list(snapshot.get("_warnings") or [])
-    all_failed = bool(fetch_log) and not any(entry["ok"] for entry in fetch_log)
-    # v23 리뷰 — 부분 갱신: 실패한 출처의 **기존 신선(검증된) 레코드**는 지우지 않고 유지한다.
-    failed_sources = sorted({a["source"] for a in statuses if not a["ok"]})
-    carried: list[str] = []
-    partial = False
-    if failed_sources and previous is not None and not all_failed:
-        try:
-            prev_usable = signals.usable_signals(previous, now=now, env=env)
-        except signals.SignalError:
-            prev_usable = []
-        known_ids = {rec["id"] for rec in clean.get("signals") or []}
-        kept: list[dict] = []
-        for rec in prev_usable:
-            if rec.get("source") in failed_sources and rec.get("id") not in known_ids:
-                kept.append(copy.deepcopy(rec))
-                known_ids.add(rec["id"])
-        if kept:
-            merged = list(clean.get("signals") or []) + kept
-            merged.sort(key=lambda r: (signals.SEVERITY_RANK[r["severity"]], signals.CATEGORIES.index(r["category"]),
-                                       r["id"]))
-            clean["signals"] = merged[: signals.MAX_ITEMS]
-            clean["stats"]["accepted"] = len(clean["signals"])
-            carried = [rec["id"] for rec in kept]
-            partial = True
-            warnings.append(f"부분 갱신 — 실패한 출처 {len(failed_sources)}곳은 기존 신선 데이터 {len(carried)}건을 유지했어요")
+    failed_sources = sorted(failed_sources)
+    partial = bool(failed_sources) and fallback_items > 0 and not all_failed
+    if partial:
+        clean["partial"] = {"sources": failed_sources[: signals.MAX_ITEMS], "fallback_items": fallback_items}
+        warnings.append(f"부분 갱신 — 실패한 출처 {len(failed_sources)}곳은 직전 신선 데이터 {fallback_items}건을 유지했어요")
     written = False
     saved_path = None
     if write and clean.get("signals") and not all_failed:
@@ -641,10 +734,12 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
                 if status["ok"]:
                     status.update({"ok": False, "status": "failed", "error": f"save:{type(exc).__name__}"})
             written = False
-            carried, partial = [], False
-    cache_saved = save_cache(out_dir, cache) if (live and cache_changed and write) else None
+            partial = False
+            clean.pop("partial", None)
+            fallback_items = 0
+    cache_saved = save_cache(out_dir, cache) if (cache_changed and write) else None
     return {"snapshot": clean, "adapters": statuses, "written": written, "path": str(saved_path) if saved_path else None,
-            "all_failed": all_failed, "warnings": warnings, "partial": partial, "carried": carried,
+            "all_failed": all_failed, "warnings": warnings, "partial": partial, "carried": fallback_items,
             "failed_sources": failed_sources, "cache_saved": str(cache_saved) if cache_saved else None}
 
 
@@ -739,7 +834,7 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
                 notices.append(f"갱신 실패 어댑터 {len(failed)}개: {kinds}")
                 if collected.get("partial"):
                     notices.append(f"부분 갱신 — 실패한 출처 {len(collected.get('failed_sources') or [])}곳은 "
-                                   f"기존 신선 데이터 {len(collected.get('carried') or [])}건을 유지했습니다")
+                                   f"직전 신선 데이터 {int(collected.get('carried') or 0)}건을 유지했습니다")
             for warning in collected.get("warnings") or []:
                 if "차이" in warning or "제외" in warning or "부분 갱신" in warning:
                     notices.append(warning)

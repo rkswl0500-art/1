@@ -456,10 +456,16 @@ def signal_lines(signals_data, now: datetime, *, limit: int = 5, env=None, signa
         lines.append(f"· 외 {len(usable) - limit}건")
     # v23 — 출처 간 값 차이 경고를 숨기지 않는다(기본 기준 0.5% 초과 시).
     for rec in usable[:limit]:
-        spread_line = signal_mod.spread_warning(rec)
+        spread_line = signal_mod.spread_warning(rec, env=env)
         if spread_line:
             lines.append(spread_line)
             warnings.append(f"시그널 출처 간 차이 — {rec.get('label')}")
+    # v23 — 부분 갱신(일부 출처 실패 → 직전 신선 데이터 유지) 사실을 브리핑에도 표시한다
+    partial = signals_data.get("partial") if isinstance(signals_data, dict) else None
+    if isinstance(partial, dict):
+        lines.append(f"⚠ 부분 갱신 — 실패한 출처 {len(partial.get('sources') or [])}곳은 직전 신선 데이터 "
+                     f"{partial.get('fallback_items', 0)}건으로 유지 (값이 다소 오래될 수 있음)")
+        warnings.append(f"시그널 부분 갱신 — 출처 {len(partial.get('sources') or [])}곳")
     if summary["stale"]:
         lines.append(f"오래된 시그널 {summary['stale']}건 제외 — 다시 수집이 필요해요")
         warnings.append(f"시그널 오래됨 {summary['stale']}건 제외")
