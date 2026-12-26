@@ -69,7 +69,7 @@ def test_card_summary_math_and_warnings():
     t = summary["totals"]
     assert t == {"spend": 1022000, "expected_cashback": 38900, "cashback_so_far": 12000,
                  "remaining_cashback": 26900, "fixed_cost_total": 98000, "fixed_cost_overdue": 0,
-                 "stale_excluded": 0}          # v25 — 최신성 검증에서 뺀 오래된 카드 수
+                 "stale_excluded": 0, "stale_fixed_excluded": 0}   # v25 — 최신성 검증에서 뺀 카드·고정비 수
     assert summary["totals"]["fixed_cost_overdue"] == 0 and summary["overdue_fixed_costs"] == []
     assert summary["today"] == "2026-12-27"
     a, b = summary["cards"]

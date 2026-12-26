@@ -439,7 +439,17 @@ def _load_json_file(path: Path, label: str):
         raise QuickUpdateError(f"{label}: JSON 이 아닙니다") from None
 
 
-def _freeze_cards(raw: dict, fallback_as_of: str | None, target: str | None = None) -> tuple[dict, list[str]]:
+def _duplicate_card_names(raw: dict) -> list[str]:
+    """카드 별칭 중복 — 같은 이름이 둘 이상이면 갱신 대상 모호·미확인 카드 최신 둔갑 위험으로 거부한다."""
+    counts: dict[str, int] = {}
+    for item in (raw.get("cards") or []) if isinstance(raw, dict) else []:
+        if isinstance(item, dict):
+            key = " ".join(str(item.get("name") or "").split())
+            counts[key] = counts.get(key, 0) + 1
+    return sorted(n for n, c in counts.items() if c > 1 and n)
+
+
+def _freeze_cards(raw: dict, fallback_as_of: str | None, target_card: str | None = None) -> tuple[dict, list[str]]:
     """v25 — 관측 시각이 없는 기존 항목에는 스냅샷의 옛 as_of 를 그 항목의 관측 시각으로 박아 둔다.
 
     한 장만 갱신할 때 다른 카드·고정비의 오래된 관측 시각이 '지금'으로 덮이지 않게 한다.
@@ -454,8 +464,9 @@ def _freeze_cards(raw: dict, fallback_as_of: str | None, target: str | None = No
         for item in items:
             if not isinstance(item, dict) or item.get("observed_at"):
                 continue
-            if target is not None and " ".join(str(item.get("name") or "").split()) == target:
-                continue                                       # 갱신할 카드는 이번에 observed_at=now 로 찍힌다
+            if (key == "cards" and target_card is not None
+                    and " ".join(str(item.get("name") or "").split()) == target_card):
+                continue                                       # 갱신할 카드 한 장만 제외 — 같은 이름의 고정비는 제외하지 않는다
             if fallback_as_of:
                 item["observed_at"] = fallback_as_of
             else:
@@ -555,8 +566,12 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
     else:
         existing = {"as_of": now.isoformat(), "cards": [], "fixed_costs": []}
     _precheck_existing(out, now, "cards.json")                      # 다른 스냅샷이 깨져 있으면 쓰지 않는다
+    dupes = _duplicate_card_names(existing)
+    if dupes:
+        raise QuickUpdateError("cards.json 에 같은 이름의 카드가 여러 개 있어 어느 것을 갱신하는지 모호합니다 — "
+                               "갱신을 거부합니다: " + ", ".join(dupes[:5]))
     old_as_of = existing.get("as_of") if isinstance(existing.get("as_of"), str) else None
-    frozen, unresolved = _freeze_cards(existing, old_as_of, target=name)   # 다른 항목의 관측 시각 고정
+    frozen, unresolved = _freeze_cards(existing, old_as_of, target_card=name)   # 다른 항목의 관측 시각 고정
     if unresolved:
         raise QuickUpdateError("관측 시각(as_of·observed_at)이 없어 최신성을 확인할 수 없는 기존 항목이 있어 "
                                "갱신을 거부합니다: " + ", ".join(unresolved[:5]))
@@ -575,8 +590,13 @@ def update_card(out_dir: Path | str, *, alias: str, spent, target=None, rate=Non
             raw_existing = _load_json_file(raw_path, "raw-cards.json")
             if not isinstance(raw_existing, dict):
                 raise QuickUpdateError("raw-cards.json: 객체가 필요합니다")
-            raw_frozen, raw_unresolved = _freeze_cards(raw_existing, raw_existing.get("as_of") if isinstance(
-                raw_existing.get("as_of"), str) else old_as_of, target=name)
+            raw_dupes = _duplicate_card_names(raw_existing)
+            if raw_dupes:
+                raise QuickUpdateError("raw-cards.json 에 같은 이름의 카드가 여러 개 있어 갱신을 거부합니다: "
+                                       + ", ".join(raw_dupes[:5]))
+            raw_as_of = raw_existing.get("as_of") if isinstance(raw_existing.get("as_of"), str) else None
+            # raw 는 자기 스냅샷의 관측 시각만 인정한다 — cards.json 의 as_of 를 빌려 쓰지 않는다
+            raw_frozen, raw_unresolved = _freeze_cards(raw_existing, raw_as_of, target_card=name)
             if raw_unresolved:
                 raise QuickUpdateError("raw-cards.json: 관측 시각이 없어 최신성을 확인할 수 없는 기존 항목이 있어 "
                                        "갱신을 거부합니다: " + ", ".join(raw_unresolved[:5]))
