@@ -40,16 +40,19 @@ import copy
 import email.utils
 import hashlib
 import html
+import http.client
 import ipaddress
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urljoin, urlsplit, urlunsplit
 
 from . import archive, breaker
 from .watchers.calendar import KST
@@ -82,9 +85,18 @@ MAX_ATTEMPTS = 3
 MAX_LIVE_URLS = 10
 
 DEFAULT_FX_RULES = {
-    "usd_krw": {"label": "USD/KRW", "unit": "원", "levels": [1400, 1450, 1500], "direction": "above"},
-    "jpy_100krw": {"label": "JPY/100KRW", "unit": "원", "levels": [850, 875, 900], "direction": "above"},
+    "usd_krw": {"label": "USD/KRW", "unit": "원", "levels": [1400, 1450, 1500], "direction": "above",
+                "min": 500.0, "max": 5000.0},
+    # JPY/100KRW — **100 JPY 당 KRW** (원/100엔). 통화 단위가 다르면(per=1 등) 거부한다.
+    "jpy_100krw": {"label": "JPY/100KRW", "unit": "원/100엔", "levels": [850, 875, 900], "direction": "above",
+                   "min": 300.0, "max": 2000.0},
 }
+#: 자산/지수 단위 고정 — 통화·중량이 다르면 거부한다.
+ASSET_SPECS = {
+    "SOX": {"label": "SOX", "unit": "pt", "min": 100.0, "max": 50000.0},
+    "GOLD": {"label": "GOLD", "unit": "USD/oz", "min": 100.0, "max": 20000.0},
+}
+VERIFICATION_LEVELS = ("format",)          # 자동 검증은 '형식·신선도'까지만 — 출처 내용의 사실 검증이 아니다
 DEFAULT_ALERT_KEYWORDS = (
     "export control", "export controls", "수출통제", "수출 통제", "entity list", "sanction", "제재",
     "관세", "tariff", "수출 규제", "수출규제",
@@ -98,7 +110,7 @@ DEFAULT_ASSET_SYMBOLS = ("SOX", "GOLD")
 RECORD_KEYS = (
     "id", "category", "label", "value", "unit", "direction", "threshold", "level", "severity",
     "delta", "delta_pct", "title", "url", "source", "published_at", "observed_at",
-    "freshness", "stale", "verified", "dedupe_key",
+    "freshness", "stale", "verified", "verification", "dedupe_key",
 )
 QUARANTINE_KEYS = ("index", "id", "reason")
 TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log")
@@ -109,9 +121,47 @@ ALLOWED_CONTENT_TYPES = (
     "application/json", "application/feed+json", "application/x-feed+json",
 )
 _TRACKING_PARAMS = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid", "ref_src")
+#: 민감 쿼리 파라미터 이름(정규화: 영소문자·영숫자만) — URL 인코딩을 풀어서도 검사한다.
+_SENSITIVE_PARAM_NAMES = {
+    "key", "sig", "auth", "authorization", "authorisation", "pwd", "sid", "apikey", "token",
+    "secret", "password", "passwd", "credential", "credentials", "session", "sessionid", "signature",
+}
+_SENSITIVE_PARAM_SUFFIXES = (
+    "token", "secret", "password", "passwd", "apikey", "credential", "session", "signature",
+    "secretkey", "accesskey", "privatekey", "authkey",
+)
+#: 통화광 규칙별 허용 단위(정규화 비교) — JPY/100KRW 는 '원/100엔'(100엔당 원) 만.
+UNIT_ALLOWED = {
+    "usd_krw": ("원", "krw", "원/krw", "krw/usd", "원/usd"),
+    "jpy_100krw": ("원/100엔", "krw/100jpy", "krw/100yen", "원/100jpy", "krw/100엔", "원(100엔당)",
+                   "원/100yen"),
+}
 _TAG_RE = re.compile(r"<[^>]*>")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _normalize_unit(unit: str) -> str:
+    return re.sub(r"\s+", "", str(unit or "")).lower().replace("（", "(").replace("）", ")")
+
+
+def _sensitive_query(query: str) -> bool:
+    """쿼리 파라미터 이름이 민감한지 — URL 인코딩(반복 포함)을 풀어서 검사한다."""
+    for piece in query.split("&"):
+        if not piece:
+            continue
+        name = piece.split("=", 1)[0]
+        for _ in range(3):
+            decoded = unquote_plus(name)
+            if decoded == name:
+                break
+            name = decoded
+        norm = re.sub(r"[^a-z0-9]", "", name.lower())
+        if not norm:
+            continue
+        if norm in _SENSITIVE_PARAM_NAMES or norm.endswith(_SENSITIVE_PARAM_SUFFIXES):
+            return True
+    return False
 
 
 class SignalError(ValueError):
@@ -212,11 +262,26 @@ def _sanitize_fx_rule(pair: str, rule) -> dict:
         if number in levels:
             raise SignalError(f"SIGNALS_FX_RULES.{pair}.levels: 중복 기준이 있습니다")
         levels.append(number)
-    default_label = DEFAULT_FX_RULES.get(pair, {}).get("label", pair.upper())
+    defaults = DEFAULT_FX_RULES.get(pair) or ASSET_SPECS.get(str(pair).upper()) or {}
+
+    def bound(key: str):
+        raw = rule.get(key)
+        if raw is None:
+            return defaults.get(key)
+        number = _finite(raw)
+        if number is None or number <= 0:
+            raise SignalError(f"SIGNALS_FX_RULES.{pair}.{key}: 0 보다 큰 숫자가 필요합니다")
+        return number
+
+    low, high = bound("min"), bound("max")
+    if low is not None and high is not None and low >= high:
+        raise SignalError(f"SIGNALS_FX_RULES.{pair}: min 은 max 보다 작아야 합니다")
+    default_label = defaults.get("label", pair.upper())
     label = _clean_text(rule.get("label") or default_label, MAX_LABEL) or default_label
-    unit = _clean_text(rule.get("unit") if rule.get("unit") is not None
-                       else DEFAULT_FX_RULES.get(pair, {}).get("unit", "원"), 12)
-    return {"label": label, "unit": unit, "levels": sorted(levels), "direction": direction}
+    unit_default = rule.get("unit") if rule.get("unit") is not None else defaults.get("unit", "")
+    unit = _clean_text(unit_default, 12)
+    return {"label": label, "unit": unit, "levels": sorted(levels), "direction": direction,
+            "min": low, "max": high}
 
 
 def _parse_keywords(raw) -> tuple[str, ...]:
@@ -313,8 +378,52 @@ def _host_is_public(hostname: str) -> bool:
         if not re.search(r"[a-z]", host) or host.split(".")[-1].isdigit():
             return False
         return "." in host
+    return _ip_is_public(ip)
+
+
+def _ip_is_public(ip) -> bool:
+    # IPv4 매핑 IPv6(::ffff:127.0.0.1 등)는 원래 IPv4 를 꺼내서 검사한다.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if not ip.is_global:
+        return False            # CGNAT(100.64/10) 같은 비공인 대역 포함
     return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified)
+                or ip.is_reserved or ip.is_unspecified or getattr(ip, "is_site_local", False))
+
+
+def _default_resolver(host: str) -> list[str]:
+    infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    return sorted({str(info[4][0]) for info in infos})
+
+
+def resolve_public_ips(host: str, *, resolver=None) -> list[str]:
+    """호스트 → 공인 IP 목록. DNS 가 사설·루프백·링크로컬 IP 를 하나라도 주면 거부한다(SSRF·DNS 재바인딩 방지)."""
+    host = host.strip().lower().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _ip_is_public(ip):
+            raise FetchError("unsafe_ip")
+        return [str(ip)]
+    try:
+        addrs = (resolver or _default_resolver)(host)
+    except (OSError, ValueError):
+        raise FetchError("dns_failed") from None
+    ips: list[str] = []
+    for raw in addrs or []:
+        try:
+            ip = ipaddress.ip_address(str(raw).split("%", 1)[0])
+        except ValueError:
+            raise FetchError("unsafe_ip") from None
+        if not _ip_is_public(ip):
+            raise FetchError("unsafe_ip")
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    if not ips:
+        raise FetchError("dns_failed")
+    return ips
 
 
 def validate_public_url(url) -> str:
@@ -336,7 +445,26 @@ def validate_public_url(url) -> str:
         raise SignalError("unsafe_url")
     if not _host_is_public(parts.hostname):
         raise SignalError("unsafe_url")
+    if _sensitive_query(parts.query):
+        raise SignalError("unsafe_url")             # 토큰·키 같은 민감 쿼리(인코딩 포함)는 받지 않는다
     return url
+
+
+def redact_url(url) -> str:
+    """로그·출력용 URL — userinfo·쿼리·조각을 버리고 scheme://host/path 만 남긴다. 안전한 https 가 아니면 빈 문자열."""
+    if not isinstance(url, str) or not url.strip() or len(url) > MAX_URL:
+        return ""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or not parts.hostname or not _host_is_public(parts.hostname):
+        return ""
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    path = _CTRL_RE.sub("", parts.path or "/")[:1000]
+    return f"https://{host}{path}"
 
 
 def _normalize_news_url(url: str) -> str:
@@ -451,17 +579,30 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
         "level": None, "severity": "info", "delta": None, "delta_pct": None, "title": None,
         "url": url, "source": source, "published_at": published.isoformat() if published else None,
         "observed_at": observed.isoformat(), "freshness": "fresh", "stale": False, "verified": True,
+        "verification": "format",
     }
 
     if category in {"fx", "asset"}:
+        item_unit = _clean_text(item.get("unit"), 12) if item.get("unit") is not None else ""
         if category == "fx":
             pair = item.get("pair") if item.get("pair") is not None else item.get("id")
             if isinstance(pair, str) and pair.lower().startswith("fx:"):
                 pair = pair[3:]
-            canonical, why = _normalize_pair(pair, per=item.get("per"))
+            per = item.get("per")
+            if per is not None and str(per).strip() != "100" and _normalize_pair(pair)[0] is None:
+                return None, "unit_conflict", "quarantined"       # JPY/KRW with per=1 같은 단위 충돌
+            canonical, why = _normalize_pair(pair, per=per)
             if canonical is None or canonical not in cfg["fx_rules"]:
                 return None, why or "unknown_pair", "quarantined"
             rule = cfg["fx_rules"][canonical]
+            if per is not None:
+                expected_per = "100" if canonical == "jpy_100krw" else "1"
+                if str(per).strip() not in {expected_per}:
+                    return None, "unit_conflict", "quarantined"
+            if item_unit:
+                allowed_units = {_normalize_unit(u) for u in UNIT_ALLOWED.get(canonical, ())}
+                if _normalize_unit(item_unit) not in allowed_units:
+                    return None, "unit_conflict", "quarantined"   # 100엔당 원 기준 — 다른 단위(USD/100JPY 등) 거부
             sid = f"fx:{canonical}"
             label, unit = rule["label"], rule["unit"]
             title = None
@@ -471,11 +612,23 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
                 return None, "unknown_symbol", "quarantined"
             sid = f"asset:{symbol.lower()}"
             rule = cfg["asset_rules"].get(symbol)
-            label, unit = symbol, _clean_text(item.get("unit") if item.get("unit") is not None else "", 12)
+            spec = ASSET_SPECS.get(symbol)
+            if spec:
+                label, unit = spec["label"], spec["unit"]
+                if item_unit and item_unit.lower() != spec["unit"].lower():
+                    return None, "unit_conflict", "quarantined"   # GOLD 는 USD/oz 고정 등
+            else:
+                if not item_unit:
+                    return None, "missing_unit", "quarantined"
+                label, unit = symbol, item_unit
             title = None
         value = _finite(item.get("value"))
         if value is None or value <= 0 or value >= 1e9:
             return None, "invalid_value", "quarantined"
+        bounds = rule or (ASSET_SPECS.get(symbol) if category == "asset" else None) or {}
+        low, high = bounds.get("min"), bounds.get("max")
+        if (low is not None and value < low) or (high is not None and value > high):
+            return None, "out_of_range", "quarantined"            # 단위가 틀린 값(예: 100엔 기준에 8.8) 거부
         if rule:
             threshold, level, direction = _staging(rule, value)
             severity = _severity_from_level(level)
@@ -486,7 +639,9 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
                      "dedupe_key": sid})
         return base, None, "accepted"
 
-    # news
+    # news — 발행 시각은 필수다(수집 시각으로 신선한 척하지 않는다)
+    if published is None:
+        return None, "missing_published", "quarantined"
     title = _clean_text(item.get("title"), MAX_TITLE)
     if not title:
         return None, "missing_title", "quarantined"
@@ -503,11 +658,10 @@ def _normalize_item(item, index: int, *, now: datetime, cfg: dict, default_sourc
 
 
 def _freshness_ref(record: dict) -> datetime:
-    """신선도 기준 시각 — 뉴스는 발행 시각(있으면), 환율·자산은 관측 시각."""
-    if record["category"] == "news" and record.get("published_at"):
-        published = _parse_iso(record["published_at"])
-        if published is not None:
-            return published
+    """신선도 기준 시각 — 뉴스는 발행 시각만, 환율·자산은 관측 시각."""
+    if record["category"] == "news":
+        published = _parse_iso(record.get("published_at"))
+        return published or datetime.min.replace(tzinfo=KST)
     observed = _parse_iso(record.get("observed_at"))
     return observed or datetime.min.replace(tzinfo=KST)
 
@@ -779,13 +933,14 @@ def parse_feed(raw, *, now: datetime | None = None, source_url: str = "",
                     link = href
                 elif field.text and field.text.strip():
                     link = field.text.strip()
-            elif name in {"pubdate", "published", "updated", "date"} and published is None:
+            elif name in {"pubdate", "published", "date"} and published is None:
                 raw_date = (field.text or "").strip()
                 if name == "pubdate":
                     published = _rss_date(raw_date)
                 else:
                     dt = _parse_iso(raw_date)
                     published = dt.isoformat() if dt else None
+            # 'updated'(수정 시각)는 발행 시각이 아니다 — 출처가 수정 시각만 주면 published_at 없음 → 격리
         if not title or not link:
             # 제목·링크가 없는 항목은 원본 그대로 넘겨 정규화 단계에서 격리되게 한다.
             items.append({"type": "news", "title": title, "url": link, "published_at": published,
@@ -834,31 +989,63 @@ def parse_json_feed(data, *, now: datetime | None = None, source_url: str = "",
     return out
 
 
-# ── 공개 피드 가져오기 (live-safe) ─────────────────────────────────────────────
-def _default_http_get(url: str, timeout_s: float, max_bytes: int, extra_headers: dict | None = None):
-    """httpx 동기 스트리밍 GET — 리다이렉트 자동 추적 없음, 응답 크기 상한."""
-    import httpx
+# ── 공개 피드 가져오기 (live-safe · 핀 고정 IP 연결) ─────────────────────────────
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """DNS 로 확인·검증한 공인 IP 에 직접 연결한다 — 연결 직전 DNS 재바인딩으로 사설 IP로 바뀌는 우회를 막는다.
 
-    headers = {"User-Agent": "jarvis-daemon-signals/20 (read-only)", "Accept": "application/json, application/xml, "
-                                                                               "application/rss+xml, application/atom+xml, text/xml;q=0.9"}
-    if extra_headers:
-        headers.update(extra_headers)
+    TLS SNI·인증서 검증은 원래 호스트 이름으로 한다. 환경 프록시(http_proxy 등)는 쓰지 않는다.
+    """
+
+    def __init__(self, host: str, connect_ip: str, *, timeout_s: float, context):
+        super().__init__(host, 443, timeout=timeout_s, context=context)
+        self._connect_ip = connect_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._connect_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def _default_http_get(url: str, timeout_s: float, max_bytes: int, connect_ip: str):
+    """공인 IP 핀 고정 HTTPS GET — 리다이렉트 자동 추적 없음, 응답 크기 상한, 프록시 환경변수 무시."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    headers = {
+        "User-Agent": "jarvis-daemon-signals/20 (read-only)",
+        "Accept": "application/json, application/xml, application/rss+xml, application/atom+xml, text/xml;q=0.9",
+        "Connection": "close",
+    }
+    conn = _PinnedHTTPSConnection(host, connect_ip, timeout_s=timeout_s, context=ssl.create_default_context())
     try:
-        with httpx.Client(follow_redirects=False, timeout=timeout_s) as client:
-            with client.stream("GET", url, headers=headers) as resp:
-                merged = {k.lower(): v for k, v in resp.headers.items()}
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise FetchError("size")
-                    chunks.append(chunk)
-                return resp.status_code, merged, b"".join(chunks)
-    except httpx.TimeoutException:
+        conn.request("GET", target, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        merged = {k.lower(): v for k, v in resp.getheaders()}
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise FetchError("size")
+            chunks.append(chunk)
+        return status, merged, b"".join(chunks)
+    except FetchError:
+        raise
+    except (socket.timeout, TimeoutError):
         raise FetchError("timeout") from None
-    except httpx.HTTPError:
+    except (ssl.SSLError, OSError, http.client.HTTPException):
         raise FetchError("network") from None
+    finally:
+        conn.close()
 
 
 def _retry_after_seconds(value, default: float) -> float:
@@ -883,7 +1070,7 @@ class PublicFetcher:
     def __init__(self, *, breaker_path: Path | str | None = None, timeout_s: float = 10.0,
                  max_bytes: int = MAX_FEED_BYTES, max_attempts: int = MAX_ATTEMPTS,
                  backoff_s: float = 1.0, max_backoff_s: float = 30.0, min_interval_s: float = 1.0,
-                 max_redirects: int = MAX_REDIRECTS, http_get=None, sleep=time.sleep,
+                 max_redirects: int = MAX_REDIRECTS, http_get=None, resolver=None, sleep=time.sleep,
                  monotonic=time.monotonic):
         if not 1 <= max_attempts <= 5 or max_redirects < 0 or max_redirects > 5:
             raise ValueError("fetcher config")
@@ -893,10 +1080,26 @@ class PublicFetcher:
         self.timeout_s, self.max_bytes = float(timeout_s), int(max_bytes)
         self.max_attempts, self.backoff_s, self.max_backoff_s = int(max_attempts), float(backoff_s), float(max_backoff_s)
         self.min_interval_s, self.max_redirects = float(min_interval_s), int(max_redirects)
-        self.http_get = http_get or (lambda url, timeout_s, max_bytes: _default_http_get(url, timeout_s, max_bytes))
+        self._custom_get = http_get                     # 테스트·리플레이용 주입(실운영은 None → 핀 고정 IP 연결)
+        self.resolver = resolver                        # 호스트 → IP 목록(기본 socket.getaddrinfo)
         self.sleep, self.monotonic = sleep, monotonic
         self._last: dict[str, float] = {}
         self.calls = 0
+
+    def _do_get(self, url: str, connect_ip: str):
+        if self._custom_get is not None:
+            return self._custom_get(url, self.timeout_s, self.max_bytes)
+        return _default_http_get(url, self.timeout_s, self.max_bytes, connect_ip)
+
+    def _resolve_host(self, host: str, provider: str, now: datetime) -> str:
+        """호스트 → 검증된 공인 IP. DNS 가 사설·루프백·링크로컬 IP 를 주면 거부(SSRF·재바인딩 방지)."""
+        try:
+            ips = resolve_public_ips(host, resolver=self.resolver)
+        except FetchError as exc:
+            if self.breaker is not None:
+                self.breaker.record_failure(provider, now, error=exc.kind)
+            raise FetchError(exc.kind) from None
+        return ips[0]
 
     def _throttle(self, host: str) -> None:
         if self.min_interval_s <= 0:
@@ -928,13 +1131,14 @@ class PublicFetcher:
         if self.breaker is not None and self.breaker.is_open(provider, now):
             raise FetchError("circuit_open")
         self._throttle(host)
+        connect_ip = self._resolve_host(host, provider, now)
         attempts = redirects = 0
         last_error = "network"
         while attempts < self.max_attempts:
             attempts += 1
             self.calls += 1
             try:
-                status, headers, body = self.http_get(current, self.timeout_s, self.max_bytes)
+                status, headers, body = self._do_get(current, connect_ip)
             except FetchError as exc:
                 last_error = exc.kind
                 if exc.kind == "size":
@@ -969,6 +1173,7 @@ class PublicFetcher:
                     host = new_host
                     provider = self._provider(host)
                     self._throttle(host)
+                connect_ip = self._resolve_host(host, provider, now)   # 매 홉 DNS 새로 확인·공인 IP 만
                 continue
 
             if status == 429:
@@ -1017,23 +1222,24 @@ def collect_live(urls, *, now: datetime | None = None, env=None, fetcher: Public
             fetch_log.append({"url": "", "ok": False, "error": "unsafe_url", "items": 0, "attempts": 0})
             continue
         url = raw_url.strip()
+        log_url = redact_url(url)                      # 로그에는 인증정보·쿼리를 남기지 않는다
         try:
             host = (urlsplit(validate_public_url(url)).hostname or "").lower()
         except SignalError:
-            fetch_log.append({"url": url, "ok": False, "error": "unsafe_url", "items": 0, "attempts": 0})
+            fetch_log.append({"url": log_url, "ok": False, "error": "unsafe_url", "items": 0, "attempts": 0})
             continue
         before_calls = fetcher.calls
         try:
             result = fetcher.fetch(url, now=now)
         except FetchError as exc:
-            fetch_log.append({"url": url, "ok": False, "error": exc.kind, "items": 0,
+            fetch_log.append({"url": log_url, "ok": False, "error": exc.kind, "items": 0,
                               "attempts": fetcher.calls - before_calls})
             continue
         attempts = max(1, fetcher.calls - before_calls)
         try:
             text = result["body"].decode("utf-8-sig")
         except UnicodeDecodeError:
-            fetch_log.append({"url": url, "ok": False, "error": "encoding", "items": 0, "attempts": attempts})
+            fetch_log.append({"url": log_url, "ok": False, "error": "encoding", "items": 0, "attempts": attempts})
             continue
         try:
             if result["content_type"].endswith("json"):
@@ -1042,13 +1248,14 @@ def collect_live(urls, *, now: datetime | None = None, env=None, fetcher: Public
             else:
                 items = parse_feed(text, now=now, source_url=url, source_name=host)
         except (SignalError, ValueError):
-            fetch_log.append({"url": url, "ok": False, "error": "parse", "items": 0, "attempts": attempts})
+            fetch_log.append({"url": log_url, "ok": False, "error": "parse", "items": 0, "attempts": attempts})
             continue
         payloads.append((host, items))
-        fetch_log.append({"url": url, "ok": True, "error": None, "items": len(items), "attempts": attempts})
+        fetch_log.append({"url": log_url, "ok": True, "error": None, "items": len(items), "attempts": attempts})
 
     snapshot = build_snapshot(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
     snapshot["_warnings"] = _collection_warnings(snapshot, fetch_log)
+    snapshot["_all_failed"] = bool(fetch_log) and not any(entry.get("ok") for entry in fetch_log)
     return snapshot
 
 
@@ -1072,7 +1279,7 @@ def _collection_warnings(snapshot: dict, fetch_log: list[dict]) -> list[str]:
 
 
 # ── 검증 ────────────────────────────────────────────────────────────────────
-def _check_record(rec, idx: int) -> None:
+def _check_record(rec, idx: int, cfg: dict) -> None:
     if not isinstance(rec, dict):
         raise SignalError(f"signals[{idx}]: 객체가 필요합니다")
     extra = sorted(k for k in rec if k not in RECORD_KEYS)
@@ -1099,6 +1306,8 @@ def _check_record(rec, idx: int) -> None:
         raise SignalError(f"signals[{idx}].stale: 오래된 레코드는 quarantined 로 보내세요")
     if rec.get("verified") is not True:
         raise SignalError(f"signals[{idx}].verified: 검증된(true) 레코드만 signals 에 넣습니다")
+    if rec.get("verification") not in VERIFICATION_LEVELS:
+        raise SignalError(f"signals[{idx}].verification: 'format' 만 허용합니다(자동 형식 검증)")
     try:
         validate_public_url(rec.get("url"))
     except SignalError:
@@ -1129,7 +1338,10 @@ def _check_record(rec, idx: int) -> None:
         level = rec.get("level")
         if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 0 or level > 10):
             raise SignalError(f"signals[{idx}].level: 0~10 정수 또는 null")
+        _check_market_rules(rec, idx, category, value, level, cfg)
     else:  # news
+        if rec.get("published_at") is None:
+            raise SignalError(f"signals[{idx}].published_at: 뉴스 레코드는 발행 시각이 필수입니다")
         title = rec.get("title")
         if not isinstance(title, str) or not title.strip() or len(title) > MAX_TITLE:
             raise SignalError(f"signals[{idx}].title: 뉴스 제목이 필요합니다")
@@ -1138,6 +1350,61 @@ def _check_record(rec, idx: int) -> None:
         for key in ("direction", "threshold", "level", "delta", "delta_pct"):
             if rec.get(key) is not None:
                 raise SignalError(f"signals[{idx}].{key}: 뉴스 레코드는 null 이어야 합니다")
+        lower = title.lower()
+        keyword_sev = ("alert" if any(word in lower for word in cfg["alert_keywords"])
+                       else "watch" if any(word in lower for word in cfg["watch_keywords"]) else "info")
+        if keyword_sev != "info" and SEVERITY_RANK[rec["severity"]] > SEVERITY_RANK[keyword_sev]:
+            raise SignalError(f"signals[{idx}].severity: 제목 키워드 기준({keyword_sev})보다 낮은 심각도는 거부합니다")
+
+
+def _check_market_rules(rec: dict, idx: int, category: str, value: float, level, cfg: dict) -> None:
+    """저장된 환율·자산 레코드를 수집 때와 **같은 규칙**(단위·범위·단계·심각도)으로 다시 검증한다."""
+    if rec.get("dedupe_key") != rec.get("id"):
+        raise SignalError(f"signals[{idx}].dedupe_key: id 와 같아야 합니다")
+    if category == "fx":
+        pair = rec["id"][3:]
+        rule = cfg["fx_rules"].get(pair)
+        if rule is None:
+            raise SignalError(f"signals[{idx}].id: 설정에 없는 통화쌍입니다")
+        if rec.get("label") != rule["label"]:
+            raise SignalError(f"signals[{idx}].label: 설정 규칙과 다릅니다")
+        if rec.get("unit") != rule["unit"]:
+            raise SignalError(f"signals[{idx}].unit: 설정 규칙 단위({rule['unit']})와 다릅니다")
+        spec = None
+    else:
+        symbol = rec["id"][6:].upper()
+        if symbol not in cfg["asset_symbols"]:
+            raise SignalError(f"signals[{idx}].id: 설정에 없는 자산 기호입니다")
+        spec = ASSET_SPECS.get(symbol)
+        rule = cfg["asset_rules"].get(symbol)
+        if spec is not None:
+            if rec.get("unit") != spec["unit"]:
+                raise SignalError(f"signals[{idx}].unit: {symbol} 단위는 {spec['unit']} 고정입니다")
+            if rec.get("label") != spec["label"]:
+                raise SignalError(f"signals[{idx}].label: {symbol} 라벨이 규칙과 다릅니다")
+        elif not rec.get("unit"):
+            raise SignalError(f"signals[{idx}].unit: 비어 있습니다")
+    bounds = rule or spec or {}
+    low, high = bounds.get("min"), bounds.get("max")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise SignalError(f"signals[{idx}].value: 설정 범위를 벗어난 값입니다")
+    if rule:
+        threshold, expected_level, direction = _staging(rule, value)
+        expected_sev = _severity_from_level(expected_level)
+        recorded_threshold = _finite(rec.get("threshold")) if rec.get("threshold") is not None else None
+        if (rec.get("threshold") is not None and recorded_threshold is None) or recorded_threshold != threshold:
+            raise SignalError(f"signals[{idx}].threshold: 규칙에서 계산한 기준({threshold})과 다릅니다")
+        if direction != rec.get("direction"):
+            raise SignalError(f"signals[{idx}].direction: 규칙({direction})과 다릅니다")
+        if expected_level != level:
+            raise SignalError(f"signals[{idx}].level: 규칙에서 계산한 단계({expected_level})와 다릅니다")
+        if rec.get("severity") != expected_sev:
+            raise SignalError(f"signals[{idx}].severity: 규칙에서 계산한 심각도({expected_sev})와 다릅니다")
+    else:
+        if rec.get("threshold") is not None or rec.get("direction") is not None or level is not None:
+            raise SignalError(f"signals[{idx}]: 기준이 없는 지표는 threshold/direction/level 이 null 이어야 합니다")
+        if rec.get("severity") != "info":
+            raise SignalError(f"signals[{idx}].severity: 기준이 없는 지표는 info 여야 합니다")
 
 
 def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
@@ -1157,7 +1424,7 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
     if not isinstance(records, list) or len(records) > MAX_ITEMS:
         raise SignalError(f"signals.signals: 목록(최대 {MAX_ITEMS})이 필요합니다")
     for idx, rec in enumerate(records):
-        _check_record(rec, idx)
+        _check_record(rec, idx, cfg)
     quarantined = data.get("quarantined", [])
     if not isinstance(quarantined, list) or len(quarantined) > MAX_QUARANTINE:
         raise SignalError(f"signals.quarantined: 목록(최대 {MAX_QUARANTINE})이 필요합니다")
@@ -1196,11 +1463,22 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
             bad = sorted(k for k in entry if k not in FETCH_LOG_KEYS)
             if bad:
                 raise SignalError(f"fetch_log[{idx}]: 화이트리스트 밖 필드 {', '.join(bad)}")
+            log_url = entry.get("url", "")
+            if not isinstance(log_url, str) or len(log_url) > MAX_URL:
+                raise SignalError(f"fetch_log[{idx}].url: 문자열(최대 {MAX_URL})")
             if entry.get("ok") is True:
                 try:
-                    validate_public_url(entry.get("url"))
+                    validate_public_url(log_url)
                 except SignalError:
                     raise SignalError(f"fetch_log[{idx}].url: 공개 https URL 이 아닙니다") from None
+                # 로그에는 인증정보·쿼리를 남기지 않는다(redact_url 모양만 허용).
+                if urlsplit(log_url).query or log_url != redact_url(log_url):
+                    raise SignalError(f"fetch_log[{idx}].url: 인증정보·쿼리를 지운 주소만 남기세요")
+            elif log_url:
+                if urlsplit(log_url).query or log_url != redact_url(log_url):
+                    raise SignalError(f"fetch_log[{idx}].url: 인증정보·쿼리를 지운 주소만 남기세요")
+            if entry.get("ok") is not True and entry.get("ok") is not False:
+                raise SignalError(f"fetch_log[{idx}].ok: true/false 가 필요합니다")
             if not isinstance(entry.get("items", 0), int) or isinstance(entry.get("items", 0), bool):
                 raise SignalError(f"fetch_log[{idx}].items: 정수")
             if entry.get("error") is not None and (not isinstance(entry["error"], str) or len(entry["error"]) > 40):
@@ -1339,12 +1617,6 @@ def render_report(snapshot: dict, *, now: datetime | None = None, env=None) -> s
         for q in quarantined:
             counts[str(q.get("reason"))] = counts.get(str(q.get("reason")), 0) + 1
         lines.append("- 검증에서 제외(quarantine): " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-    fetch_log = snapshot.get("fetch_log") or []
-    if fetch_log:
-        lines.append("- 피드:")
-        for entry in fetch_log:
-            state = "성공" if entry.get("ok") else f"실패({entry.get('error')})"
-            lines.append(f"  · {entry.get('url') or '-'} — {state} · 항목 {entry.get('items', 0)}")
     if now is not None and signals:
         try:
             summary = validate_signals(snapshot, now=now, env=env)
@@ -1352,5 +1624,15 @@ def render_report(snapshot: dict, *, now: datetime | None = None, env=None) -> s
                 lines.append(f"  · ⚠ {warning}")
         except SignalError:
             pass
-    lines.append("- 외부 유료 호출 0회")
+    fetch_log = snapshot.get("fetch_log") or []
+    if fetch_log:
+        lines.append("- 피드:")
+        for entry in fetch_log:
+            state = "성공" if entry.get("ok") else f"실패({entry.get('error')})"
+            lines.append(f"  · {entry.get('url') or '-'} — {state} · 항목 {entry.get('items', 0)}")
+        attempts = sum(int(entry.get("attempts") or 0) for entry in fetch_log)
+        lines.append(f"- 외부 호출: 공개 피드 GET 시도 {attempts}회 · 유료 호출 0회")
+    else:
+        lines.append("- 외부 호출 0회 · 유료 호출 0회")
+    lines.append("- verified=true 는 형식·신선도 검증 통과를 뜻함 — 출처 내용의 사실 검증은 아님")
     return "\n".join(lines)
