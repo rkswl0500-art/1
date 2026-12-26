@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 def test_replay_v30_passes_offline_with_zero_external_and_paid_calls(tmp_path):
     report = replay_v30.run_replay_v30(tmp_path / "r30")
     res = report["result"]
-    assert res["ok"] is True and res["total"] >= 30
+    assert res["ok"] is True and res["total"] >= 35
     assert res["passed"] + res["skipped"] == res["total"] and res["failed"] == 0
     assert res["skipped"] == (3 if os.name == "nt" else 0)      # 0600 실측 3건 — Windows 는 skipped
     names = "\n".join(a["name"] for a in report["assertions"])
@@ -24,7 +24,7 @@ def test_replay_v30_passes_offline_with_zero_external_and_paid_calls(tmp_path):
         assert res["passed"] == res["total"] and "POSIX 0600 실측" in names
         assert report["permissions"]["posix_0600_checked"] is True
     for needle in ("on_shift — 월 21:00", "on_shift P0 우회", "night_quiet — 화 03:00", "post_shift — 화 09:30",
-                   "pre_night — 화 18:30", "시간선", "멀티턴", "--remember", "--recall", "--forget", "PII 거부",
+                   "pre_night — 화 18:30", "pre_night 일시중지", "시간선", "멀티턴", "--remember", "--recall", "--forget", "PII 거부",
                    "확인 게이트", "카드 갱신 제안은 확인용", "실행 0: 제안 저장소·잠금 외 모든 상태 파일",
                    "실제 외부 HTTP·DNS 호출 0회", "제공자(유료) 호출 시도 0회", "유료 사용 흔적 0건", "ALLOW_PAID_API=0"):
         assert needle in names, needle
@@ -32,6 +32,8 @@ def test_replay_v30_passes_offline_with_zero_external_and_paid_calls(tmp_path):
     assert report["result"]["total"] >= report["result"]["min_assertions"]
     assert report["timeline"]["monotonic"] is True and report["timeline"]["span_hours"] <= 24.0
     assert report["timeline"]["start"] < report["timeline"]["end"]
+    steps = report["timeline"]["steps"]
+    assert len(steps) == 7 and steps == sorted(steps) and len(set(steps)) == 7
     assert report["network"]["real_external_calls_blocked"] == 0
     assert report["network"]["httpx_calls_blocked"] == 0
     ext = report["external"]
@@ -113,3 +115,21 @@ def test_replay_v30_fails_when_required_assertions_are_missing(tmp_path, monkeyp
     report = replay_v30.run_replay_v30(tmp_path / "r30-req")
     assert report["result"]["ok"] is False
     assert "존재하지 않는 필수 단언" in report["result"]["missing_required"]
+
+
+def test_tree_digest_keys_are_posix_style_on_every_os(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "b.json").write_text("{}", encoding="utf8")
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "proposals.jsonl").write_text("[]", encoding="utf8")
+    dig = replay_v30._tree_digest(tmp_path, exclude={"state/proposals.jsonl", "state/proposals.jsonl.lock"})
+    assert set(dig) == {"a/b.json"}                      # Windows 에서도 / 구분자로 제외 목록과 일치
+    assert all("\\" not in key for key in dig)
+
+
+def test_replay_doc_assertion_count_matches_source():
+    """문서에 적은 단언 수와 실제 단언 수가 같아야 한다(35개)."""
+    report = replay_v30.run_replay_v30.__globals__["REQUIRED_ASSERTIONS"]
+    assert len(report) >= 18 and replay_v30.MIN_ASSERTIONS == 35
+    md = (REPO / "MIDNIGHT-DEMO.md").read_text(encoding="utf8")
+    assert "35개 단언" in md

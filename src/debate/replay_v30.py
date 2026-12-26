@@ -27,8 +27,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import (archive, assistant_router, bot_commands, memory_store, onboarding, provider, shifts, signals,
-               situational)
+from . import (archive, assistant_router, bot_commands, daily_digest, memory_store, onboarding, provider,
+               shifts, signals, situational)
 
 KST = ZoneInfo("Asia/Seoul")
 MON = datetime(2026, 12, 28, 0, 0, tzinfo=KST)                    # 월요일 00:00 KST
@@ -45,10 +45,10 @@ ENV = {"ALLOW_PAID_API": "0", "SLACK_FREE_PLAN_DATE": "2027-01-02"}
 REQUIRED_ASSERTIONS = (
     "on_shift — 월 21:00", "on_shift P0 우회", "night_quiet — 화 03:00", "post_shift — 화 09:30",
     "--chat 자연어", "멀티턴 세션", "--remember", "--recall", "PII 거부", "확인 게이트 제안",
-    "카드 갱신 제안은 확인용", "실행 0:", "pre_night — 화 18:30", "시간선",
+    "카드 갱신 제안은 확인용", "실행 0:", "pre_night — 화 18:30", "pre_night 일시중지", "시간선",
     "실제 외부 HTTP·DNS 호출 0회", "제공자(유료) 호출 시도 0회", "유료 사용 흔적 0건",
 )
-MIN_ASSERTIONS = 34
+MIN_ASSERTIONS = 35
 
 
 def _iso(dt: datetime) -> str:
@@ -119,7 +119,7 @@ def _tree_digest(root: Path, *, exclude: set[str]) -> dict[str, str]:
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        rel = str(path.relative_to(root))
+        rel = path.relative_to(root).as_posix()           # Windows \ → / 통일(제외 목록과 같은 형식)
         if rel in exclude or rel + ".lock" in exclude:
             continue
         out[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -146,7 +146,7 @@ def _replay_on_shift(rp: list[dict], root: Path) -> dict:
                   and passed_p0[0]["priority"] == "P0" and "마감 D-1" in passed_p0[0]["title"]
                   and "22,010" in passed_p0[0]["title"] and p0["deferred_count"] == 2 and p0["deferred"] == []
                   and "USD/KRW" not in json.dumps(p0, ensure_ascii=False))
-    return {"mode": res["mode"]}
+    return {"mode": res["mode"], "at": _iso(T_ON)}
 
 
 def _replay_night_quiet(rp: list[dict], root: Path) -> dict:
@@ -156,7 +156,7 @@ def _replay_night_quiet(rp: list[dict], root: Path) -> dict:
                   and res["passed"][0]["priority"] == "P0" and "마감 D-1" in res["passed"][0]["title"]
                   and res["deferred_count"] >= 2 and res["deferred"] == []
                   and "조용한 나이트" in res["headline"])
-    return {"mode": res["mode"]}
+    return {"mode": res["mode"], "at": _iso(T_QUIET)}
 
 
 def _replay_post_shift(rp: list[dict], root: Path) -> dict:
@@ -167,7 +167,7 @@ def _replay_post_shift(rp: list[dict], root: Path) -> dict:
     _report_check(rp, "post_shift — P1/P2 보류 본문 미표시(건수만) · 미리보기 표시",
                   "USD/KRW" not in res["text"] and "미리보기" in res["text"]
                   and res["delivery"] == "preview_only")
-    return {"mode": res["mode"]}
+    return {"mode": res["mode"], "at": _iso(T_POST)}
 
 
 def _replay_chat(rp: list[dict], root: Path) -> dict:
@@ -186,10 +186,11 @@ def _replay_chat(rp: list[dict], root: Path) -> dict:
     _report_check(rp, "멀티턴 세션: '그거 자세히 보여줘' → 직전 화제(카드)로 후속 답변",
                   r4["intent"] == "followup:cards" and "(이어서)" in r4["reply"] and "신한 B.Big" in r4["reply"])
     spath = root / "state" / "chat_sessions" / "demo-day.json"
-    _report_check(rp, "세션 파일 turns 2개 · last_intent=cards",
-                  len(json.loads(spath.read_text(encoding="utf8"))["turns"]) == 2)
+    saved = json.loads(spath.read_text(encoding="utf8"))
+    _report_check(rp, "세션 파일 turns 2개 · last_intent 실제값=cards",
+                  len(saved["turns"]) == 2 and saved["last_intent"] == "cards")
     _report_permission(rp, "세션 JSON(memory_store 정책과 동일 0600)", spath)
-    return {"session": str(spath)}
+    return {"session": str(spath), "at": _iso(T_CHAT)}
 
 
 def _replay_memory(rp: list[dict], root: Path) -> dict:
@@ -222,7 +223,7 @@ def _replay_memory(rp: list[dict], root: Path) -> dict:
     _report_check(rp, "--forget: 나이트 메모 삭제 · 원문 미출력 · 남은 기억에 그 메모 없음",
                   gone["ok"] and "note" not in gone["removed"]
                   and not any("20시 출근" in x["note"] for x in store.active(now=t)))
-    return {"memory_id": mem_id}
+    return {"memory_id": mem_id, "at": _iso(T_MEM)}
 
 
 def _replay_proposal(rp: list[dict], root: Path) -> dict:
@@ -256,7 +257,7 @@ def _replay_proposal(rp: list[dict], root: Path) -> dict:
     _report_check(rp, "제안 저장소 state/proposals.jsonl — 3건 모두 pending_approval · executed=false",
                   len(props) == 3 and all(x["status"] == "pending_approval" and x["executed"] is False for x in props))
     _report_permission(rp, "제안 저장소 state/proposals.jsonl", props_path)
-    return {"proposals": len(props)}
+    return {"proposals": len(props), "at": _iso(T_PROP)}
 
 
 def _replay_pre_night(rp: list[dict], root: Path) -> dict:
@@ -270,7 +271,20 @@ def _replay_pre_night(rp: list[dict], root: Path) -> dict:
                   and any(i["priority"] == "P1" and i["kind"] == "shift" for i in res["passed"])
                   and any(i["priority"] == "P2" and i["kind"] == "signals" for i in res["deferred"])
                   and "--chat" in text and "외부 호출 0회" in text and res["external_calls"] == 0)
-    return {"mode": res["mode"]}
+    # 독립 확인 — 출근 전(pre_night)에 일시중지 기억이 살아 있으면 P0 만 통과
+    ctx = bot_commands.load_context(root, ENV, now=T_PRE)
+    plan = shifts.plan(ctx.get("calendar_rows"), T_PRE)
+    cards_summary = daily_digest.card_summary(ctx["cards"], T_PRE)
+    snooze = {"id": "mem-aaaaaaaa", "tag": "shift", "note": "알림 일시중지 60분",
+              "expires_at": _iso(T_PRE + timedelta(minutes=30))}
+    snz = situational.build(T_PRE, plan=plan, cards_summary=cards_summary, signal_line="USD/KRW 1462.5",
+                            memory_items=[snooze])
+    _report_check(rp, "pre_night 일시중지 활성 — 출근 전이라도 P0 만 통과 · P1 출근·P2 시그널 보류 · 헤드라인 일시중지",
+                  snz["snooze"] is not None and len(snz["passed"]) == 1
+                  and snz["passed"][0]["priority"] == "P0"
+                  and snz["deferred_count"] >= 2 and snz["deferred"] == []
+                  and "일시중지" in snz["headline"])
+    return {"mode": res["mode"], "at": _iso(T_PRE)}
 
 
 def _replay_offline(rp: list[dict], work: Path, net: dict) -> dict:
@@ -354,20 +368,29 @@ def run_replay_v30(out_dir: Path | str | None = None) -> dict:
         work.mkdir(parents=True, exist_ok=True)
         root = _make_world(work)
         rp: list[dict] = []
-        # 연속 시간선 — 시각은 단조 증가하고 범위는 24시간 이내(21.5시간)
-        timeline = [T_ON, T_QUIET, T_POST, T_CHAT, T_MEM, T_PROP, T_PRE]
-        monotonic = all(a < b for a, b in zip(timeline, timeline[1:]))
-        span_h = (timeline[-1] - timeline[0]).total_seconds() / 3600
-        _report_check(rp, "시간선 — 연속 24시간 이내(월 21:00 → 화 18:30, 21.5시간) · 단계 시각 단조 증가",
-                      monotonic and span_h <= 24.0, f"span_h={span_h:.1f}")
+        # 각 단계가 실제로 실행한 기준 시각을 기록 — 미리 적은 목록이 아니라 실행 순서대로 모은 시각으로 단조 증가를 확인한다
+        step_outputs: list[dict] = []
         on_info = _replay_on_shift(rp, root)
+        step_outputs.append(on_info)
         quiet_info = _replay_night_quiet(rp, root)
+        step_outputs.append(quiet_info)
         post_info = _replay_post_shift(rp, root)
+        step_outputs.append(post_info)
         chat_info = _replay_chat(rp, root)
-        memory_info = _replay_memory(rp, root)
+        step_outputs.append(chat_info)
+        memory_info = _replay_memory(rp, root)          # 내부 TTL 경계 검사(메모 기준 +30/61분)는 독립 검증 — 시간선에는 단계 시각만 넣는다
+        step_outputs.append(memory_info)
         proposal_info = _replay_proposal(rp, root)
+        step_outputs.append(proposal_info)
         pre_info = _replay_pre_night(rp, root)
+        step_outputs.append(pre_info)
         offline = _replay_offline(rp, work, net)
+        actual_times = [datetime.fromisoformat(s["at"]) for s in step_outputs]
+        monotonic = all(a < b for a, b in zip(actual_times, actual_times[1:]))
+        span_h = (actual_times[-1] - actual_times[0]).total_seconds() / 3600
+        _report_check(rp, "시간선 — 실제 실행 단계 시각이 단조 증가 · 연속 24시간 이내(월 21:00 → 화 18:30)",
+                      monotonic and span_h <= 24.0,
+                      f"span_h={span_h:.1f} steps={[s['at'][11:16] for s in step_outputs]}")
         passed = sum(1 for a in rp if a["ok"] and not a.get("skipped"))
         skipped = sum(1 for a in rp if a.get("skipped"))
         failed = len(rp) - passed - skipped
@@ -380,8 +403,9 @@ def run_replay_v30(out_dir: Path | str | None = None) -> dict:
             "version": "30", "generated_at": T_ON.isoformat(), "replay_at": datetime.now().isoformat(),
             "result": {"ok": ok, "passed": passed, "failed": failed, "skipped": skipped, "total": len(rp),
                        "min_assertions": MIN_ASSERTIONS, "missing_required": missing_required},
-            "timeline": {"start": _iso(T_ON), "end": _iso(T_PRE), "span_hours": round(span_h, 2),
-                         "monotonic": monotonic},
+            "timeline": {"start": step_outputs[0]["at"], "end": step_outputs[-1]["at"],
+                         "steps": [s["at"] for s in step_outputs],
+                         "span_hours": round(span_h, 2), "monotonic": monotonic},
             "permissions": {"posix_0600_checked": not windows, "skipped": skipped,
                             "note": ("Windows — NTFS ACL 별도 확인 필요(자동 PASS 아님)" if windows
                                      else "POSIX — stat.S_IMODE 로 0600 실측")},
