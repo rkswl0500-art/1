@@ -630,6 +630,12 @@ def answer(text: str, ctx: dict) -> dict:
     """명령 하나에 답한다(파일 쓰기·네트워크 없음). 결과 dict: ok · command · reply · warnings."""
     command = normalize_command(text)
     if command is None:
+        # v28 — 정해진 명령이 아닌 자연어 문장은 결정적 한국어 라우터로 한 번 넘긴다(읽기 전용)
+        from . import assistant_router
+
+        fallback = assistant_router.route_fallback(text, ctx)
+        if fallback is not None:
+            return fallback
         return {"ok": False, "command": None, "reply": HELP_TEXT, "warnings": ["알 수 없는 명령 — 도움말을 보여 드려요"]}
     if command == "도움말":
         return {"ok": True, "command": command, "reply": HELP_TEXT, "warnings": []}

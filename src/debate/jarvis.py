@@ -2064,6 +2064,17 @@ def replay_v22_cli(args):
         raise SystemExit(1)
 
 
+def chat_cli(args):
+    """v28 자연어 한국어 라우터 — --chat "<질문>" [--chat-session ID] (로컬 · 외부 호출 0)."""
+    from . import assistant_router
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    code = assistant_router.cli(args, root=Path.cwd(), env=dict(os.environ))
+    if code:
+        raise SystemExit(code)
+
+
 def memory_cli(args):
     """v27 개인 기억 저장소 — --remember / --recall / --forget / --context-summary (로컬 · 외부 호출 0)."""
     from . import memory_store
@@ -2701,7 +2712,7 @@ def digest_cli(args):
     print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 외부 호출 0회")
 
 
-#: v27 — 기억 명령과 동시에 지정하면 안 되는 다른 작업 플래그(attr, flag)
+#: v28 — 기억·대화 명령과 동시에 지정하면 안 되는 다른 작업 플래그(attr, flag)
 _OTHER_ACTION_FLAGS = (
     ("pii_scan", "--pii-scan"), ("write_env_template", "--write-env-template"),
     ("init_env_check", "--init-env-check"), ("update_card", "--update-card"), ("update_budget", "--update-budget"),
@@ -2721,7 +2732,7 @@ _OTHER_ACTION_FLAGS = (
 
 
 def _other_action_flags(args) -> list[str]:
-    """v27 — 기억 명령과 함께 쓰면 안 되는 다른 작업 플래그 이름만 돌려준다."""
+    """v28 — --chat/기억 명령과 함께 쓰면 안 되는 다른 작업 플래그 이름만 돌려준다."""
     out: list[str] = []
     for attr, flag in _OTHER_ACTION_FLAGS:
         val = getattr(args, attr, None)
@@ -2788,6 +2799,12 @@ def main():
     parser.add_argument("--memory-path", default=None, metavar="PATH", help="기억 저장소 경로(기본 state/memory.jsonl)")
     parser.add_argument("--memory-source", default=None, metavar="NAME", help="--remember 출처 표기(영문·숫자·_.- 1~40자 · 기본 cli)")
     parser.add_argument("--memory-json", action="store_true", help="기억 명령 결과를 JSON 으로 출력")
+    parser.add_argument("--chat", default=None, metavar="TEXT",
+                        help="v28 자연어 한국어 질문(결정적 라우터 · 확인 필요 제안 · 외부 호출 0)")
+    parser.add_argument("--chat-session", default=None, metavar="ID",
+                        help="--chat 대화 문맥 저장(state/chat_sessions/<ID>.json · 0600)")
+    parser.add_argument("--chat-now", default=None, metavar="ISO", help="--chat 기준 시각")
+    parser.add_argument("--chat-json", action="store_true", help="--chat 결과를 JSON 으로 출력")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -2948,23 +2965,36 @@ def main():
     parser.add_argument("--pipeline-export", action="store_true",
                         help="--pipeline-dry-run 첫 단계로 gog --readonly 캘린더 export 실행(읽기 전용)")
     args = parser.parse_args()
-    # v27 — 기억 명령의 모든 검증을 다른 어떤 작업보다 **먼저** 끝낸다(다른 명령으로 진입 금지).
+    # v27/v28 — 기억·대화 명령의 모든 검증을 다른 어떤 작업보다 **먼저** 끝낸다(다른 명령으로 진입 금지).
     _mem_main = [args.remember is not None, args.recall is not None, args.forget is not None,
                  bool(args.context_summary)]
     _mem_aux = any((args.tag is not None, args.ttl_hours is not None, args.memory_now is not None,
                     args.memory_path is not None, args.memory_source is not None, args.memory_json))
+    _chat_cmd = args.chat is not None
+    _chat_aux = any((args.chat_session is not None, args.chat_now is not None, args.chat_json))
+    if _chat_cmd and (sum(_mem_main) or _mem_aux):
+        print("--chat 은 기억 명령(--remember/--recall/--forget/--context-summary)과 함께 쓸 수 없습니다")
+        raise SystemExit(2)
+    if _chat_aux and not _chat_cmd:
+        print("--chat-session/--chat-now/--chat-json 은 --chat 과 함께만 쓰세요")
+        raise SystemExit(2)
     if sum(_mem_main) > 1:
         print("기억 명령은 한 번에 하나만: --remember | --recall | --forget | --context-summary")
         raise SystemExit(2)
-    if sum(_mem_main) == 0 and _mem_aux:
+    if sum(_mem_main) == 0 and _mem_aux and not _chat_cmd:
         print("보조 기억 인자(--tag/--ttl-hours/--memory-now/--memory-path/--memory-source/--memory-json)는 "
               "--remember/--recall/--forget/--context-summary 와 함께만 쓰세요")
         raise SystemExit(2)
-    if sum(_mem_main) == 1:
+    if _chat_cmd or sum(_mem_main) == 1:
         _conflicts = _other_action_flags(args)
         if _conflicts:
-            print(f"기억 명령 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
+            _who = "--chat" if _chat_cmd else "기억 명령"
+            print(f"{_who} 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
             raise SystemExit(2)
+    if _chat_cmd:
+        chat_cli(args)
+        return
+    if sum(_mem_main) == 1:
         memory_cli(args)
         return
     if args.pii_scan is not None:
