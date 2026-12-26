@@ -454,7 +454,7 @@ def test_weekly_conflict_titles_anonymized_by_default_shown_only_when_enabled():
     now = SUNDAY
     rows = [
         _row("데이", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 12),
-        _row("수민이 생일 연세리더스치과 예약", datetime(2026, 12, 29, 10, 0, tzinfo=KST), 1, rid="ev1"),
+        _row("생일 선물 수령 예약", datetime(2026, 12, 29, 10, 0, tzinfo=KST), 1, rid="ev1"),
     ]
     cover = (now - timedelta(days=7), now + timedelta(hours=168))
     weekly = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=None, budget=None,
@@ -464,11 +464,11 @@ def test_weekly_conflict_titles_anonymized_by_default_shown_only_when_enabled():
     slack = json.dumps(weekly_brief.render_slack_blocks(weekly), ensure_ascii=False)
     assert "⚠ 근무 충돌: 12/29 10:00~12/29 11:00 일정 (데이 근무와 겹침)" in text
     for out in (text, md, slack):
-        assert "수민이" not in out and "연세리더스" not in out
+        assert "생일 선물" not in out and "수령 예약" not in out
     shown = weekly_brief.build_weekly(now, calendar_rows=rows, cards_snapshot=None, budget=None,
                                       usage_rows=[], coverage=cover, show_titles=True)
     shown_text = "\n".join(line for sec in shown["sections"] for line in sec["lines"])
-    assert "수민이 생일 연세리더스치과 예약" in shown_text          # 명시적 설정에서만 원문
+    assert "생일 선물 수령 예약" in shown_text          # 명시적 설정에서만 원문
 
 
 async def test_stale_calendar_jobs_are_dropped_before_send(tmp_path):
