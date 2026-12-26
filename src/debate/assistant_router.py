@@ -496,9 +496,11 @@ def _card_fresh(card: dict, snap: dict, now: datetime) -> bool:
 
 _CARD_GENERIC_TOKENS = {"카드", "실적", "갱신", "갱신해", "갱신해줘", "업데이트", "업데이트해", "최신화", "최신화해",
                          "반영", "반영해", "바꿔", "바꿔줘", "넣어", "넣어줘", "해줘", "해", "줘", "원", "목표", "목표액",
-                         "사용", "사용액", "한도", "금액", "좀", "으로", "로", "를", "을", "은", "는", "이", "가"}
-_NEGATIVE_AMOUNT_RE = re.compile(r"(?:^|[\s(])[-−]\s*\d[\d,]{2,}")
+                         "사용", "사용액", "한도", "금액", "좀", "으로", "로", "를", "을", "은", "는", "이", "가",
+                         "총", "지금까지", "까지"}
+_NEGATIVE_AMOUNT_RE = re.compile(r"(?<!\d)[-−]\s*\d[\d,]{2,}")
 _DELTA_RE = re.compile(r"(추가|증액|증가|더\s*썼|더\s*쓴|더\s*쓰|늘렸|늘어)")
+_NON_WON_UNIT_RE = re.compile(r"\d[\d,]*\s*(?:만원|천원|만|천|k|K)(?![A-Za-z0-9가-힣])")
 
 
 def _name_tokens(name: str, brand_words) -> set[str]:
@@ -519,22 +521,27 @@ def _text_qualifiers(text: str, brand_words) -> set[str]:
     return {x.casefold() for x in toks if x.casefold() not in _CARD_GENERIC_TOKENS}
 
 
+def _alias_exact_in(name: str, text: str) -> bool:
+    """별칭이 문장에 **토큰 경계 그대로** 들어 있는지 — '신한카드 A' 가 '신한카드 ABC' 에 안 걸리게."""
+    pat = r"(?<![0-9A-Za-z가-힣])" + re.escape(str(name).casefold()) + r"(?![0-9A-Za-z가-힣])"
+    return re.search(pat, text.casefold()) is not None
+
+
 def _pick_card(cards: list[dict], text: str) -> tuple[dict | None, str, list[str]]:
-    """요청 문장에서 카드를 정확히 고른다 — 불일치·모호하면 (None, 이유, 후보/요청 이름들) · fail-closed."""
+    """요청 문장에서 카드를 **정확히** 고른다 — 부분 일치 금지, 모호하면 (None, 이유, 후보/요청 이름들)."""
     named = [w for w in _CARD_WORDS if w in text]
-    low = text.casefold()
     if named:
         cands = [c for c in cards if any(w in str(c["name"]) for w in named)]
         if not cands:
             return None, "not_found", named
-        qualifiers = _text_qualifiers(text, named)
-        qualifiers = {q for q in qualifiers if q not in _CARD_GENERIC_TOKENS}
-        full = [c for c in cands if str(c["name"]).casefold() in low]
+        full = [c for c in cands if _alias_exact_in(str(c["name"]), text)]
         if len(full) == 1:
             return full[0], "ok", named
+        qualifiers = _text_qualifiers(text, named)
         if qualifiers:
-            # 요청에 브랜드 외 꾸밈(B·B.Big 등)이 있으면 그 토큰이 이름에 있는 카드만 고른다
-            hits = [c for c in cands if any(q in tok for tok in _name_tokens(str(c["name"]), named) for q in qualifiers)]
+            # 브랜드 외 꾸밈 토큰은 카드 이름 토큰과 **정확히 같을 때만** 일치(부분 일치 금지)
+            hits = [c for c in cands if qualifiers <= _name_tokens(str(c["name"]), named)
+                    or (_name_tokens(str(c["name"]), named) & qualifiers)]
             if len(hits) == 1:
                 return hits[0], "ok", named
             if not hits:
@@ -549,22 +556,27 @@ def _pick_card(cards: list[dict], text: str) -> tuple[dict | None, str, list[str
 
 
 def _parse_amounts(text: str) -> tuple[int | None, int | None, bool, str | None]:
-    """사용액·목표액 — 라벨(사용/쓴/spent · 목표/한도/target) 우선, 라벨 없는 숫자만 순서대로 해석.
+    """사용액·목표액 — 라벨(사용/쓴/spent · 목표/한도/target) 우선, 라벨 없는 숫자는 **정확히 한 개**일 때만 사용액.
 
-    반환: (spent, target, positional, error) — 애매하면 error 를 돌려주고 금액은 쓰지 않는다(fail-closed).
+    허용된 금액 문법만 받는다: 원 단위 정수(쉼표 허용). 그 밖(음수·만원·증분·남는 숫자·충돌)은 error 로 보류(fail-closed).
+    반환: (spent, target, positional, error).
     """
     if _NEGATIVE_AMOUNT_RE.search(text):
         return None, None, False, "음수 금액은 해석하지 않아요"
+    if _NON_WON_UNIT_RE.search(text):
+        return None, None, False, "만원·천원 같은 단위는 해석하지 않아요 — 원 단위 숫자로 말해 주세요"
     if _DELTA_RE.search(text):
         return None, None, False, "'추가 반영' 같은 증분 금액은 지원하지 않아요 — 총 사용액을 알려 주세요"
     spent = target = None
     spent_values: list[int] = []
     target_values: list[int] = []
     spans: list[tuple[int, int]] = []
-    for m in re.finditer(r"(?:사용(?:액)?|쓴|썼|쓰고|spent)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
+    for m in re.finditer(r"(?:사용(?:액)?|쓴|썼|쓰고|spent)\s*[:=]?\s*([0-9][0-9,]{2,})\s*(원)?(?![0-9A-Za-z가-힣,])",
+                         text, re.I):
         spent_values.append(int(m.group(1).replace(",", "")))
         spans.append(m.span())
-    for m in re.finditer(r"(?:목표(?:액)?|한도|target)\s*[:=]?\s*([0-9][0-9,]{2,})", text, re.I):
+    for m in re.finditer(r"(?:목표(?:액)?|한도|target)\s*[:=]?\s*([0-9][0-9,]{2,})\s*(원)?(?![0-9A-Za-z가-힣,])",
+                         text, re.I):
         target_values.append(int(m.group(1).replace(",", "")))
         spans.append(m.span())
     if len(set(spent_values)) > 1 or len(set(target_values)) > 1:
@@ -574,23 +586,33 @@ def _parse_amounts(text: str) -> tuple[int | None, int | None, bool, str | None]
     if target_values:
         target = target_values[0]
     unlabeled: list[int] = []
-    for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})(?!\d)", text):
+    for m in re.finditer(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})\s*(원)?(?!\d)", text):
         if any(a <= m.start() < b for a, b in spans):
             continue
         val = int(m.group(1).replace(",", ""))
-        if val >= 1000:
-            unlabeled.append(val)
-    if len(unlabeled) > 2:
-        return None, None, False, "숫자가 너무 많아 사용액·목표액을 구분하지 못했어요"
-    if len(unlabeled) == 2 and unlabeled[0] == unlabeled[1]:
-        return None, None, False, "같은 숫자가 두 번 나왔어요"
+        unlabeled.append(val)
     positional = False
-    if spent is None and unlabeled:
-        spent = unlabeled.pop(0)
-        positional = True
-    if target is None and unlabeled:
-        target = unlabeled.pop(0)
-        positional = True
+    if spent is None and target is None:
+        if len(unlabeled) == 1:
+            spent, positional = unlabeled[0], True
+        elif len(unlabeled) == 2:
+            if unlabeled[0] == unlabeled[1]:
+                return None, None, False, "같은 숫자가 두 번 나왔어요"
+            spent, target, positional = unlabeled[0], unlabeled[1], True
+        elif len(unlabeled) > 2:
+            return None, None, False, "숫자가 너무 많아 사용액·목표액을 구분하지 못했어요"
+    elif spent is None:
+        if len(unlabeled) == 1:
+            spent, positional = unlabeled[0], True
+        elif unlabeled:
+            return None, None, False, "라벨 없는 숫자가 남아 사용액을 확정하지 못했어요"
+    elif target is None:
+        if len(unlabeled) == 1:
+            target, positional = unlabeled[0], True
+        elif unlabeled:
+            return None, None, False, "라벨 없는 숫자가 남아 목표액을 확정하지 못했어요"
+    elif unlabeled:
+        return None, None, False, "해석하지 못한 숫자가 더 있어 보류했어요"
     if spent is not None and target is not None and spent == target:
         return None, None, False, "사용액과 목표액이 같아 해석을 보류했어요"
     return spent, target, positional, None
@@ -603,14 +625,14 @@ def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: 
     if card is None:
         if status == "not_found":
             title = f"카드 실적 갱신 — {'/'.join(detail)} 카드를 스냅샷에서 찾지 못함"
-            impact = "스냅샷에 그 이름의 카드가 없어 다른 카드로 대신 제안하지 않았어요. 카드 이름을 확인하거나 스냅샷을 먼저 갱신해 주세요(외부 전송 0)."
+            impact = "스냅샷에 정확히 맞는 카드가 없어 다른 카드로 대신 제안하지 않았어요. 카드 이름을 확인하거나 스냅샷을 먼저 갱신해 주세요(외부 전송 0)."
         elif status == "empty":
             title = "카드 실적 갱신 — 카드 스냅샷이 없어 카드를 알 수 없음"
             impact = "카드 스냅샷에 카드가 없어 어느 카드인지 제안하지 않았어요(외부 전송 0)."
         else:
             names = ", ".join(detail) if detail else "여러 장"
             title = "카드 실적 갱신 — 어느 카드인지 알려 주세요"
-            impact = f"후보: {names}. 카드 이름을 함께 말해 주세요 — 모호하면 다른 카드로 대신 제안하지 않아요(외부 전송 0)."
+            impact = f"후보: {names}. 카드 이름을 정확히 함께 말해 주세요 — 모호하면 다른 카드로 대신 제안하지 않아요(외부 전송 0)."
         return make_proposal(root, action="card_update", title=title, impact=impact, argv=None, now=now,
                              env=ctx.get("env"), source="chat", extra={"missing_inputs": ["card_alias"]},
                              persist=persist, dry_run=dry_run)
@@ -626,32 +648,37 @@ def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: 
             argv=None, now=now, env=ctx.get("env"), source="chat",
             extra={"missing_inputs": ["spent", "target"]}, persist=persist, dry_run=dry_run)
     missing: list[str] = []
-    argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias]
-    if spent is not None:
-        argv += ["--spent", str(int(spent))]
-    else:
+    if not fresh:
+        missing.append("fresh_observation")
+    if spent is None:
         missing.append("spent")
     if target is None and fresh and card.get("target") is not None:
         target = card.get("target")
-    if target is not None:
-        argv += ["--target", str(int(target))]
-    else:
+    if target is None:
         missing.append("target")
-    if fresh:
-        for key, flag in (("rate", "--rate"), ("cap", "--cap"), ("deadline", "--deadline")):
-            if card.get(key) is not None:
-                argv += [flag, str(card[key])]
-    impact_parts = ["로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."]
-    if not fresh:
-        impact_parts.append("이 카드의 관측이 오래됐거나(또는 없어) 목표·비율·마감은 자동으로 채우지 않았어요 — 금액을 직접 말해 주세요.")
-    if positional and spent is not None and target is not None:
-        impact_parts.append("라벨 없는 숫자 2개는 순서대로 사용액·목표액으로 해석했어요 — 다르면 '목표 300000원 사용 260000원'처럼 말해 주세요.")
     if missing:
-        impact_parts.append("빠진 값: 실제 사용액" + ("·목표액" if "target" in missing else "")
-                            + ". 예: \"신한카드 실적 갱신해 260000원\"")
-    extra = {"missing_inputs": missing} if missing else None
+        reasons = []
+        if not fresh:
+            reasons.append("이 카드의 관측이 오래됐거나 없어서(신선도 확인 불가) 지금은 갱신 명령을 만들지 않았어요 — "
+                           "먼저 새 관측값으로 스냅샷을 채운 뒤 다시 제안할게요")
+        if "spent" in missing:
+            reasons.append("실제 사용액이 빠졌어요(예: \"신한카드 실적 갱신해 260000원\")")
+        if "target" in missing:
+            reasons.append("목표액도 필요해요(예: \"목표 300000원 사용 260000원\")")
+        impact = " ".join(reasons) + " (외부 전송 0 · 유료 0)."
+        return make_proposal(root, action="card_update", title=f"{alias} 실적 갱신 — 확인 필요",
+                             impact=impact, argv=None, now=now, env=ctx.get("env"), source="chat",
+                             extra={"missing_inputs": missing}, persist=persist, dry_run=dry_run)
+    argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias,
+            "--spent", str(int(spent)), "--target", str(int(target))]
+    for key, flag in (("rate", "--rate"), ("cap", "--cap"), ("deadline", "--deadline")):
+        if card.get(key) is not None:
+            argv += [flag, str(card[key])]
+    impact_parts = ["로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."]
+    if positional and spent is not None and target is not None and "목표" not in text and "사용" not in text:
+        impact_parts.append("라벨 없는 숫자 2개는 순서대로 사용액·목표액으로 해석했어요 — 다르면 '목표 300000원 사용 260000원'처럼 말해 주세요.")
     return make_proposal(root, action="card_update", title=f"{alias} 실적 갱신", impact=" ".join(impact_parts),
-                         argv=argv, now=now, env=ctx.get("env"), source="chat", extra=extra,
+                         argv=argv, now=now, env=ctx.get("env"), source="chat",
                          persist=persist, dry_run=dry_run)
 
 

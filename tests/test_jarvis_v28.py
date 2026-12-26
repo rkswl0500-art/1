@@ -172,12 +172,12 @@ def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
     r = router.chat("신한카드 실적 갱신해", root=root, env=env, now=NOW)
     p = r["proposal"]
     assert p["action"] == "card_update" and p["executed"] is False and "spent" in p["missing_inputs"]
-    assert "--spent" not in p["argv"] and "247990" not in p["command"]
-    assert "--target 270000" in p["command"]
-    assert "--card-alias '신한 B.Big'" in p["command"]
+    assert p["argv"] is None and p["command"] is None and "247990" not in (p["command"] or "")
+    assert "사용액이 빠졌어요" in p["impact"]
     r = router.chat("신한카드 실적 갱신해 260000원", root=root, env=env, now=NOW)
     p = r["proposal"]
     assert p.get("missing_inputs") in (None, []) and "--spent" in p["argv"] and "260000" in p["argv"]
+    assert "--target 270000" in p["command"] and "--card-alias '신한 B.Big'" in p["command"]
     # 요청한 카드(롯데)가 없으면 다른 카드로 대신 제안하지 않는다
     r = router.chat("롯데카드 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
@@ -212,11 +212,11 @@ def test_card_proposal_with_stale_snapshot_does_not_fill_amounts(tmp_path):
     root = make_root(tmp_path, cards=_cards(as_of=NOW - timedelta(hours=49)))   # 48시간 초과
     r = router.chat("신한카드 실적 갱신해 260000원", root=root, env={"ALLOW_PAID_API": "0"}, now=NOW)
     p = r["proposal"]
-    assert p["action"] == "card_update"
-    assert "--spent" in p["argv"] and "--target" not in p["argv"]
-    assert "target" in p["missing_inputs"] and "오래됐거나" in p["impact"]
-    assert "--dry-run" not in p["argv"]
-    assert "--rate" not in p["argv"] and "--deadline" not in p["argv"]
+    assert p["action"] == "card_update" and p["argv"] is None and p["command"] is None
+    assert "fresh_observation" in p["missing_inputs"] and "target" in p["missing_inputs"]
+    assert "오래됐거나" in p["impact"]
+    assert "spent" not in p["missing_inputs"]                       # 사용액 260000 은 읽혔다
+    assert "--rate" not in (p["command"] or "") and "--deadline" not in (p["command"] or "")
 
 
 def test_multi_turn_session_context_and_file_mode(tmp_path):
@@ -406,11 +406,11 @@ def test_card_observed_at_freshness_is_per_item(tmp_path):
     env = {"ALLOW_PAID_API": "0"}
     r = router.chat("신한카드 B 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
-    assert "--target" not in p["argv"] and "target" in p["missing_inputs"]
-    assert "오래됐거나" in p["impact"]
+    assert p["argv"] is None and "fresh_observation" in p["missing_inputs"]
+    assert "오래됐거나" in p["impact"] and "260000" not in (p["command"] or "")
     r = router.chat("신한카드 A 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
+    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
     assert p["argv"][p["argv"].index("--target") + 1] == "300000"      # A 는 신선 → 목표 자동
 
 
@@ -487,6 +487,17 @@ def test_card_mismatch_negative_delta_duplicate_amounts_fail_closed(tmp_path):
         assert r["proposal"]["argv"] is None, text
     r = router.chat("신한카드 A 실적 갱신해 목표 300000원 사용 300000원", root=root, env=env, now=NOW)
     assert r["proposal"]["argv"] is None and "같아" in r["proposal"]["impact"]
+    # 사용=-260000원 (등호 뒤 음수) · 만원 단위 · 라벨 옆에 남는 숫자
+    r = router.chat("신한카드 A 실적 갱신해 사용=-260000원", root=root, env=env, now=NOW)
+    assert r["proposal"]["argv"] is None and "음수" in r["proposal"]["impact"]
+    r = router.chat("신한카드 A 실적 갱신해 사용 260000만원", root=root, env=env, now=NOW)
+    assert r["proposal"]["argv"] is None and "단위" in r["proposal"]["impact"]
+    r = router.chat("신한카드 A 실적 갱신해 목표 300000원 사용 260000원 100000", root=root, env=env, now=NOW)
+    assert r["proposal"]["argv"] is None and r["proposal"]["command"] is None
+    # 카드 별칭 부분 일치 금지 — ABC 는 A 가 아니다
+    r = router.chat("신한카드 ABC 실적 갱신해 260000", root=root, env=env, now=NOW)
+    assert r["proposal"]["argv"] is None and r["proposal"]["missing_inputs"] == ["card_alias"]
+    assert "찾지 못함" in r["proposal"]["title"]
 
 
 def test_sensitive_full_input_is_blocked_before_memory_search_and_proposal(tmp_path):
