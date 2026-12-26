@@ -481,6 +481,14 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **CLI** — `--refresh-before-brief [--signals-registry PATH] [--signals-fixture-dir DIR] [--signals-out DIR] [--signals-now ISO]` (실패해도 종료 코드 0 · 솔직한 요약).
 - **`tests/test_jarvis_v23.py` (42건)** — 스프레드 기록·기준 초과 경고·임계치 env·변조 거부·같은 시각 모순 유지 · 레지스트리 검증 20종 · 템플릿 4종 · 픽스처 모드 · ETag/304 캐시·오래된 304 · 리다이렉트 가드 · 429 백오프·타임아웃·회로 차단기 · refresh 훅(성공/실패/오래됨/미수집/CLI) · 데몬 기본 OFF·고장 레지스트리에도 틱 생존.
 
+- **v23 리뷰 보강 (아스트라 5건)** —
+  ① **실전 기본 fetcher 생성 경로 수정**: `SIGNALS_BREAKER_PATH` 처리에서 `Path(...).strip()` 이 `AttributeError` 를 내던 문제(문자열을 먼저 strip 한 뒤 `Path(...)`) 수정, fetcher 미주입 경로 테스트 추가.
+  ② **드라이런·픽스처 분리**: `--refresh-before-brief --dry-run|--signals-dry-run` 은 실네트워크·저장 0(픽스처만 수집, `signals.json`·캐시 불변). 픽스처 모드는 `--signals-out` 이 없으면 운영 `state/snapshots/signals.json` 에 쓰지 않는다(임시 폴더에서만 검증).
+  ③ **캐시 PII·재사용**: 캐시에는 개인정보 검사(`pii_guard.scan_text`)를 통과한 항목만 저장. 어댑터 **설정 지문**(`adapter_fingerprint` — 템플릿·URL·통화쌍·필드·단위·기본값)을 캐시에 저장하고 URL·지문이 모두 같을 때만 ETag/Last-Modified·304 캐시를 재사용. 지문 없는 옛 캐시는 무시.
+  ④ **부분 갱신 보존**: 일부 출처만 실패하면 실패한 출처의 **기존 검증·신선 레코드**를 새 스냅샷에 유지하고 "부분 갱신 — 실패한 출처 N곳은 기존 신선 데이터 M건 유지" 안내.
+  ⑤ **스프레드는 신선한 출처만**: 출처별 최신 관측 중 신선도 기준 이내 값만 min/max/spread_pct 비교에 쓰고, 오래된 출처는 `spread.stale_sources` 로 따로 표시(경고·한 줄 요약에 "오래된 출처 N곳 제외"). 신선한 출처가 1곳이면 차이 0으로 기록·검증.
+  `tests/test_jarvis_v23.py` 49건.
+
 ## v24 — 다채널 `--archive-all` 자동화 & 무료 전환 점검 요약 연동
 
 - **배경** — `--archive` 는 `SLACK_CHANNEL` 한 곳만 갱신해서, 대상 채널 5곳(`SLACK_TARGET_CHANNELS`) 중 나머지 4곳은 `--free-plan-prep` 의 24시간 신선도 문턱에서 걸렸다.

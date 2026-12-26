@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -34,7 +35,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from . import archive, signals
+from . import archive, pii_guard, signals
 from .watchers.calendar import KST
 
 REGISTRY_SCHEMA = 1
@@ -367,6 +368,35 @@ def _empty_cache() -> dict:
     return {"schema": CACHE_SCHEMA, "adapters": {}}
 
 
+def adapter_fingerprint(adapter: dict) -> str:
+    """어댑터 설정 지문 — 같은 URL 이라도 통화쌍·필드·템플릿이 바뀌면 캐시를 재사용하지 않는다."""
+    relevant = {k: v for k, v in adapter.items() if k not in ("domains", "host")}
+    blob = json.dumps(relevant, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf8")).hexdigest()[:16]
+
+
+def _clean_cache_items(items, denylist=()) -> list:
+    """캐시에 넣을 항목 정제 — 개인정보(PII) 검사에서 걸리는 항목은 **저장하지 않는다**.
+
+    항목 전체(중첩 문자열 포함)를 직렬화해 `pii_guard.scan_text` 로 검사한다. 숫자·형식 검증은 다시 할 때
+    signals 정규화가 하므로 여기서는 개인정보가 캐시 파일에 남지 않게 하는 것만 맡는다.
+    """
+    out: list = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            blob = json.dumps(item, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            continue
+        if pii_guard.scan_text(blob, denylist=denylist, source="signal-cache"):
+            continue
+        out.append(item)
+        if len(out) >= CACHE_MAX_ITEMS:
+            break
+    return out
+
+
 def load_cache(out_dir: Path | str) -> dict:
     """signals-cache.json 읽기 — 없거나 깨졌거나 모양이 다르면 빈 캐시(절대 실패하지 않는다)."""
     path = Path(out_dir) / CACHE_NAME
@@ -387,6 +417,9 @@ def load_cache(out_dir: Path | str) -> dict:
             signals.validate_public_url(url)
         except signals.SignalError:
             continue
+        fingerprint = entry.get("fingerprint")
+        if not isinstance(fingerprint, str) or not 8 <= len(fingerprint) <= 64:
+            continue                                    # 지문 없는 옛 캐시는 재사용하지 않는다
         etag = entry.get("etag") if isinstance(entry.get("etag"), str) and len(entry["etag"]) <= 512 else None
         last_mod = (entry.get("last_modified") if isinstance(entry.get("last_modified"), str)
                     and len(entry["last_modified"]) <= 128 else None)
@@ -394,7 +427,7 @@ def load_cache(out_dir: Path | str) -> dict:
         if items is None or len(items) > CACHE_MAX_ITEMS:
             continue
         out["adapters"][adapter_id] = {
-            "url": url, "etag": etag, "last_modified": last_mod,
+            "url": url, "fingerprint": fingerprint, "etag": etag, "last_modified": last_mod,
             "fetched_at": entry.get("fetched_at") if isinstance(entry.get("fetched_at"), str) else None,
             "items": items,
         }
@@ -444,20 +477,25 @@ def _fixture_text(fixture_dir: Path, adapter: dict) -> tuple[str, str] | None:
 
 
 def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | None = None, env=None,
-                     fixture_dir: Path | str | None = None, fetcher=None) -> dict:
+                     fixture_dir: Path | str | None = None, fetcher=None, write: bool = True,
+                     allow_network: bool = True) -> dict:
     """레지스트리의 어댑터를 차례로 읽어 스냅샷을 만든다. 네트워크는 live 모드에서만 쓴다.
 
-    반환: {"snapshot", "adapters" (어댑터별 상태), "written", "path", "all_failed", "cache_saved"}
+    write=False(드라이런)면 signals.json·캐시 어느 것도 저장하지 않는다. allow_network=False 면 live 모드도 거부한다.
+    반환: {"snapshot", "adapters", "written", "path", "all_failed", "cache_saved", "partial", "carried", "failed_sources"}
     """
     now = signals._kst(now)
     env = dict(os.environ) if env is None else dict(env)
     out_dir = Path(out_dir)
     live = fixture_dir is None
+    if live and not allow_network:
+        raise PermissionError("실네트워크 수집이 꺼져 있습니다 — 드라이런에서는 픽스처만 씁니다")
     if live and not signals._flag(env.get("SIGNALS_ENABLED", "0")):
         raise PermissionError("SIGNALS_ENABLED=1 이 필요합니다 — 실네트워크 시그널 수집은 기본 꺼짐입니다")
     limits = registry["limits"]
     if live and fetcher is None:
-        breaker_path = Path(env.get("SIGNALS_BREAKER_PATH") or "").strip() or (out_dir.parent / "breaker.json")
+        raw_breaker = (env.get("SIGNALS_BREAKER_PATH") or "").strip()
+        breaker_path = Path(raw_breaker) if raw_breaker else (out_dir.parent / "breaker.json")
         try:
             breaker_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -468,6 +506,7 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             max_backoff_s=limits["max_backoff_s"], min_interval_s=limits["min_interval_s"],
             max_redirects=int(limits["max_redirects"]),
         )
+    denylist = pii_guard.load_denylist(env)
     cache = load_cache(out_dir) if live else _empty_cache()
     cache_changed = False
     payloads: list[tuple[str, list]] = []
@@ -476,6 +515,7 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
     fixture_root = Path(fixture_dir) if fixture_dir is not None else None
     for adapter in registry["adapters"]:
         log_url = signals.redact_url(adapter["url"])
+        fingerprint = adapter_fingerprint(adapter)
         status = {"id": adapter["id"], "template": adapter["template"], "source": adapter["source"], "url": log_url,
                   "ok": False, "status": "failed", "error": None, "items": 0, "attempts": 0}
         items: list | None = None
@@ -490,7 +530,9 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             status["attempts"] = 0
             attempts = 0
         else:
-            entry = cache["adapters"].get(adapter["id"]) if cache["adapters"].get(adapter["id"], {}).get("url") == adapter["url"] else None
+            cached = cache["adapters"].get(adapter["id"])
+            entry = (cached if isinstance(cached, dict) and cached.get("url") == adapter["url"]
+                     and cached.get("fingerprint") == fingerprint else None)
             etag = entry.get("etag") if entry else None
             last_mod = entry.get("last_modified") if entry else None
             fetcher.url_guard = registry_guard(adapter)
@@ -543,8 +585,9 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
         fetch_log.append(_fetch_log_entry(adapter["url"], ok=True, error=None, items=len(items), attempts=attempts))
         if live:
             cache["adapters"][adapter["id"]] = {
-                "url": adapter["url"], "etag": result.get("etag"), "last_modified": result.get("last_modified"),
-                "fetched_at": now.isoformat(), "items": items[:CACHE_MAX_ITEMS],
+                "url": adapter["url"], "fingerprint": fingerprint,
+                "etag": result.get("etag"), "last_modified": result.get("last_modified"),
+                "fetched_at": now.isoformat(), "items": _clean_cache_items(items, denylist),
             }
             cache_changed = True
         statuses.append(status)
@@ -560,10 +603,35 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
             previous = None
     snapshot = signals.collect_payloads(payloads, now=now, env=env, previous=previous, fetch_log=fetch_log)
     clean = {k: v for k, v in snapshot.items() if not k.startswith("_")}
+    warnings = list(snapshot.get("_warnings") or [])
     all_failed = bool(fetch_log) and not any(entry["ok"] for entry in fetch_log)
+    # v23 리뷰 — 부분 갱신: 실패한 출처의 **기존 신선(검증된) 레코드**는 지우지 않고 유지한다.
+    failed_sources = sorted({a["source"] for a in statuses if not a["ok"]})
+    carried: list[str] = []
+    partial = False
+    if failed_sources and previous is not None and not all_failed:
+        try:
+            prev_usable = signals.usable_signals(previous, now=now, env=env)
+        except signals.SignalError:
+            prev_usable = []
+        known_ids = {rec["id"] for rec in clean.get("signals") or []}
+        kept: list[dict] = []
+        for rec in prev_usable:
+            if rec.get("source") in failed_sources and rec.get("id") not in known_ids:
+                kept.append(copy.deepcopy(rec))
+                known_ids.add(rec["id"])
+        if kept:
+            merged = list(clean.get("signals") or []) + kept
+            merged.sort(key=lambda r: (signals.SEVERITY_RANK[r["severity"]], signals.CATEGORIES.index(r["category"]),
+                                       r["id"]))
+            clean["signals"] = merged[: signals.MAX_ITEMS]
+            clean["stats"]["accepted"] = len(clean["signals"])
+            carried = [rec["id"] for rec in kept]
+            partial = True
+            warnings.append(f"부분 갱신 — 실패한 출처 {len(failed_sources)}곳은 기존 신선 데이터 {len(carried)}건을 유지했어요")
     written = False
     saved_path = None
-    if clean.get("signals") and not all_failed:
+    if write and clean.get("signals") and not all_failed:
         try:
             signals.validate_signals(clean, now=now, env=env)
             saved_path = signals.write_snapshot(clean, out_dir)
@@ -573,10 +641,11 @@ def collect_registry(registry: dict, *, out_dir: Path | str, now: datetime | Non
                 if status["ok"]:
                     status.update({"ok": False, "status": "failed", "error": f"save:{type(exc).__name__}"})
             written = False
-    cache_saved = save_cache(out_dir, cache) if (live and cache_changed) else None
+            carried, partial = [], False
+    cache_saved = save_cache(out_dir, cache) if (live and cache_changed and write) else None
     return {"snapshot": clean, "adapters": statuses, "written": written, "path": str(saved_path) if saved_path else None,
-            "all_failed": all_failed, "warnings": list(snapshot.get("_warnings") or []),
-            "cache_saved": str(cache_saved) if cache_saved else None}
+            "all_failed": all_failed, "warnings": warnings, "partial": partial, "carried": carried,
+            "failed_sources": failed_sources, "cache_saved": str(cache_saved) if cache_saved else None}
 
 
 # ── 브리핑 직전 재수집 훅 ─────────────────────────────────────────────────────
@@ -598,17 +667,19 @@ def _existing_view(out_dir: Path, now: datetime, env) -> dict:
 
 def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now: datetime | None = None, env=None,
                          fixture_dir: Path | str | None = None, fetcher=None,
-                         check_briefing: bool = False) -> dict:
+                         check_briefing: bool = False, dry_run: bool = False) -> dict:
     """브리핑 직전에 시그널을 한 번 더 모은다. **어떤 실패에도 예외를 던지지 않는다.**
 
+    dry_run=True 면 실네트워크도 쓰지 않고(픽스처만) signals.json·캐시 어느 것도 저장하지 않는다.
     반환: {"ok": bool, "status": str, "written": bool, "snapshot": dict|None, "adapters": [...],
-           "notices": [한국어 안내], "usable": int, "existing_used": bool, "briefing": ...}
+           "notices": [한국어 안내], "usable": int, "existing_used": bool, "partial": bool, "briefing": ...}
     """
     now = signals._kst(now)
     env = dict(os.environ) if env is None else dict(env)
     out_dir = Path(out_dir)
     result: dict = {"ok": False, "status": "failed", "written": False, "snapshot": None, "adapters": [],
-                    "notices": [], "usable": 0, "existing_used": False, "registry": str(registry_path),
+                    "notices": [], "usable": 0, "existing_used": False, "partial": False, "dry_run": bool(dry_run),
+                    "registry": str(registry_path),
                     "fixture_dir": str(fixture_dir) if fixture_dir is not None else None}
     notices = result["notices"]
     try:
@@ -624,10 +695,15 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
     if registry is not None:
         try:
             collected = collect_registry(registry, out_dir=out_dir, now=now, env=env, fixture_dir=fixture_dir,
-                                          fetcher=fetcher)
+                                          fetcher=fetcher, write=not dry_run, allow_network=not dry_run)
         except PermissionError:
-            result["status"] = "disabled"
-            notices.append("실시간 시그널 갱신이 꺼져 있어요 (SIGNALS_ENABLED=1 필요) — 기존 스냅샷으로 계속합니다")
+            if dry_run and fixture_dir is None:
+                result["status"] = "dry_run"
+                notices.append("드라이런 — --signals-fixture-dir 없이 실네트워크를 쓰지 않아 수집하지 않았습니다 "
+                               "(signals.json·캐시 저장 0)")
+            else:
+                result["status"] = "disabled"
+                notices.append("실시간 시그널 갱신이 꺼져 있어요 (SIGNALS_ENABLED=1 필요) — 기존 스냅샷으로 계속합니다")
             collected = None
         except Exception as exc:  # noqa: BLE001 - 브리핑을 절대 죽이지 않는다
             result["status"] = "failed"
@@ -635,9 +711,22 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
             collected = None
         if collected is not None:
             result["adapters"] = collected["adapters"]
+            result["partial"] = bool(collected.get("partial"))
             ok_adapters = sum(1 for a in collected["adapters"] if a["ok"])
             failed = [a for a in collected["adapters"] if not a["ok"]]
-            if collected["written"]:
+            if dry_run:
+                result["status"] = "dry_run"
+                usable = 0
+                try:
+                    usable = len(signals.usable_signals(collected["snapshot"], now=now, env=env))
+                except signals.SignalError:
+                    usable = 0
+                result["snapshot"] = collected["snapshot"]
+                result["usable"] = usable
+                result["ok"] = bool(usable)
+                notices.append(f"드라이런 — 수집 결과 신선 {usable}건 (어댑터 {ok_adapters}/"
+                               f"{len(collected['adapters'])} 성공) · signals.json·캐시 저장하지 않았습니다 · 외부 호출 0")
+            elif collected["written"]:
                 result.update({"status": "refreshed", "written": True, "snapshot": collected["snapshot"]})
                 notices.append(f"브리핑 직전 시그널 갱신 완료 — 신선 {len(collected['snapshot']['signals'])}건 "
                                f"(어댑터 {ok_adapters}/{len(collected['adapters'])} 성공)")
@@ -648,10 +737,25 @@ def refresh_before_brief(registry_path: Path | str, out_dir: Path | str, *, now:
             if failed:
                 kinds = ", ".join(f"{a['id']}({a['error']})" for a in failed[:5])
                 notices.append(f"갱신 실패 어댑터 {len(failed)}개: {kinds}")
+                if collected.get("partial"):
+                    notices.append(f"부분 갱신 — 실패한 출처 {len(collected.get('failed_sources') or [])}곳은 "
+                                   f"기존 신선 데이터 {len(collected.get('carried') or [])}건을 유지했습니다")
             for warning in collected.get("warnings") or []:
-                if "차이" in warning or "제외" in warning:
+                if "차이" in warning or "제외" in warning or "부분 갱신" in warning:
                     notices.append(warning)
 
+    if dry_run:
+        # 드라이런은 아무것도 저장하지 않았다 — 기존 파일 상태만 정직하게 덧붙인다.
+        view = _existing_view(out_dir, now, env)
+        if view["valid"] and view["usable"] > 0:
+            notices.append(f"기존 운영 스냅샷은 그대로입니다 — 신선 {view['usable']}건 (변경 0)")
+        elif view["exists"]:
+            notices.append("기존 운영 스냅샷은 그대로입니다 (검증 실패 또는 오래됨 — 변경 0)")
+        else:
+            notices.append("기존 운영 스냅샷 없음 — 변경 0")
+        if check_briefing:
+            result["briefing"] = briefing_signals(result, out_dir=out_dir, now=now, env=env)
+        return result
     view = _existing_view(out_dir, now, env)
     if result["written"]:
         try:
@@ -697,7 +801,8 @@ def briefing_signals(refresh: dict, *, out_dir: Path | str, now: datetime, env) 
 def render_refresh(result: dict) -> str:
     """--refresh-before-brief 사람용 요약(외부 호출 0 · 비밀값 없음)."""
     mark = {"refreshed": "갱신 완료", "disabled": "꺼짐", "registry_error": "레지스트리 오류",
-            "refresh_failed": "갱신 실패", "refresh_empty": "새 값 없음", "failed": "실패"}.get(result.get("status"), result.get("status"))
+            "refresh_failed": "갱신 실패", "refresh_empty": "새 값 없음", "failed": "실패",
+            "dry_run": "드라이런(저장 0)"}.get(result.get("status"), result.get("status"))
     lines = [f"시그널 브리핑 직전 재수집: {mark} · 브리핑 사용 가능 {result.get('usable', 0)}건"
              + (" (기존 스냅샷)" if result.get("existing_used") else "")]
     for notice in result.get("notices") or []:

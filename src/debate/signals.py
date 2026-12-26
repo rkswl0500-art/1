@@ -115,7 +115,9 @@ RECORD_KEYS = (
 #: v23 — 있으면 검증하는 **선택** 필드(없어도 기존 스냅샷처럼 유효). 지금은 출처 간 값 범위(`spread`)뿐이다.
 OPTIONAL_RECORD_KEYS = ("spread",)
 #: v23 다중 출처 값 범위 — 같은 지표를 여러 출처가 줄 때 최저·최고·차이(%)를 숨기지 않고 기록한다.
-SPREAD_KEYS = ("min", "max", "spread_pct", "sources", "min_source", "max_source", "threshold_pct", "conflict")
+#: min/max/spread_pct 는 **신선한 출처의 최신값만**으로 계산하고, 오래된 출처는 stale_sources 로 따로 적는다.
+SPREAD_KEYS = ("min", "max", "spread_pct", "sources", "min_source", "max_source", "threshold_pct",
+               "conflict", "stale_sources")
 SPREAD_WARN_PCT_DEFAULT = 0.3
 SPREAD_WARN_PCT_MAX = 50.0
 QUARANTINE_KEYS = ("index", "id", "reason")
@@ -742,38 +744,67 @@ def _previous_value(previous, sid: str, category: str) -> tuple[float, datetime]
     return None
 
 
-def _spread_summary(group: list[dict], cfg: dict) -> dict | None:
+def _spread_summary(group: list[dict], cfg: dict, now: datetime) -> dict | None:
     """v23 — 같은 지표를 서로 다른 출처가 2곳 이상 줬을 때 최저·최고·차이(%)를 계산한다.
 
-    출처가 하나뿐이면 None(기존 레코드 모양 그대로). 차이는 **최저값 대비** %(소수점 3자리)이고,
-    기준(`SIGNALS_FX_SPREAD_WARN_PCT`, 기본 0.5%)을 넘으면 conflict=true 로 정직하게 경고한다.
+    - 출처별로 **최신 관측 하나**만 쓰고, 그 중에서도 지금 신선한(관신도 기준 이내) 값만 비교한다.
+      오래된 출처(예: 100일 전 관측)는 범위 계산에서 빼고 `stale_sources` 로 따로 적는다.
+    - 출처가 하나뿐이면 None. 차이는 **최저값 대비** %(소수점 3자리)이고,
+      기준(`SIGNALS_FX_SPREAD_WARN_PCT`, 기본 0.3%)을 넘으면 conflict=true 로 정직하게 경고한다.
     """
-    sources = {rec["source"] for rec in group}
-    if len(sources) < 2:
+    latest_by_source: dict[str, tuple[dict, datetime]] = {}
+    for rec in group:
+        value = _finite(rec.get("value"))
+        observed = _parse_iso(rec.get("observed_at"))
+        if value is None or value <= 0 or observed is None:
+            continue
+        current = latest_by_source.get(rec["source"])
+        if current is None or observed >= current[1]:
+            latest_by_source[rec["source"]] = (rec, observed)
+    if len(latest_by_source) < 2:
         return None
-    values = [rec["value"] for rec in group if _finite(rec.get("value")) is not None]
-    if len(values) < 2 or min(values) <= 0:
+    category = group[-1]["category"]
+    max_age = timedelta(hours=cfg["max_age"][category])
+    fresh: list[dict] = []
+    stale_sources: list[str] = []
+    for source, (rec, observed) in sorted(latest_by_source.items()):
+        if (now - observed) > max_age:
+            stale_sources.append(source)
+        else:
+            fresh.append(rec)
+    if not fresh:
         return None
-    low_rec = min(group, key=lambda r: r["value"])
-    high_rec = max(group, key=lambda r: r["value"])
+    low_rec = min(fresh, key=lambda r: r["value"])
+    high_rec = max(fresh, key=lambda r: r["value"])
     low, high = float(low_rec["value"]), float(high_rec["value"])
     spread_pct = round((high - low) / low * 100, 3)
     threshold = cfg["spread_warn_pct"]
     return {
-        "min": low, "max": high, "spread_pct": spread_pct, "sources": len(sources),
+        "min": low, "max": high, "spread_pct": spread_pct, "sources": len(fresh),
         "min_source": low_rec["source"], "max_source": high_rec["source"],
         "threshold_pct": threshold, "conflict": spread_pct > threshold,
+        "stale_sources": sorted(stale_sources),
     }
 
 
 def spread_warning(rec: dict) -> str | None:
-    """v23 — 출처 간 차이가 기준을 넘은 시장 레코드의 경고 한 줄(아니면 None)."""
+    """v23 — 출처 간 차이·오래된 출처 제외를 알리는 한 줄(아니면 None)."""
     spread = rec.get("spread")
-    if not isinstance(spread, dict) or spread.get("conflict") is not True:
+    if not isinstance(spread, dict):
         return None
-    return (f"⚠ {rec.get('label')} 출처 {spread.get('sources')}곳 값 차이가 {spread.get('spread_pct'):g}% "
-            f"({spread.get('min'):g}~{spread.get('max'):g}) — 기준 {spread.get('threshold_pct'):g}% 초과, "
-            "한 숫자만 믿지 말고 범위로 보세요")
+    stale = spread.get("stale_sources") or []
+    if spread.get("conflict") is True:
+        line = (f"⚠ {rec.get('label')} 출처 {spread.get('sources')}곳 값 차이가 {spread.get('spread_pct'):g}% "
+                f"({spread.get('min'):g}~{spread.get('max'):g}) — 기준 {spread.get('threshold_pct'):g}% 초과, "
+                "한 숫자만 믿지 말고 범위로 보세요")
+        if stale:
+            line += f" · 오래된 출처 {len(stale)}곳은 범위에서 제외"
+        return line
+    if stale:
+        names = ", ".join(str(s) for s in stale[:2])
+        return (f"ℹ {rec.get('label')} 오래된 출처 {len(stale)}곳({names})은 값 비교에서 제외 — "
+                f"신선한 출처 {spread.get('sources')}곳만 범위 계산")
+    return None
 
 
 def collect_payloads(payloads, *, now: datetime | None = None, env=None, previous=None,
@@ -886,7 +917,7 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
                 index += 1
             continue
         latest = dict(group[-1])
-        spread = _spread_summary(group, cfg)
+        spread = _spread_summary(group, cfg, now)
         if spread is not None:
             latest["spread"] = spread
         if len(group) > 1:
@@ -1591,8 +1622,22 @@ def _check_spread(rec: dict, idx: int, category: str, value: float, cfg: dict) -
     if pct is None or pct < 0 or abs(pct - expected_pct) > 1e-9:
         raise SignalError(f"signals[{idx}].spread.spread_pct: min/max 로 계산한 {expected_pct} 와 다릅니다")
     sources = spread.get("sources")
-    if isinstance(sources, bool) or not isinstance(sources, int) or sources < 2 or sources > MAX_ITEMS:
-        raise SignalError(f"signals[{idx}].spread.sources: 2 이상의 정수(출처 수)가 필요합니다")
+    if isinstance(sources, bool) or not isinstance(sources, int) or sources < 1 or sources > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread.sources: 1 이상의 정수(신선한 출처 수)가 필요합니다")
+    if sources == 1 and not (low == high == value and pct == 0):
+        raise SignalError(f"signals[{idx}].spread: 신선한 출처가 1곳이면 min=max=value 이고 차이 0 이어야 합니다")
+    if sources >= 2 and low == high:
+        raise SignalError(f"signals[{idx}].spread: 신선한 출처가 2곳 이상이면 최저·최고가 같을 수 없습니다")
+    stale = spread.get("stale_sources")
+    if not isinstance(stale, list) or len(stale) > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread.stale_sources: 출처 이름 목록이 필요합니다")
+    seen_stale: set[str] = set()
+    for name in stale:
+        if not isinstance(name, str) or not name.strip() or len(name) > MAX_SOURCE or name in seen_stale:
+            raise SignalError(f"signals[{idx}].spread.stale_sources: 비어 있지 않은 짧은 출처 이름만(중복 금지)")
+        seen_stale.add(name)
+    if sources + len(seen_stale) > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread: 출처 수가 너무 많습니다")
     for key in ("min_source", "max_source"):
         src = spread.get(key)
         if not isinstance(src, str) or not src.strip() or len(src) > MAX_SOURCE:
@@ -1837,9 +1882,12 @@ def render_signal_line(rec: dict) -> str:
             sign = "+" if rec["delta"] >= 0 else ""
             head += f" · 변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%)"
         spread = rec.get("spread")
-        if isinstance(spread, dict) and spread.get("conflict"):
-            head += (f" · ⚠ 출처 {spread.get('sources')}곳 차이 {spread.get('spread_pct'):g}% "
-                     f"({spread.get('min'):g}~{spread.get('max'):g})")
+        if isinstance(spread, dict):
+            if spread.get("conflict"):
+                head += (f" · ⚠ 출처 {spread.get('sources')}곳 차이 {spread.get('spread_pct'):g}% "
+                         f"({spread.get('min'):g}~{spread.get('max'):g})")
+            if spread.get("stale_sources"):
+                head += f" · 오래된 출처 {len(spread['stale_sources'])}곳 제외"
     else:
         head = f"[{sev} {rec['severity']}] {rec.get('title') or '(제목 없음)'}"
     head += f" · 출처 {rec['source']} · {str(when)[:16].replace('T', ' ')} · {rec['url']}"

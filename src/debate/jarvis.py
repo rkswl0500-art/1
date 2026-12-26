@@ -2144,7 +2144,18 @@ def refresh_before_brief_cli(args):
     out_dir = Path(args.signals_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
     registry = Path(args.signals_registry or env.get("SIGNALS_REGISTRY") or signals_live.DEFAULT_REGISTRY_PATH)
     fixture_dir = Path(args.signals_fixture_dir) if args.signals_fixture_dir else None
-    result = signals_live.refresh_before_brief(registry, out_dir, now=now, env=env, fixture_dir=fixture_dir)
+    dry_run = bool(args.dry_run or args.signals_dry_run)
+    if dry_run:
+        # --dry-run/--signals-dry-run: 실네트워크·저장 둘 다 없음(픽스처만, 운영 signals.json 불변)
+        result = signals_live.refresh_before_brief(registry, out_dir, now=now, env=env, fixture_dir=fixture_dir,
+                                                    dry_run=True)
+    elif fixture_dir is not None and args.signals_out is None:
+        # 픽스처 결과가 운영 signals.json 에 섞이지 않게 임시 폴더에서만 수집한다
+        with tempfile.TemporaryDirectory() as td:
+            result = signals_live.refresh_before_brief(registry, Path(td), now=now, env=env, fixture_dir=fixture_dir)
+        result["notices"].append("픽스처 모드 — 운영 signals.json 에 저장하지 않았습니다 (저장하려면 --signals-out DIR)")
+    else:
+        result = signals_live.refresh_before_brief(registry, out_dir, now=now, env=env, fixture_dir=fixture_dir)
     print(signals_live.render_refresh(result))
 
 
