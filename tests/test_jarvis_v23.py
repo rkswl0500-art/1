@@ -1261,3 +1261,19 @@ def test_recovery_attributed_by_adapter_id_not_source_name(tmp_path):
         assert saved3["partial"]["fallback_items"] == 1 and saved3["partial"]["dropped_sources"] == []
     else:
         assert saved3["partial"]["fallback_items"] == 0 and saved3["partial"]["dropped_sources"] == ["뉴스 피드"]
+
+
+def test_dry_run_check_briefing_uses_registry_config_check(tmp_path):
+    a_v1 = {"id": "fx-a", "template": "fx_json", "url": FX_A_URL, "source": "환율 A", "pair": "USD/KRW",
+            "rate_field": "rate", "time_field": "updated_at"}
+    reg1 = _write_yaml(tmp_path / "v1.yaml", _registry([a_v1], domains=["example.com"]))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}))
+    assert signals_live.refresh_before_brief(reg1, out, now=NOW, env=ENV0, fixture_dir=fx1)["written"] is True
+    a_v2 = {**a_v1, "url": "https://fx.other-example.org/a.json"}
+    reg2 = _write_yaml(tmp_path / "v2.yaml", _registry([a_v2], domains=["other-example.org"]))
+    res = signals_live.refresh_before_brief(reg2, out, now=NOW + timedelta(minutes=1), env=ENV0,
+                                             fixture_dir=tmp_path / "empty", dry_run=True, check_briefing=True)
+    assert res["briefing"]["signals"] is None and "어댑터 설정이 바뀌어" in (res["briefing"]["signals_error"] or "")
