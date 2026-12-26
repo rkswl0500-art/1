@@ -418,3 +418,11 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **기본 OFF** — `.env` `BOT_COMMANDS_ENABLED=1` 이어야 Slack 이벤트(`--bot-dry-run`)에 답한다. 로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작하며, 허용 목록이 설정돼 있으면 CLI 도 똑같이 대조한다(`--ask-user` · `--ask-channel` 기본 `local-cli`).
 - **CLI** — `--ask "<문장>" [--ask-user ID] [--ask-channel ID] [--ask-now ISO] [--ask-json]` · `--bot-dry-run event.json`(Slack Events API 페이로드 한 건 드라이런 — 게시 0) · 무시 대상: `bot_id`·`bot_message`·`message_changed`·`USLACKBOT`·지원하지 않는 이벤트·`missing_event_id`(차단).
 - **`tests/test_jarvis_v21.py` (44건)** — 명령 정규화 19종 · 8개 명령 응답(상태/보류/임대 만료/회로 열림/근무 보정·12시간/카드 신선·오래됨·없음/시그널 신선·오래됨·없음·손상/브리핑·주간/무료전환/도움말·모름) · 손상 스냅샷 생존 · 읽기 전용(파일 무변경) · 허용 목록 fail-closed · 이벤트 필터·enabled 게이트 · 중복 이벤트 · 쿨다운·속도 제한 · 잘못된 env · 절단 · XSS/멘션/PII 차단 · dry-run 어댑터 · CLI(--ask/JSON/허용 목록/--bot-dry-run).
+
+- **v21 리뷰 보강 (아스트라 재검토 5건)** —
+  ① **P0 Slack 접근 권한**: Slack 이벤트(`handle_event`·`--bot-dry-run`)는 `BOT_ALLOWED_TEAMS`·`BOT_ALLOWED_USERS`·`BOT_ALLOWED_CHANNELS` 가 **모두** 설정·비어 있지 않을 때만 응답한다(하나라도 미설정·빈 값 → `allowlist_unset`, 팀 없음 → `missing_team`, 다른 팀 → `unauthorized_team`). 로컬 `--ask` 는 명시 실행이라 목록이 설정된 경우에만 대조.
+  ② **이벤트 멱등·일반 대화**: 같은 `team:channel:ts` 키도 중복 제거(같은 메시지가 `app_mention`·`message` 두 갈래로 와도 1회). 명시적 명령이 아닌 일반 대화는 무응답(`not_a_command`).
+  ③ **최신성·투명성**: 카드 최신성 검사(`_cards_freshness`)를 `카드`·`브리핑`·`주간` 이 공통으로 적용(오래됨·미래·as_of 없음 → 금액 빼고 경고). 조회 범위(coverage)가 없는 7일 합계는 `부분 합계(조회 범위 미확인)`. `ALLOW_PAID_API=1` 이면 상태·브리핑·주간 응답에 경고.
+  ④ **개인정보 검사 순서**: 원문 검사 → HTML 이스케이프·멘션 무력화 → 이스케이프 후 기준 2800자 절단 → 최종 검사 (`_sanitize_and_clip`). `&` 3000자가 이스케이프로 14,000자가 되지 않는다.
+  ⑤ **아카이브 거짓 '완전' 차단**: 최신 manifest 는 `archive.verify_archive()` 로 재검증 — `complete` 는 `is True` + 검증 통과일 때만 '완전', 변조(`"false"` 문자열 등)는 `미검증`/`불완전`.
+  `tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
