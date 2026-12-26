@@ -66,6 +66,60 @@ MAX_SCAN_BYTES = 2_000_000
 MAX_FINDINGS = 200
 
 
+def _printable_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    good = sum(1 for ch in text[:4096] if ch.isprintable() or ch in "\r\n\t")
+    return good / min(len(text), 4096)
+
+
+def _decode_text(raw: bytes) -> tuple[str | None, str]:
+    """BOM·내용 기반 디코딩 — UTF-16(LE/BE, BOM 유무)·UTF-8 BOM·UTF-8.
+
+    사람이 읽을 수 없는 이진 내용이면 (None, "binary") — 조용히 통과시키지 않는다.
+    """
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            return None, "binary"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            return None, "binary"
+    if b"\x00" in raw[:4096]:
+        even_nul = raw[:4096:2].count(0)
+        odd_nul = raw[1:4096:2].count(0)
+        enc = "utf-16-le" if odd_nul >= even_nul and odd_nul > 0 else "utf-16-be"
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            return None, "binary"
+        return (text, enc) if _printable_ratio(text) >= 0.85 else (None, "binary")
+    text = raw.decode("utf-8", errors="replace")
+    if not text:
+        return "", "utf-8"
+    return (text, "utf-8") if _printable_ratio(text) >= 0.85 or "\ufffd" not in text else (text, "utf-8")
+
+
+def _looks_text_bytes(head: bytes) -> bool:
+    """확장자와 무관하게 내용이 텍스트인지(예: .png 로 저장된 일반 텍스트) 확인한다."""
+    if not head:
+        return False
+    text, how = _decode_text(head)
+    return text is not None and how != "binary" and _printable_ratio(text) >= 0.85
+
+
+def _mask_terms(text, terms) -> str:
+    """보고에 쓰는 파일명·경로에서 금지 문자열을 *** 로 가린다(검사 결과 자체가 유출 경로가 되지 않게)."""
+    out = str(text)
+    for t in terms or ():
+        if t and len(t) >= 2:
+            out = re.sub(re.escape(t), "***", out, flags=re.I)
+    return out
+
+
 def luhn_ok(digits: str) -> bool:
     """카드번호 Luhn 검사(13~19자리 숫자)."""
     if not (13 <= len(digits) <= 19) or not digits.isdigit():
@@ -176,8 +230,10 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
     """파일·디렉토리를 검사한다.
 
     - git 이 추적하는 파일은 건너뜀 규칙(.gitignore·.env·logs 등)보다 우선해 검사한다.
-    - explicit=True(사용자가 경로를 직접 지정)면 logs/·state/·.env 같은 건너뜀 규칙을 적용하지 않는다.
-    - 이진 확장자만 건너뛰고 .html 같은 텍스트 산출물도 검사한다.
+    - explicit=True(사용자가 경로를 직접 지정)면 로그·상태·.env 같은 건너뜀 규칙을 적용하지 않는다.
+    - 내용 기반으로 텍스트를 판별한다: UTF-16(Windows)·UTF-8 BOM 을 디코딩하고, `.png` 확장자여도
+      내용이 텍스트면 검사한다. 추적·명시 파일이 이진이거나 해석 불가면 errors 에 '미검사'로 남긴다(ok=False).
+    - 보고에 쓰는 파일명·경로의 금지 문자열은 *** 로 가린다.
     - 검사한 파일이 0개면 성공이 아니다(미검사를 성공으로 처리하지 않는다).
     """
     root = Path(root) if root is not None else Path.cwd()
@@ -189,21 +245,27 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
     scanned = 0
     limit_hit = False
 
-    def _scan_file(path: Path, label: str) -> None:
+    def _scan_file(path: Path, label: str, required: bool) -> None:
         nonlocal scanned, limit_hit
         if scanned >= max_files:
             limit_hit = True
             return
+        disp = _mask_terms(label, terms)
         try:
             if path.stat().st_size > MAX_SCAN_BYTES:
-                errors.append({"file": label, "error": "too_large"})
+                errors.append({"file": disp, "error": "too_large — 검사하지 못함"})
                 return
-            text = path.read_text(encoding="utf8", errors="ignore")
+            raw = path.read_bytes()
         except OSError as exc:
-            errors.append({"file": label, "error": type(exc).__name__})
+            errors.append({"file": disp, "error": type(exc).__name__})
+            return
+        text, how = _decode_text(raw)
+        if text is None:
+            if required:
+                errors.append({"file": disp, "error": "이진·해석 불가 — 검사하지 못함"})
             return
         scanned += 1
-        for f in scan_text(text, denylist=terms, source=label):
+        for f in scan_text(text, denylist=terms, source=disp):
             findings.append(f)
             if len(findings) >= MAX_FINDINGS:
                 break
@@ -214,10 +276,10 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
                 label = target.resolve().relative_to(root.resolve()).as_posix()
             except (ValueError, OSError):
                 label = target.name
-            _scan_file(target, label)
+            _scan_file(target, label, True)
             continue
         if not target.is_dir():
-            errors.append({"file": str(target), "error": "not_found"})
+            errors.append({"file": _mask_terms(str(target), terms), "error": "not_found"})
             continue
         for path in sorted(target.rglob("*")):
             if limit_hit or len(findings) >= MAX_FINDINGS:
@@ -231,18 +293,26 @@ def scan_paths(paths, *, root: Path | str | None = None, env=None, denylist=None
             except (ValueError, OSError):
                 rel = path.name
             parts = rel.split("/")
-            if path.suffix.lower() in BINARY_SUFFIX:
-                continue
             is_tracked = bool(tracked and (rel in tracked or path.relative_to(target).as_posix() in tracked))
-            if not is_tracked and not explicit:
+            required = is_tracked or explicit
+            if not required:
                 if any(part in SCAN_SKIP_DIRS for part in parts[:-1]):
                     continue
                 if path.name in SCAN_SKIP_FILES:
                     continue
-            _scan_file(path, rel)
+            if path.suffix.lower() in BINARY_SUFFIX:
+                try:
+                    head = path.read_bytes()[:4096]
+                except OSError:
+                    head = b""
+                if not _looks_text_bytes(head):          # 진짜 이진이면 건너뜀(추적·명시 파일은 미검사로 남김)
+                    if required:
+                        errors.append({"file": _mask_terms(rel, terms), "error": "이진 파일 — 검사하지 못함"})
+                    continue
+            _scan_file(path, rel, required)
 
     if scanned == 0 and not errors:
-        errors.append({"file": str(targets[0]), "error": "검사할 파일 없음"})
+        errors.append({"file": _mask_terms(str(targets[0]), terms), "error": "검사할 파일 없음"})
     ok = not findings and not errors and not limit_hit
     return {"ok": ok, "findings": findings, "errors": errors[:50], "errors_total": len(errors),
             "scanned_files": scanned, "limit_hit": limit_hit, "max_files": max_files,
@@ -284,7 +354,7 @@ def scan_git_history(root: Path | str, *, env=None, denylist=None, max_commits: 
             path = line[6:]
         elif line.startswith("+") and not line.startswith("+++"):
             for kind in scan_line(line[1:], terms):
-                findings.append({"commit": cur, "file": path, "kind": kind})
+                findings.append({"commit": cur, "file": _mask_terms(path, terms), "kind": kind})
                 if len(findings) >= MAX_FINDINGS:
                     break
     return {"ok": not findings, "known": True, "commits_scanned": len(commits),

@@ -125,37 +125,42 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
     # 엔진 상태·임대 주체
     mode = lease.read_mode(root)
     lease_raw = _read_json(root / "state" / "lease.json", None)
-    lease_info = None
-    if isinstance(lease_raw, dict):
-        lease_info = {"owner": lease_raw.get("owner"), "heartbeat_at": lease_raw.get("heartbeat_at"),
-                      "ttl_s": lease_raw.get("ttl_s")}
     processed = _read_json(root / "state" / "processed.json", None)
     if not isinstance(processed, dict):
         processed = {}
     jobs = processed.get("jobs") if isinstance(processed.get("jobs"), dict) else {}
     done = processed.get("done") if isinstance(processed.get("done"), list) else []
-    # 임대 만료 판정: heartbeat + ttl < now
-    lease_expired = None
-    if lease_info and lease_info.get("heartbeat_at") and lease_info.get("ttl_s") is not None:
-        hb = _parse_iso(lease_info["heartbeat_at"])
-        try:
-            ttl = float(lease_info["ttl_s"])
-        except (TypeError, ValueError):
-            ttl = None
-        if hb is not None and ttl is not None:
-            lease_expired = now > hb + timedelta(seconds=ttl)
+    # 임대 판정 — lease._alive(heartbeat_epoch · ttl_s) 경계와 맞춘다: now_epoch - heartbeat < ttl
+    lease_present = (root / "state" / "lease.json").is_file()
+    lease_info = None
+    lease_state = "no_lease"
+    if lease_present:
+        if not isinstance(lease_raw, dict):
+            lease_state = "lease_corrupt"              # JSON 깨짐·형식 오류 — '정상' 이 아니다
+        else:
+            lease_info = {"owner": lease_raw.get("owner"), "heartbeat_at": lease_raw.get("heartbeat_at"),
+                          "ttl_s": lease_raw.get("ttl_s")}
+            try:
+                float(lease_raw.get("heartbeat_epoch"))
+                float(lease_raw.get("ttl_s"))
+            except (TypeError, ValueError):
+                lease_state = "lease_corrupt"
+            else:
+                lease_state = "lease_ok" if lease._alive(lease_raw, now.timestamp()) else "lease_expired"
+    lease_expired = lease_state == "lease_expired"
     processed_present = bool(processed)
     if processed.get("hold"):
         engine_state = "hold"
     elif not processed_present:
         engine_state = "no_state"               # state/processed.json 없음 — '정상'이라고 하지 않는다
-    elif lease_expired:
-        engine_state = "lease_expired"
+    elif lease_state != "lease_ok":
+        engine_state = lease_state              # 임대 없음 · 손상 · 만료 — 모두 '정상' 이 아니다
     else:
         engine_state = "ok"
     engine = {
         "mode": mode or "미설정 (pc 기본)",
         "lease": lease_info,
+        "lease_state": lease_state,
         "lease_expired": lease_expired,
         "state": engine_state,
         "hold": bool(processed.get("hold")),
@@ -391,15 +396,19 @@ def render_html(model: dict) -> str:
 
     # 엔진·임대
     lease_line = "임대 없음"
-    if isinstance(eng.get("lease"), dict):
+    if eng.get("lease_state") == "lease_corrupt":
+        lease_line = "임대 파일 손상"
+    elif isinstance(eng.get("lease"), dict):
         l = eng["lease"]
         lease_line = f"owner {l.get('owner') or '-'} · heartbeat {l.get('heartbeat_at') or '-'} · ttl {l.get('ttl_s') or '-'}s"
     engine_badge = {
         "hold": "HOLD — .bak 복구, 대조 대기",
         "no_state": "상태 파일 없음 — 실행 기록 없음",
+        "no_lease": "임대 없음 — 지금 실행 중인 데몬 없음",
+        "lease_corrupt": "임대 파일 손상 — 확인 필요",
         "lease_expired": "임대 만료 — 지금 실행 중인 데몬 없음",
         "ok": "정상",
-    }.get(eng.get("state"), "정상")
+    }.get(eng.get("state"), "확인 필요")
     parts.append(
         "<section><h2>엔진 상태</h2><div class='grid'>"
         f"<div class='card'><div class='k'>운영 주체 모드</div><div class='v'>{_esc(eng['mode'])}</div></div>"

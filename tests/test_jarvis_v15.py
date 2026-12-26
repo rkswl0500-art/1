@@ -188,7 +188,8 @@ def _seed_root(root: Path) -> None:
     (root / "state" / "snapshots").mkdir(parents=True, exist_ok=True)
     (root / "logs" / "fallback").mkdir(parents=True, exist_ok=True)
     (root / "state" / "owner-mode.json").write_text(json.dumps({"mode": "pc", "switched_at": NOW.isoformat()}), encoding="utf8")
-    (root / "state" / "lease.json").write_text(json.dumps({"owner": "pc", "heartbeat_at": NOW.isoformat(), "ttl_s": 900}), encoding="utf8")
+    (root / "state" / "lease.json").write_text(json.dumps(
+        {"owner": "pc", "heartbeat_epoch": NOW.timestamp(), "heartbeat_at": NOW.isoformat(), "ttl_s": 900}), encoding="utf8")
     (root / "state" / "processed.json").write_text(json.dumps({
         "jobs": {"weekly:2026-12-27": {"notice": "weekly_brief", "deferred": True},
                  "proactive:card:예시카드A:2026-12-31:3#20261228T0700": {"notice": "proactive", "deferred": True,
@@ -402,11 +403,31 @@ def test_engine_status_distinguishes_no_state_lease_expired_and_strict_budget(tm
         {"day": "2026-12-28", "tokens": 20, "usd": "0", "paused": False}), encoding="utf8")
     m2 = status_page.collect_status(NOW, tmp_path, {}, doctor_checks=None)
     assert m2["budget"] is None
-    # 임대 만료
-    (tmp_path / "state" / "lease.json").write_text(json.dumps(
-        {"owner": "pc", "heartbeat_at": (NOW - timedelta(hours=2)).isoformat(), "ttl_s": 900}), encoding="utf8")
     (tmp_path / "state" / "budget.json").write_text(json.dumps(
         {"day": "2026-12-28", "tokens": 20, "usd": "0", "paused": False}), encoding="utf8")
+    # 임대 파일이 아예 없으면 (processed 는 있어도) '정상' 이 아니다
+    (tmp_path / "state" / "lease.json").unlink()
+    m_none = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
+    assert m_none["engine"]["state"] == "no_lease" and "임대 없음" in status_page.render_html(m_none)
+    # heartbeat + ttl == now 경계 → lease._alive 와 같게 만료(정상 아님)
+    (tmp_path / "state" / "lease.json").write_text(json.dumps(
+        {"owner": "pc", "heartbeat_epoch": NOW.timestamp() - 900, "heartbeat_at": (NOW - timedelta(minutes=15)).isoformat(),
+         "ttl_s": 900}), encoding="utf8")
+    m_edge = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
+    assert m_edge["engine"]["state"] == "lease_expired" and m_edge["engine"]["lease"]["ttl_s"] == 900
+    # 1초 전 heartbeat 이면 살아 있다 → 정상
+    (tmp_path / "state" / "lease.json").write_text(json.dumps(
+        {"owner": "pc", "heartbeat_epoch": NOW.timestamp() - 899, "heartbeat_at": NOW.isoformat(), "ttl_s": 900}),
+        encoding="utf8")
+    assert status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)["engine"]["state"] == "ok"
+    # 임대 파일 손상
+    (tmp_path / "state" / "lease.json").write_text("{not json", encoding="utf8")
+    m_bad = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
+    assert m_bad["engine"]["state"] == "lease_corrupt" and "임대 파일 손상" in status_page.render_html(m_bad)
+    # 임대 만료(2시간 전)
+    (tmp_path / "state" / "lease.json").write_text(json.dumps(
+        {"owner": "pc", "heartbeat_epoch": (NOW - timedelta(hours=2)).timestamp(),
+         "heartbeat_at": (NOW - timedelta(hours=2)).isoformat(), "ttl_s": 900}), encoding="utf8")
     m3 = status_page.collect_status(NOW, tmp_path, env, doctor_checks=None)
     assert m3["engine"]["lease_expired"] is True and m3["engine"]["state"] == "lease_expired"
     assert "임대 만료" in status_page.render_html(m3)
@@ -428,3 +449,34 @@ def test_svg_timeline_uses_per_day_24h_coordinates_and_splits_night_shift(tmp_pa
     assert svg.count("<rect") == 4                                            # 배경 1 + 막대 3(데이 1 · 나이트 2)
     # 현재 시각(07:00) 표시선: 행0(오늘) x = 52 + plot_w*7/24, y 14~44
     assert f'<line x1="{52 + plot_w * 7 / 24:.1f}" y1="14" x2="{52 + plot_w * 7 / 24:.1f}" y2="44"' in svg
+
+
+def test_pii_scan_decodes_utf16_and_text_disguised_as_png(tmp_path):
+    # Windows UTF-16(LE BOM) 텍스트
+    (tmp_path / "win.txt").write_bytes(f"연락 {_phone()}\n".encode("utf-16"))
+    res = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res["ok"] is False
+    assert {"file": "win.txt", "line": 1, "kind": pii_guard.KIND_MOBILE} in res["findings"]
+    # .png 확장자인데 내용은 일반 텍스트
+    (tmp_path / "win.txt").unlink()
+    (tmp_path / "shot.png").write_text(f"메일 {_email()}\n", encoding="utf8")
+    res2 = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res2["ok"] is False and res2["findings"] == [{"file": "shot.png", "line": 1, "kind": pii_guard.KIND_EMAIL}]
+    # 진짜 이진 파일: 추적·명시 파일이면 '미검사'로 남긴다(성공 아님)
+    (tmp_path / "shot.png").unlink()
+    (tmp_path / "blob.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x00\x01" * 20)
+    res3 = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True)
+    assert res3["ok"] is False and any("이진" in e["error"] for e in res3["errors"])
+    # 추적되지 않은 이진 파일은 조용히 건너뛴다(비명시 스캔)
+    (tmp_path / "ok.txt").write_text("평범한 문서\n", encoding="utf8")
+    assert pii_guard.scan_paths([tmp_path], root=tmp_path)["ok"] is True
+
+
+def test_pii_report_masks_denylist_terms_in_file_names_and_paths(tmp_path):
+    (tmp_path / "비밀별명-report.txt").write_text(f"연락 {_phone()}\n", encoding="utf8")
+    terms = ["비밀별명"]
+    res = pii_guard.scan_paths([tmp_path], root=tmp_path, explicit=True, denylist=terms)
+    assert res["ok"] is False
+    report = pii_guard.render_report(res)
+    assert "비밀별명" not in report and "***-report.txt:1 (휴대폰)" in report
+    assert "비밀별명" not in json.dumps(res, ensure_ascii=False)
