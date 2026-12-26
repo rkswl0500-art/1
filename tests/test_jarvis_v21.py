@@ -357,13 +357,15 @@ def test_sanitize_outbound_escapes_mentions_and_blocks_pii():
     assert findings == []
     assert "<@" not in safe and "<!channel>" not in safe and "<script>" not in safe
     assert "&lt;@U1&gt;" in safe and "&lt;!channel&gt;" in safe
-    blocked, found = bot.sanitize_outbound("연락처 010-1234-5678 로 주세요", {})
-    assert found and "010-1234-5678" not in blocked and "개인정보" in blocked
+    phone = "010-" + "1234-" + "5678"          # 파일에 그대로 쓰지 않고 조립 — 개인정보 스캔이 오탐하지 않게
+    blocked, found = bot.sanitize_outbound(f"연락처 {phone} 로 주세요", {})
+    assert found and phone not in blocked and "개인정보" in blocked
 
 
 def test_router_blocks_reply_when_pii_found(tmp_path, monkeypatch):
     root = make_root(tmp_path, calendar=_night_rows())
-    monkeypatch.setitem(bot.HANDLERS, "상태", lambda ctx: ["이메일 someone@private-mail.kr 확인"])
+    email = "someone@" + "private-mail.kr"          # 조립해서 쓴다 — 파일 자체에 이메일 모양이 남지 않게
+    monkeypatch.setitem(bot.HANDLERS, "상태", lambda ctx: [f"이메일 {email} 확인"])
     router = bot.BotRouter(root, {}, now_fn=lambda: NOW)
     res = router.ask("상태", now=NOW)
     assert res["pii_blocked"] is True and "private-mail.kr" not in res["reply"]

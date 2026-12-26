@@ -400,3 +400,11 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
   ③ **금융 데이터 재검증**: 단위 허용 목록(`UNIT_ALLOWED`: USD/KRW 는 원·KRW 계열만, JPY/100KRW 는 `원/100엔`·`KRW/100JPY` 만 — `USD/100JPY` 거부) · 자산 기본 범위는 단계 기준을 설정하지 않아도 항상 적용(GOLD `USD/oz` 100~20000 · SOX `pt` 100~50000) · `validate_signals` 가 저장된 fx·자산 레코드의 값·단위·라벨·기준·단계·심각도를 수집 때와 **같은 규칙으로 다시 계산해** 다르면 거부(뉴스는 키워드 기준보다 낮은 심각도 거부). 설정 규칙을 바꾸면 옛 스냅샷은 통과하지 못한다(다시 수집).
   ④ **뉴스 발행 시각**: Atom 의 `updated`(수정 시각)는 발행 시각으로 쓰지 않는다 — `published`/`pubDate`/`dc:date` 만 `published_at`. `updated` 만 있는 항목은 `missing_published` 로 격리.
   ⑤ **공통 `--dry-run`**: `--collect-signals` 는 `--dry-run` 과 `--signals-dry-run` 둘 다 저장·live 수집을 막는다(`--dry-run` + live 는 종료 코드 2).
+
+## v21 — 대화형 봇 명령 라우터 (`src/debate/bot_commands.py`)
+
+- **명령 8종(결정론적 · 읽기 전용 · 유료 호출 0)** — `상태`(임대·hold·대기/보류·회로 차단기·예산·아카이브·무료 플랜·시그널 요약) · `근무`(7일 3교대 — 나이트 20:00 보정·최대 12시간·겹침 합집합·최근 7일) · `카드`(신선한 스냅샷일 때만 실적·마감, 48시간 초과면 오래됐다고만 답하고 숫자를 보여 주지 않음) · `시그널`(최신 검증 환율·반도체·정책 — 출처·시각·링크, 오래된 항목 제외) · `브리핑`(지금 스냅샷으로 조립한 통합 브리핑 미리보기) · `주간`(주간 브리핑 미리보기) · `무료전환`(D-day·90일 경계·아카이브 manifest·점검표) · `도움말`. 별칭·`<@봇>` 멘션·대괄호·존댓말 꼬리(`상태요`)를 받아 준다.
+- **안전 규칙** — ① 읽기 전용(셸·파일 쓰기·LLM·HTTP 없음). ② `BOT_ALLOWED_USERS` · `BOT_ALLOWED_CHANNELS` 가 **설정돼 있으면 fail-closed**(목록 밖 차단, 설정했는데 빈 값이면 전부 차단). ③ 이벤트 ID 중복 제거(최근 512개 — `event_id` 없으면 `team:channel:ts`). ④ 사용자별 쿨다운(기본 3초)·속도 제한(기본 60초에 5회) — `BOT_COOLDOWN_SECONDS` · `BOT_RATE_MAX` · `BOT_RATE_WINDOW_SECONDS`, 잘못된 값은 ValueError. ⑤ 응답 2800자 절단 · HTML 이스케이프·멘션 무력화 · 내보내기 전 `pii_guard.scan_text` 검사에서 걸리면 응답 자체를 보내지 않고 안전 문구로 대체(값 비노출).
+- **기본 OFF** — `.env` `BOT_COMMANDS_ENABLED=1` 이어야 Slack 이벤트(`--bot-dry-run`)에 답한다. 로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작하며, 허용 목록이 설정돼 있으면 CLI 도 똑같이 대조한다(`--ask-user` · `--ask-channel` 기본 `local-cli`).
+- **CLI** — `--ask "<문장>" [--ask-user ID] [--ask-channel ID] [--ask-now ISO] [--ask-json]` · `--bot-dry-run event.json`(Slack Events API 페이로드 한 건 드라이런 — 게시 0) · 무시 대상: `bot_id`·`bot_message`·`message_changed`·`USLACKBOT`·지원하지 않는 이벤트·`missing_event_id`(차단).
+- **`tests/test_jarvis_v21.py` (44건)** — 명령 정규화 19종 · 8개 명령 응답(상태/보류/임대 만료/회로 열림/근무 보정·12시간/카드 신선·오래됨·없음/시그널 신선·오래됨·없음·손상/브리핑·주간/무료전환/도움말·모름) · 손상 스냅샷 생존 · 읽기 전용(파일 무변경) · 허용 목록 fail-closed · 이벤트 필터·enabled 게이트 · 중복 이벤트 · 쿨다운·속도 제한 · 잘못된 env · 절단 · XSS/멘션/PII 차단 · dry-run 어댑터 · CLI(--ask/JSON/허용 목록/--bot-dry-run).
