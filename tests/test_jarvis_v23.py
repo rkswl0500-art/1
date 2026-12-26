@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from debate import daily_digest, signals, signals_live
+from debate import weekly_brief, daily_digest, signals, signals_live
 from debate.jarvis import Daemon, Demo
 
 KST = timezone(timedelta(hours=9))
@@ -296,7 +296,9 @@ def test_templates_fx_rss_bill_and_json_feed(tmp_path):
     saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
     signals.validate_signals(saved, now=NOW, env=ENV0)
     assert (out / "signals.json").stat().st_mode & 0o777 == 0o600
-    assert not (out / signals_live.CACHE_NAME).exists()      # 픽스처 모드는 캐시를 쓰지 않는다
+    # 픽스처 모드도 마지막 성공 항목 캐시를 남긴다(실패한 출처 복구용) — 외부 호출 0 · etag 없음
+    fixture_cache = json.loads((out / signals_live.CACHE_NAME).read_text(encoding="utf8"))
+    assert fixture_cache["adapters"] and all(e.get("etag") is None for e in fixture_cache["adapters"].values())
 
 
 def test_fixture_missing_and_all_failed_keeps_existing_snapshot(tmp_path):
@@ -757,7 +759,7 @@ def test_partial_update_keeps_fresh_records_of_failed_source(tmp_path):
     later = NOW + timedelta(minutes=10)
     second = signals_live.refresh_before_brief(registry_path, out, now=later, env=ENV0, fixture_dir=fx2)
     assert second["written"] is True and second["partial"] is True
-    assert any("부분 갱신" in n and "기존 신선 데이터 1건" in n for n in second["notices"])
+    assert any("부분 갱신" in n and "직전 신선 데이터 1건" in n for n in second["notices"])
     saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
     by_id = {r["id"]: r for r in saved["signals"]}
     assert by_id["fx:usd_krw"]["value"] == 1335.10            # 새 값
@@ -803,3 +805,159 @@ def test_spread_uses_only_fresh_sources_and_lists_stale_separately():
     bad2["signals"][0]["spread"].pop("stale_sources")
     with pytest.raises(signals.SignalError, match="spread"):
         signals.validate_signals(bad2, now=NOW, env=ENV0)
+
+
+# ── v23 리뷰 2 보강 (아스트라 3건) ────────────────────────────────────────────────
+def test_spread_equal_values_across_two_fresh_sources_is_valid():
+    items = [
+        _fx_item(1332.78, NOW - timedelta(minutes=30), source="환율 A", url="https://example.com/a"),
+        _fx_item(1332.78, NOW - timedelta(minutes=10), source="환율 B", url="https://example.com/b"),
+    ]
+    collected = signals.collect_payloads([("x", items)], now=NOW, env=ENV0)
+    rec = collected["signals"][0]
+    assert rec["spread"]["min"] == rec["spread"]["max"] == 1332.78
+    assert rec["spread"]["spread_pct"] == 0 and rec["spread"]["conflict"] is False and rec["spread"]["sources"] == 2
+    clean = {k: v for k, v in collected.items() if not k.startswith("_")}
+    summary = signals.validate_signals(clean, now=NOW, env=ENV0)
+    assert summary["signals"] == 1 and not any("차이" in w for w in summary["warnings"])
+    # 값이 같은데 차이를 0 이 아닌 값으로 적으면 거부
+    bad = json.loads(json.dumps(clean))
+    bad["signals"][0]["spread"]["spread_pct"] = 0.5
+    with pytest.raises(signals.SignalError, match="spread"):
+        signals.validate_signals(bad, now=NOW, env=ENV0)
+
+
+def test_partial_update_same_pair_keeps_spread_and_is_shown_in_briefing(tmp_path):
+    adapters = [
+        {"id": "fx-usd-a", "template": "fx_json", "url": "https://fx.example.com/a.json", "source": "환율 A",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-usd-b", "template": "fx_json", "url": "https://fx.example.com/b.json", "source": "환율 B",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-usd-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW - timedelta(minutes=30))}))
+    (fx1 / "fx-usd-b.json").write_text(json.dumps({"rate": 1339.40, "updated_at": _iso(NOW - timedelta(minutes=20))}))
+    first = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV0, fixture_dir=fx1)
+    assert first["written"] is True and first["usable"] == 1 and first["partial"] is False
+    saved1 = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    assert saved1["signals"][0]["spread"]["conflict"] is True and saved1["signals"][0]["spread"]["sources"] == 2
+    # 다음 주기: A 는 새 값 1335.0, B 는 누락(실패) → 같은 통화쌍 B 의 직전 값으로 스프레드를 다시 계산
+    fx2 = tmp_path / "fx2"
+    fx2.mkdir()
+    (fx2 / "fx-usd-a.json").write_text(json.dumps({"rate": 1335.00, "updated_at": _iso(NOW)}))
+    later = NOW + timedelta(minutes=10)
+    second = signals_live.refresh_before_brief(registry_path, out, now=later, env=ENV0, fixture_dir=fx2)
+    assert second["written"] is True and second["partial"] is True
+    assert any("부분 갱신" in n and "직전 신선 데이터 1건" in n for n in second["notices"])
+    saved2 = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    rec = saved2["signals"][0]
+    assert rec["value"] == 1335.00
+    spread = rec["spread"]
+    assert spread["min"] == 1335.00 and spread["max"] == 1339.40 and spread["sources"] == 2
+    assert spread["conflict"] is True and spread["stale_sources"] == []
+    assert saved2["partial"] == {"sources": ["환율 B"], "fallback_items": 1}
+    summary = signals.validate_signals(saved2, now=later, env=ENV0)
+    assert any("부분 갱신" in w for w in summary["warnings"])
+    # 부분 갱신 사실이 실제 브리핑(통합·주간)에도 표시된다
+    block = daily_digest.signal_lines(saved2, later, env=ENV0)
+    text = "\n".join(block["lines"])
+    assert "부분 갱신" in text and "출처 1곳" in text and "값 차이가" in text
+    assert any("부분 갱신" in w for w in block["warnings"])
+    weekly = weekly_brief.build_weekly(later, signals=saved2, env=ENV0)
+    weekly_text = "\n".join(next(s for s in weekly["sections"] if s["id"] == "signals")["lines"])
+    assert "부분 갱신" in weekly_text and "값 차이가" in weekly_text
+    # partial 변조는 거부
+    bad = json.loads(json.dumps(saved2))
+    bad["partial"] = {"sources": [], "fallback_items": 1}
+    with pytest.raises(signals.SignalError, match="partial"):
+        signals.validate_signals(bad, now=later, env=ENV0)
+    bad2 = json.loads(json.dumps(saved2))
+    bad2["partial"] = {"sources": ["x"], "fallback_items": 1, "extra": 1}
+    with pytest.raises(signals.SignalError, match="partial"):
+        signals.validate_signals(bad2, now=later, env=ENV0)
+
+
+def test_http200_with_missing_rate_field_is_failure_not_success(tmp_path):
+    adapters = [
+        {"id": "fx-usd-a", "template": "fx_json", "url": "https://fx.example.com/a.json", "source": "환율 A",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-usd-b", "template": "fx_json", "url": "https://fx.example.com/b.json", "source": "환율 B",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-usd-a.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW - timedelta(minutes=30))}))
+    (fx1 / "fx-usd-b.json").write_text(json.dumps({"rate": 1339.40, "updated_at": _iso(NOW - timedelta(minutes=30))}))
+    assert signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV0, fixture_dir=fx1)["written"]
+    # A: 200 이지만 rate 필드 없음 → parse 실패로 분류되고, A 의 직전 신선 값이 유지된다(부분 갱신)
+    fx2 = tmp_path / "fx2"
+    fx2.mkdir()
+    (fx2 / "fx-usd-a.json").write_text(json.dumps({"updated_at": _iso(NOW + timedelta(minutes=5))}))
+    (fx2 / "fx-usd-b.json").write_text(json.dumps({"rate": 1339.90, "updated_at": _iso(NOW + timedelta(minutes=5))}))
+    later = NOW + timedelta(minutes=10)
+    second = signals_live.refresh_before_brief(registry_path, out, now=later, env=ENV0, fixture_dir=fx2)
+    assert second["written"] is True and second["partial"] is True
+    res_a = next(a for a in second["adapters"] if a["id"] == "fx-usd-a")
+    assert res_a["ok"] is False and res_a["error"] == "parse"
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    rec = saved["signals"][0]
+    assert rec["value"] == 1339.90 and rec["spread"]["min"] == 1332.78 and rec["spread"]["max"] == 1339.90
+    assert rec["spread"]["sources"] == 2
+    assert saved["partial"] == {"sources": ["환율 A"], "fallback_items": 1}
+
+
+def test_304_rechecks_current_denylist_and_scrubs_cache(tmp_path):
+    adapters = [{"id": "news-a", "template": "json_feed", "url": "https://news.example.com/feed.json", "source": "뉴스 피드"}]
+    registry = signals_live.load_registry(_write_yaml(tmp_path / "r.yaml", _registry(adapters)))
+    out = tmp_path / "snap"
+    feed = {"observed_at": _iso(NOW - timedelta(minutes=5)), "items": [
+        {"title": "알파 수출통제 소식", "url": "https://news.example.com/1", "published_at": _iso(NOW - timedelta(hours=1))},
+        {"title": "반도체 수출통제 동향", "url": "https://news.example.com/2", "published_at": _iso(NOW - timedelta(hours=1))},
+    ]}
+    body = json.dumps(feed).encode()
+    first = signals_live.collect_registry(registry, out_dir=out, now=NOW, env=ENV_LIVE,
+                                          fetcher=_fetcher(_StubHTTP([_resp(body=body, headers={"etag": '"n1"'})])))
+    assert first["written"] is True and len(first["snapshot"]["signals"]) == 2
+    assert "알파" in (out / signals_live.CACHE_NAME).read_text(encoding="utf8")
+    # 금지어 설정 변경 뒤 304 → 캐시 항목을 지금 금지어로 다시 걸러 쓴다·저장한다
+    env_deny = {**ENV_LIVE, "JARVIS_PII_DENYLIST": "알파"}
+    http304 = _StubHTTP([_resp(status=304, body=b"")])
+    second = signals_live.collect_registry(registry, out_dir=out, now=NOW + timedelta(minutes=5), env=env_deny,
+                                            fetcher=_fetcher(http304), write=True)
+    entry = second["adapters"][0]
+    assert entry["ok"] is True and entry["status"] == "not_modified" and entry["items"] == 1
+    assert "알파" not in (out / signals_live.CACHE_NAME).read_text(encoding="utf8")
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    titles = [r["title"] for r in saved["signals"]]
+    assert titles == ["반도체 수출통제 동향"] and "알파" not in json.dumps(saved, ensure_ascii=False)
+    # 모든 캐시 항목이 금지어에 걸리면 304 로 쓰지 않고 캐시에서도 지운다
+    cache = json.loads((out / signals_live.CACHE_NAME).read_text(encoding="utf8"))
+    cache["adapters"]["news-a"]["items"].append({"title": "알파 수출통제 단독", "url": "https://news.example.com/3",
+                                                  "observed_at": _iso(NOW), "source": "뉴스 피드"})
+    (out / signals_live.CACHE_NAME).write_text(json.dumps(cache, ensure_ascii=False), encoding="utf8")
+    env_deny2 = {**ENV_LIVE, "JARVIS_PII_DENYLIST": "알파,동향"}
+    third = signals_live.collect_registry(registry, out_dir=out, now=NOW + timedelta(minutes=10), env=env_deny2,
+                                           fetcher=_fetcher(_StubHTTP([_resp(status=304, body=b"")])), write=True)
+    assert third["adapters"][0]["ok"] is False and third["adapters"][0]["error"] == "not_modified_no_cache"
+    cache_after = json.loads((out / signals_live.CACHE_NAME).read_text(encoding="utf8"))
+    assert "news-a" not in cache_after["adapters"]
+    assert "알파" not in (out / signals_live.CACHE_NAME).read_text(encoding="utf8")
+
+
+def test_spread_warning_hides_stale_source_names_that_fail_pii_scan():
+    phone = "010-" + "1234-" + "5678"
+    rec = {"label": "USD/KRW", "spread": {"min": 1335.0, "max": 1339.4, "spread_pct": 0.33, "sources": 1,
+                                           "min_source": "환율 A", "max_source": "환율 A", "threshold_pct": 0.3,
+                                           "conflict": False, "stale_sources": [phone, "환율 B"]}}
+    line = signals.spread_warning(rec)
+    assert line.startswith("ℹ") and phone not in line and "(이름 숨김)" in line and "오래된 출처 2곳" in line
+    rec2 = {**rec, "spread": {**rec["spread"], "stale_sources": ["환율 B", "환율 C"]}}
+    line2 = signals.spread_warning(rec2)
+    assert "(환율 B, 환율 C)" in line2 and "(이름 숨김)" not in line2
+    deny = {**rec, "spread": {**rec["spread"], "stale_sources": ["비밀단어 출처"]}}
+    assert "비밀단어" not in signals.spread_warning(deny, env={"JARVIS_PII_DENYLIST": "비밀단어"})
