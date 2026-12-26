@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta
 import os
+import sys
 import tempfile
 import httpx
 import time
@@ -13,7 +14,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, daily_digest, fallback, lease, monitor, notify, status
+from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, shifts, snapshots, status
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -1269,6 +1270,82 @@ def snapshots_cli(args):
         raise SystemExit(2)
 
 
+def connectors_cli(args):
+    """--connectors: 읽기 전용 입력 커넥터의 출처·갱신 시각·유효기간을 보여준다(외부 호출 0)."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.connectors_now)
+    cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
+                                    allow_mock=True if args.connectors_mock else None)
+    print(connectors.render_status(cs))
+    if cs.degraded():
+        raise SystemExit(2)          # 깨진 커넥터(ok=False)는 조용히 넘기지 않는다
+    return cs
+
+
+def _fail2(message):
+    """CLI 입력 오류 — stderr 에 이유를 쓰고 종료 코드 2로 끝낸다."""
+    print(message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def shift_plan_cli(args):
+    """--shift-plan: 3교대 출퇴근·수면 창·출근 준비 창·피로도 계산 (외부 호출 0).
+
+    데이터 없음(none)·손상(ok=False)·정상 빈 일정·Mock 을 구분한다:
+      - 없음 → “캘린더 데이터 없음 — 계산할 수 없습니다”(샘플을 몰래 쓰지 않음)
+      - 손상 → stderr + 종료 코드 2
+      - Mock → `--connectors-mock`(또는 JARVIS_CONNECTORS_MOCK=1) 명시 시에만, 가짜라고 표시
+    """
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.shift_now)
+    if not 1 <= args.shift_lead <= 1440:
+        _fail2("--shift-lead: 1~1440 분 범위가 아닙니다")
+    source_label = "file"
+    if args.shift_calendar:
+        path = Path(args.shift_calendar)
+        if not path.is_file():
+            _fail2(f"출퇴근 계획 입력 오류: 캘린더 파일이 없습니다 ({path})")
+        try:
+            rows = daily_digest.load_json(path)
+            snapshots.validate_calendar(rows, now=now)      # v12 검증기를 그대로 적용(빈/비정상 일정 거부)
+        except (daily_digest.DigestInputError, snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
+            _fail2(f"출퇴근 계획 입력 오류: {exc}")
+    else:
+        cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
+                                        allow_mock=True if args.connectors_mock else None)
+        info = cs.info[connectors.CALENDAR]
+        if not info.ok:
+            _fail2(f"출퇴근 계획 입력 오류: 캘린더 손상 — {info.error}")
+        if info.source == "none":
+            rows = None                       # 데이터 없음 — 샘플로 대신하지 않는다
+        else:
+            rows = cs.calendar.events(now - timedelta(days=7), now + timedelta(days=14))
+            source_label = info.source
+    coverage = None
+    if args.shift_coverage_start or args.shift_coverage_end:
+        if not (args.shift_coverage_start and args.shift_coverage_end):
+            _fail2("--shift-coverage-start 와 --shift-coverage-end 는 함께 주어야 합니다")
+        try:
+            cov_start = datetime.fromisoformat(args.shift_coverage_start.strip().replace("Z", "+00:00"))
+            cov_end = datetime.fromisoformat(args.shift_coverage_end.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail2("--shift-coverage-start/--shift-coverage-end: ISO 시각이 아닙니다")
+        if cov_start.tzinfo is None:
+            cov_start = cov_start.replace(tzinfo=calendar.KST)
+        if cov_end.tzinfo is None:
+            cov_end = cov_end.replace(tzinfo=calendar.KST)
+        coverage = (cov_start, cov_end)
+    try:
+        p = shifts.plan(rows, now, lead_minutes=args.shift_lead, coverage=coverage)
+    except (ValueError, KeyError, TypeError) as exc:
+        _fail2(f"출퇴근 계획 입력 오류: {type(exc).__name__}: {exc}")
+    if source_label == "mock":
+        print("ℹ Mock 캘린더(리플레이·드라이런 전용 가짜 데이터)로 계산했습니다.")
+    print(shifts.render_text(p))
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
@@ -1363,7 +1440,33 @@ def main():
                         help="raw-budget.json 에 limit_tokens 가 없을 때 채울 데일리 토큰 한도 (DAILY_TOKENS)")
     parser.add_argument("--budget-limit-usd", default=None,
                         help="raw-budget.json 에 limit_usd 가 없을 때 채울 데일리 USD 한도 (DAILY_USD)")
+    parser.add_argument("--connectors", action="store_true",
+                        help="읽기 전용 입력 커넥터 상태(출처·갱신 시각·유효기간) 출력 (외부 호출 0)")
+    parser.add_argument("--connectors-dir", default=None, metavar="DIR",
+                        help="커넥터 스냅샷 폴더 (기본 JARVIS_CONNECTORS_DIR)")
+    parser.add_argument("--connectors-now", default=None, metavar="ISO",
+                        help="--connectors 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--connectors-mock", action="store_true",
+                        help="리플레이·드라이런용 Mock 소스 허용 (실운영에서는 쓰지 않음)")
+    parser.add_argument("--shift-plan", action="store_true",
+                        help="3교대 출퇴근·수면 창·준비 창·피로도 계산 (외부 호출 0)")
+    parser.add_argument("--shift-calendar", default=None, metavar="FILE",
+                        help="--shift-plan 캘린더 스냅샷 JSON (없으면 커넥터 또는 샘플)")
+    parser.add_argument("--shift-now", default=None, metavar="ISO",
+                        help="--shift-plan 기준 시각 (예: 2026-12-28T07:00:00+09:00)")
+    parser.add_argument("--shift-lead", type=int, default=60, metavar="MIN",
+                        help="--shift-plan 출근 준비 창(분, 기본 60)")
+    parser.add_argument("--shift-coverage-start", default=None, metavar="ISO",
+                        help="--shift-plan 캘린더를 조회한 범위의 시작(7일 주간 근무시간 계산용 — 끝과 함께)")
+    parser.add_argument("--shift-coverage-end", default=None, metavar="ISO",
+                        help="--shift-plan 캘린더를 조회한 범위의 끝(시작과 함께)")
     args = parser.parse_args()
+    if args.connectors:
+        connectors_cli(args)
+        return
+    if args.shift_plan:
+        shift_plan_cli(args)
+        return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)
         return
