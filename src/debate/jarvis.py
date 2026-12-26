@@ -688,16 +688,25 @@ class Daemon:
             return None
         if ":log:" in key:
             return None
+        # v17 보강 5 — 회차 접미사(#r2…)는 메시지 ID 용도다. 재검증은 **논리적 부모 키**로 비교한다.
+        base, sep, round_part = key.rpartition("#r")
+        if sep and round_part.isdigit():
+            key = base
         return key
 
     def _calendar_job_allowed(self, key) -> bool:
-        """일정 알림은 이번 틱 `calendar.detect` 유효 키인지, 파생 대응안 토론은 부모 일정이 아직 살아있는지(행에 있고 종료 전)."""
+        """일정 알림은 이번 틱 `calendar.detect` 유효 키인지, 파생 대응안 토론은 부모 일정이 아직 살아있는지(행에 있고 종료 전).
+
+        회차별 메시지 키(`… #r2`)도 **논리적 부모 키**로 정규화해 비교한다(메시지 ID 에만 회차를 유지).
+        """
         if not self._calendar_checked:
             return False
+        parent = self._calendar_parent_key(key)
+        if parent is None:
+            return False
         if isinstance(key, str) and key.startswith("debate:calendar:"):
-            parent = self._calendar_parent_key(key)
             return parent in (self._calendar_alive_keys or set())
-        return key in (self._calendar_valid_keys or set())
+        return parent in (self._calendar_valid_keys or set())
 
     def _calendar_entry_allowed(self, entry) -> bool:
         """폴백 큐 항목이 지금 전달돼도 되는지 — 일정 알림(과 파생 토론)은 이번 틱 조회 결과로만 내보낸다(fail-closed).

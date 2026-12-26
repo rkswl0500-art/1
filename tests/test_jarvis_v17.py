@@ -670,3 +670,63 @@ async def test_fallback_queued_imminent_alert_resurfaces_after_temporary_resolut
     assert amb[0]["status"] == "delivered"
     assert len([p for p in web.posts if "임박 일정 알림" in (p["text"] or "")]) == 1
     assert key in app.state["done"]
+
+
+async def test_reactivated_p0_round2_recognized_by_revalidation_and_recovers_after_503(tmp_path):
+    """회차 키(#r2)도 논리 부모로 재검증된다: 정상 일정의 #r2 폴백 항목은 허용, 부모가 없으면 취소."""
+    assert Daemon._calendar_parent_key("calendar:ev1:u1#r2") == "calendar:ev1:u1"
+    assert Daemon._calendar_parent_key("debate:calendar:ev1:u1#r2") == "calendar:ev1:u1"
+    assert Daemon._calendar_parent_key("calendar:ev1:u1#r2:log:abcd1234") is None
+    assert Daemon._calendar_parent_key("calendar:ev1:u1#notround") == "calendar:ev1:u1#notround"
+
+    base = datetime(2026, 12, 29, 8, 0, tzinfo=KST)
+    shift = _row("데이", base, 12, rid="sh1", updated="u1")
+    meeting = _row("회의", base + timedelta(hours=2, minutes=30), 1, rid="ev1", updated="u1")   # 10:30~11:30
+
+    class SwitchCalendar:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def events(self, start, end):
+            return list(self.rows)
+
+    class FlakyWeb(RecordingWeb):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def post(self, channel, text, **kwargs):
+            if self.fail:
+                self.attempts.append({"text": text})
+                raise RuntimeError("Slack 503 service unavailable")
+            return await super().post(channel, text, **kwargs)
+
+    key = "calendar:ev1:u1"
+    web = FlakyWeb()
+    source = SwitchCalendar([shift, meeting])
+    clock = Clock(base)
+    app = Daemon(tmp_path, web, Demo_ledger(),
+                 _env(WATCH_SLACK="0", FALLBACK_AFTER="2", FALLBACK_COOLDOWN_S="1"), True,
+                 calendar_source=source, clock=clock)
+    await app.tick()                                             # 08:00 P1 충돌 → 503 → 큐 보관(회차 1)
+    first = next(e for e in app.notifier.entries if e.get("key") == key)
+    assert first["status"] == "queued"
+    clock.now = base + timedelta(minutes=5)
+    source.rows = [meeting]                                      # 일시적 해소 → 큐 항목 취소 · done 제거
+    await app.tick()
+    assert first["status"] == "cancelled" and key not in app.state["done"]
+    # 08:45 임박 P0 (회차 2) — 이번엔 Slack 이 503 이라 폴백 큐에 새 회차 ID 로 보관된다
+    clock.now = base + timedelta(minutes=45)
+    source.rows = [shift, meeting]
+    await app.tick()
+    round2 = [e for e in app.notifier.entries if e.get("key") == f"{key}#r2"]
+    assert len(round2) == 1 and round2[0]["status"] == "queued"
+    assert round2[0]["id"] != first["id"] and not round2[0]["id"].endswith("-2")
+    # 다음 틱: Slack 복구 — 회차 2 폴백 항목은 정상 일정의 #r2 라 재검증을 통과해 그대로 전달된다(1회)
+    web.fail = False
+    clock.now = base + timedelta(minutes=50)
+    await app.tick()
+    assert round2[0]["status"] == "delivered"
+    urgent = [p for p in web.posts if "임박 일정 알림" in (p["text"] or "") and "회의" in (p["text"] or "")]
+    assert len(urgent) == 1
+    assert (urgent[0].get("metadata") or {}).get("event_payload", {}).get("id") == round2[0]["id"]
