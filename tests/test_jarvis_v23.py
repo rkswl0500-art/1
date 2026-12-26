@@ -601,3 +601,205 @@ def test_refresh_notices_include_spread_warning(tmp_path):
     assert any("출처 2곳" in n and "0.497%" in n for n in res["notices"])
     saved = json.loads((tmp_path / "snap" / "signals.json").read_text(encoding="utf8"))
     assert "_warnings" not in saved and saved["signals"][0]["spread"]["conflict"] is True
+
+
+# ── v23 리뷰 1 보강 (아스트라 5건) ───────────────────────────────────────────────
+def test_real_fetcher_construction_path_works_without_injected_fetcher(tmp_path, monkeypatch):
+    """fetcher 를 주입하지 않는 실전 경로(기본 PublicFetcher 생성)에서 AttributeError 없이 동작해야 한다."""
+    adapters = [{"id": "fx-a", "template": "fx_json", "url": "https://fx.example.com/usd.json",
+                 "source": "환율 A", "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"}]
+    registry = signals_live.load_registry(_write_yaml(tmp_path / "r.yaml", _registry(adapters)))
+    body = json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}).encode()
+    seen = []
+
+    def fake_get(url, timeout_s, max_bytes, connect_ip, extra_headers=None):
+        seen.append((url, connect_ip))
+        return 200, {"content-type": "application/json"}, body
+
+    monkeypatch.setattr(signals, "_default_http_get", fake_get)
+    monkeypatch.setattr(signals, "_default_resolver", lambda host: ["93.184.216.34"])
+    out = tmp_path / "snap"
+    res = signals_live.collect_registry(
+        registry, out_dir=out, now=NOW,
+        env={**ENV_LIVE, "SIGNALS_BREAKER_PATH": str(tmp_path / "state" / "breaker.json")})
+    assert res["written"] is True and res["adapters"][0]["status"] == "ok"
+    assert seen and seen[0][1] == "93.184.216.34"
+    assert (tmp_path / "state" / "breaker.json").parent.is_dir()
+    # SIGNALS_BREAKER_PATH 를 안 주면 out_dir 상위 폴더의 breaker.json (state/snapshots → state/breaker.json)
+    res2 = signals_live.collect_registry(registry, out_dir=tmp_path / "snap2", now=NOW, env=ENV_LIVE)
+    assert res2["written"] is True
+
+
+def test_dry_run_blocks_network_and_never_writes(tmp_path):
+    adapters = [{"id": "fx-a", "template": "fx_json", "url": "https://fx.example.com/usd.json",
+                 "source": "환율 A", "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"}]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    old = signals.build_snapshot([("x", [_fx_item(1300.0, NOW - timedelta(hours=1), source="옛")])], now=NOW, env=ENV0)
+    signals.write_snapshot(old, out)
+    before = (out / "signals.json").read_text(encoding="utf8")
+    called = []
+
+    class _Boom:
+        def __call__(self, url, timeout_s, max_bytes, extra_headers):
+            called.append(url)
+            raise AssertionError("dry-run 에서 실네트워크를 부르면 안 됩니다")
+
+    # 드라이런 + 픽스처 없음: SIGNALS_ENABLED=1 이어도 실네트워크를 쓰지 않고 아무것도 저장하지 않는다
+    res = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV_LIVE, fetcher=_fetcher(_Boom()),
+                                            dry_run=True)
+    assert res["status"] == "dry_run" and res["written"] is False and called == []
+    assert any("드라이런" in n for n in res["notices"])
+    assert (out / "signals.json").read_text(encoding="utf8") == before
+    # 드라이런 + 픽스처: 수집하되 signals.json·캐시 둘 다 쓰지 않는다
+    fixture = _mk_fixture(tmp_path, "fx-a", {"rate": 1332.78, "updated_at": _iso(NOW)})
+    files_before = sorted(p.name for p in out.iterdir())
+    res2 = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV_LIVE, fixture_dir=fixture,
+                                             dry_run=True)
+    assert res2["status"] == "dry_run" and res2["written"] is False and res2["usable"] == 1
+    assert (out / "signals.json").read_text(encoding="utf8") == before
+    assert sorted(p.name for p in out.iterdir()) == files_before
+
+
+def test_cli_fixture_mode_does_not_write_production_snapshot(tmp_path):
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry())
+    fixture = _mk_fixture(tmp_path, "fx-a", {"rate": 1332.78, "updated_at": _iso(NOW)})
+    prod = tmp_path / "state" / "snapshots"
+    prod.mkdir(parents=True)
+    sentinel = '{"sentinel": true}'
+    (prod / "signals.json").write_text(sentinel, encoding="utf8")
+    base = [sys.executable, "-m", "debate.jarvis", "--refresh-before-brief", "--signals-registry", str(registry_path),
+            "--signals-fixture-dir", str(fixture), "--signals-now", _iso(NOW)]
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0",
+           "DIGEST_SNAPSHOT_DIR": str(prod)}
+    # --signals-out 없이 픽스처 모드 → 운영 signals.json 에 미저장
+    proc = subprocess.run(base, cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "운영 signals.json 에 저장하지 않았습니다" in proc.stdout
+    assert (prod / "signals.json").read_text(encoding="utf8") == sentinel
+    assert not (prod / signals_live.CACHE_NAME).exists()
+    # --dry-run + --signals-out → 그 폴더에도 저장하지 않는다
+    dry_out = tmp_path / "dry"
+    proc2 = subprocess.run(base + ["--dry-run", "--signals-out", str(dry_out)], cwd=tmp_path, capture_output=True,
+                           text=True, timeout=60, env=env)
+    assert proc2.returncode == 0 and "드라이런" in proc2.stdout
+    assert not (dry_out / "signals.json").exists()
+    # --signals-out 을 명시하면 그 폴더에만 저장
+    proc3 = subprocess.run(base + ["--signals-out", str(dry_out)], cwd=tmp_path, capture_output=True, text=True,
+                           timeout=60, env=env)
+    assert proc3.returncode == 0 and (dry_out / "signals.json").is_file()
+    assert (prod / "signals.json").read_text(encoding="utf8") == sentinel
+
+
+def test_cache_excludes_pii_items_and_binds_adapter_fingerprint(tmp_path):
+    phone = "010-" + "1234-" + "5678"
+    adapters = [{"id": "news-a", "template": "json_feed", "url": "https://news.example.com/feed.json", "source": "뉴스 피드"}]
+    registry = signals_live.load_registry(_write_yaml(tmp_path / "r.yaml", _registry(adapters)))
+    out = tmp_path / "snap"
+    body = json.dumps({"observed_at": _iso(NOW - timedelta(minutes=5)), "items": [
+        {"title": "ASML EUV 수출통제 소식", "url": "https://news.example.com/1",
+         "published_at": _iso(NOW - timedelta(hours=1))},
+        {"title": f"수출통제 문의 {phone}", "url": "https://news.example.com/2",
+         "published_at": _iso(NOW - timedelta(hours=1))},
+    ]}).encode()
+    http = _StubHTTP([_resp(body=body, headers={"etag": '"n1"'})])
+    res = signals_live.collect_registry(registry, out_dir=out, now=NOW, env=ENV_LIVE, fetcher=_fetcher(http))
+    assert res["written"] is True
+    assert sorted(q["reason"] for q in res["snapshot"]["quarantined"]) == ["pii"]
+    cache_text = (out / signals_live.CACHE_NAME).read_text(encoding="utf8")
+    assert phone not in cache_text and "1234" not in cache_text      # 개인정보 항목은 캐시에 남지 않는다
+    cache = json.loads(cache_text)
+    entry = cache["adapters"]["news-a"]
+    assert len(entry["items"]) == 1 and entry["fingerprint"] == signals_live.adapter_fingerprint(registry["adapters"][0])
+    # 같은 URL·같은 id 라도 통화쌍이 바뀌면(USD/KRW → JPY/100KRW) 지문 불일치 → 캐시 재사용 금지
+    adapters_usd = [{"id": "fx-a", "template": "fx_json", "url": "https://fx.example.com/usd.json",
+                     "source": "환율 A", "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at", "unit": "원"}]
+    reg_usd = signals_live.load_registry(_write_yaml(tmp_path / "usd.yaml", _registry(adapters_usd)))
+    out2 = tmp_path / "snap2"
+    usd_body = json.dumps({"rate": 1332.78, "updated_at": _iso(NOW)}).encode()
+    signals_live.collect_registry(reg_usd, out_dir=out2, now=NOW, env=ENV_LIVE,
+                                  fetcher=_fetcher(_StubHTTP([_resp(body=usd_body, headers={"etag": '"u1"'})])))
+    adapters_jpy = [{"id": "fx-a", "template": "fx_json", "url": "https://fx.example.com/usd.json",
+                     "source": "환율 A", "pair": "JPY/100KRW", "rate_field": "rate", "time_field": "updated_at",
+                     "unit": "원/100엔"}]
+    reg_jpy = signals_live.load_registry(_write_yaml(tmp_path / "jpy.yaml", _registry(adapters_jpy)))
+    http304 = _StubHTTP([_resp(status=304, body=b"")])
+    res2 = signals_live.collect_registry(reg_jpy, out_dir=out2, now=NOW, env=ENV_LIVE, fetcher=_fetcher(http304))
+    assert http304.calls[0]["headers"] == {}                    # 지문이 다르면 조건부 헤더 없이 새로 요청
+    assert res2["adapters"][0]["ok"] is False                    # 304 를 옛 USD 캐시로 채우지 않는다
+    assert res2["snapshot"]["signals"] == []
+    # 지문 없는 옛 캐시 항목은 읽지 않는다
+    legacy = {"schema": 1, "adapters": {"fx-a": {"url": "https://fx.example.com/usd.json", "etag": '"u1"',
+                                                 "items": [{"rate": 1332.78}]}}}
+    (out2 / signals_live.CACHE_NAME).write_text(json.dumps(legacy), encoding="utf8")
+    assert signals_live.load_cache(out2)["adapters"] == {}
+
+
+def test_partial_update_keeps_fresh_records_of_failed_source(tmp_path):
+    adapters = [
+        {"id": "fx-usd", "template": "fx_json", "url": "https://fx.example.com/usd.json", "source": "환율 A",
+         "pair": "USD/KRW", "rate_field": "rate", "time_field": "updated_at"},
+        {"id": "fx-jpy", "template": "fx_json", "url": "https://fx.example.com/jpy.json", "source": "환율 B",
+         "pair": "JPY/100KRW", "rate_field": "rate", "time_field": "updated_at"},
+    ]
+    registry_path = _write_yaml(tmp_path / "r.yaml", _registry(adapters))
+    out = tmp_path / "snap"
+    fx1 = tmp_path / "fx1"
+    fx1.mkdir()
+    (fx1 / "fx-usd.json").write_text(json.dumps({"rate": 1332.78, "updated_at": _iso(NOW - timedelta(minutes=30))}))
+    (fx1 / "fx-jpy.json").write_text(json.dumps({"rate": 825.58, "updated_at": _iso(NOW - timedelta(minutes=30))}))
+    first = signals_live.refresh_before_brief(registry_path, out, now=NOW, env=ENV0, fixture_dir=fx1)
+    assert first["written"] is True and first["usable"] == 2 and first["partial"] is False
+    # 다음 주기: USD 는 새 값, JPY 는 실패(타임아웃/누락) → USD 새 값 + JPY 기존 신선 데이터 유지
+    fx2 = tmp_path / "fx2"
+    fx2.mkdir()
+    (fx2 / "fx-usd.json").write_text(json.dumps({"rate": 1335.10, "updated_at": _iso(NOW)}))
+    later = NOW + timedelta(minutes=10)
+    second = signals_live.refresh_before_brief(registry_path, out, now=later, env=ENV0, fixture_dir=fx2)
+    assert second["written"] is True and second["partial"] is True
+    assert any("부분 갱신" in n and "기존 신선 데이터 1건" in n for n in second["notices"])
+    saved = json.loads((out / "signals.json").read_text(encoding="utf8"))
+    by_id = {r["id"]: r for r in saved["signals"]}
+    assert by_id["fx:usd_krw"]["value"] == 1335.10            # 새 값
+    assert by_id["fx:jpy_100krw"]["value"] == 825.58           # 실패한 출처 B 의 기존 신선 데이터 유지
+    assert by_id["fx:jpy_100krw"]["source"] == "환율 B"
+    signals.validate_signals(saved, now=later, env=ENV0)
+
+
+def test_spread_uses_only_fresh_sources_and_lists_stale_separately():
+    items = [
+        _fx_item(1200.00, NOW - timedelta(days=100), source="옛 출처", url="https://example.com/old"),
+        _fx_item(1332.78, NOW - timedelta(minutes=30), source="환율 A", url="https://example.com/a"),
+        _fx_item(1339.40, NOW - timedelta(minutes=20), source="환율 B", url="https://example.com/b"),
+    ]
+    collected = signals.collect_payloads([("x", items)], now=NOW, env=ENV0)
+    rec = collected["signals"][0]
+    spread = rec["spread"]
+    assert spread["min"] == 1332.78 and spread["max"] == 1339.40 and spread["sources"] == 2
+    assert spread["stale_sources"] == ["옛 출처"] and spread["conflict"] is True
+    assert any("오래된 출처 1곳은 범위에서 제외" in w for w in collected["_warnings"])
+    assert "오래된 출처 1곳 제외" in signals.render_signal_line(rec)
+    clean = {k: v for k, v in collected.items() if not k.startswith("_")}
+    signals.validate_signals(clean, now=NOW, env=ENV0)
+    # 신선한 출처 1곳 + 오래된 출처 1곳 → 범위는 신선한 값 하나(차이 0), 오래된 출처는 따로 안내
+    items2 = [items[0], items[2]]
+    collected2 = signals.collect_payloads([("x", items2)], now=NOW, env=ENV0)
+    rec2 = collected2["signals"][0]
+    spread2 = rec2["spread"]
+    assert spread2["min"] == spread2["max"] == rec2["value"] == 1339.40
+    assert spread2["sources"] == 1 and spread2["spread_pct"] == 0 and spread2["conflict"] is False
+    assert spread2["stale_sources"] == ["옛 출처"]
+    warning2 = signals.spread_warning(rec2)
+    assert warning2.startswith("ℹ") and "오래된 출처 1곳" in warning2
+    clean2 = {k: v for k, v in collected2.items() if not k.startswith("_")}
+    signals.validate_signals(clean2, now=NOW, env=ENV0)
+    assert len(signals.usable_signals(clean2, now=NOW, env=ENV0)) == 1
+    # stale_sources 변조는 거부
+    bad = json.loads(json.dumps(clean2))
+    bad["signals"][0]["spread"]["stale_sources"] = ["a", "a"]
+    with pytest.raises(signals.SignalError, match="stale_sources"):
+        signals.validate_signals(bad, now=NOW, env=ENV0)
+    bad2 = json.loads(json.dumps(clean2))
+    bad2["signals"][0]["spread"].pop("stale_sources")
+    with pytest.raises(signals.SignalError, match="spread"):
+        signals.validate_signals(bad2, now=NOW, env=ENV0)
