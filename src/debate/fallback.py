@@ -484,13 +484,8 @@ class FallbackNotifier:
         delivered = dead = 0
         items: list[dict] = []
         for e in pending:
-            if self._is_expired(e, now):
-                # 기한이 지난 알림은 보내지 않는다(예: 지나간 일정의 임박 알림).
-                e["status"] = "expired"
-                e["expired_at"] = now.isoformat()
-                self._save_queue()
-                continue
             if e.get("status") == "ambiguous":
+                # 불명 항목은 만료보다 이력 대조가 먼저다 — 실제로는 게시됐는데 응답만 유실된 경우를 expired 로 잘못 적지 않는다.
                 verdict, found = await self._reconcile(e)
                 if verdict == "found":
                     e["status"] = "delivered"
@@ -500,6 +495,12 @@ class FallbackNotifier:
                     items.append({"id": e["id"], "ts": e["ts"]})
                     self._save_queue()
                 # 확인하지 못한 불명 항목은 ambiguous 로 둔다 — 자동 재전송 금지(사람이 대조 후 --fallback-approve)
+                continue
+            if self._is_expired(e, now):
+                # 아직 안 나간 대기 항목 중 기한이 지난 것은 보내지 않는다(예: 지나간 일정의 임박 알림·출근 시각이 지난 브리핑).
+                e["status"] = "expired"
+                e["expired_at"] = now.isoformat()
+                self._save_queue()
                 continue
             if self._policy is not None and not self._policy(e):
                 # 지금 정책으로 보낼 수 없는 항목(예: 조용한 시간에 P1)은 큐에 그대로 둔다 — 다음 틱에 다시 판단.
@@ -642,6 +643,10 @@ class FallbackNotifier:
                     return {"ts": None, "fallback": True, "queued_id": prior["id"],
                             "fallback_file": prior.get("payload_file"), "ambiguous": True, "skipped": True}
                 # found → 위에서 처리. 그 밖의 결과는 없으므로 여기 도달하지 않는다.
+            if prior is not None and self._policy is not None and not self._policy(prior):
+                # 대기 중인 같은 키라도 지금 정책(조용한 시간 등)으로 보낼 수 없으면 재전송하지 않는다.
+                return {"ts": None, "fallback": True, "queued_id": prior["id"],
+                        "fallback_file": prior.get("payload_file"), "skipped": True}
             if prior is not None:
                 # 대기 중인 같은 업무 키는 큐에 고정된 최초 payload 를 그대로 다시 보낸다(새 인자로 바꾸지 않는다).
                 channel = prior.get("channel") or channel

@@ -595,3 +595,76 @@ async def test_digest_agenda_restores_shift_collision_warning_and_order(tmp_path
     assert "⚠ 근무 충돌 12/27 21:00~12/27 22:00 주간 회의" in body
     assert body.index("근무 충돌") < body.index("치과")               # 충돌 일정이 앞에
     assert "나이트 12/27 20:00" not in body.split("다음 일정", 1)[1]   # 근무 블록은 일정 섹션에 중복하지 않는다
+
+
+# ── v11 리뷰 2라운드 지적 회귀 테스트 ─────────────────────────────────────────
+async def test_ambiguous_entry_reconciles_before_expiry(tmp_path):
+    web = TimeoutAfterPostWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    expires = datetime(2026, 12, 27, 19, 0, 30, tzinfo=KST).isoformat()
+    n1 = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "5"}, clock=clock)
+    await n1.post("C0CPX0X7BAL", "브리핑", key="briefing:2026-12-27:나이트", expires=expires)
+    assert n1.status()["ambiguous"] == 1
+    # 응답만 유실됐지 실제 게시는 성공 — 만료 시각이 지난 뒤라도 이력 대조가 먼저라 delivered 로 넘어가야 한다
+    web.timeout = False
+    clock.now = datetime(2026, 12, 27, 19, 31, tzinfo=KST)
+    out = await n1.flush_pending("C0CPX0X7BAL", clock.now)
+    assert out is not None and out["delivered"] == 1
+    assert n1.entries[0]["status"] == "delivered" and n1.status()["expired"] == 0
+
+
+async def test_ambiguous_unknown_and_expired_stays_ambiguous_not_expired(tmp_path):
+    web = FlakyBlockWeb(error="read timed out")            # 이력 조회 없음 → unknown
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    expires = datetime(2026, 12, 27, 19, 0, 30, tzinfo=KST).isoformat()
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "5"}, clock=clock)
+    await notifier.post("C1", "브리핑", key="briefing:x", expires=expires)
+    assert notifier.status()["ambiguous"] == 1
+    web.fail = False
+    clock.now = datetime(2026, 12, 27, 19, 31, tzinfo=KST)
+    await notifier.flush_pending("C1", clock.now)
+    assert notifier.entries[0]["status"] == "ambiguous" and notifier.status()["expired"] == 0
+    assert notifier.status()["ambiguous"] == 1 and web.posts == []
+
+
+async def test_digest_briefing_expires_at_shift_start(tmp_path):
+    web = FlakyBlockWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    _write_snapshots(tmp_path)
+    app = Daemon(tmp_path, web, Demo(), _env(), True, calendar_source=_Calendar(_night_rows()), clock=clock)
+    await app.tick()                                           # Slack 503 → 폴백 큐로
+    entry = next(e for e in app.notifier.entries if "출근 60분 전 통합 브리핑" in e["text"])
+    assert entry["expires"] == datetime(2026, 12, 27, 20, 0, tzinfo=KST).isoformat()
+    assert entry["priority"] == "P0" and entry["status"] == "queued"
+    # 출근 시각(20:00)이 지난 뒤 Slack 이 살아나면 — 기한 지난 브리핑은 보내지 않는다
+    web.fail = False
+    clock.now = datetime(2026, 12, 27, 20, 5, tzinfo=KST)
+    await app.tick()
+    assert _digest_posts(web) == []
+    assert app.notifier.status()["expired"] == 1 and app.notifier.status()["queued"] == 0
+
+
+async def test_quiet_policy_applies_before_tick_alert_and_on_post_resend(tmp_path):
+    # 이전 실행에서 P1 알림이 폴백 큐에 쌓여 있는 상태
+    clock = Clock(datetime(2026, 12, 28, 7, 0, tzinfo=KST))
+    seed_web = FlakyBlockWeb()
+    seed = FallbackNotifier(seed_web, tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await seed.post("C0CPX0X7BAL", "P1 예산 경고", key="budget:2026-12-28:80", priority="P1")
+    assert seed.status()["queued"] == 1
+    # 데몬이 허용 도달(paused·warned=False) 상태로 재시작 — 틱 시작 직후 alert() 가 P0 를 게시한다
+    (tmp_path / "state" / "budget.json").write_text(json.dumps(
+        {"day": "2026-12-28", "tokens": 100000, "usd": "0", "paused": True, "warned": False}),
+        encoding="utf8")
+    web = RecordingWeb()
+    env = _env(DIGEST_BRIEFING="0", WATCH_SLACK="0", WATCH_CALENDAR="0",
+               QUIET_START="23:00", QUIET_END="07:30", QUIET_AUTO="0", FALLBACK_AFTER="9")
+    app = Daemon(tmp_path, web, Demo(), env, True, clock=clock)
+    await app.tick()                                           # 07:00 — 23:00~07:30 조용한 시간
+    texts = [p["text"] for p in web.posts]
+    assert any("Daily Cap" in t for t in texts)                # P0 alert 는 게시
+    assert "P1 예산 경고" not in texts                        # P1 은 alert 성공에 끌려 flush 되지 않는다
+    assert app.notifier.status()["queued"] == 1
+    # 조용한 시간이 끝나면 전달된다
+    clock.now = datetime(2026, 12, 28, 7, 31, tzinfo=KST)
+    await app.tick()
+    assert "P1 예산 경고" in [p["text"] for p in web.posts] and app.notifier.status()["queued"] == 0

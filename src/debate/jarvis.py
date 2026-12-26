@@ -472,11 +472,12 @@ class Daemon:
         """
         s = self.state
         work = (next_shift["start"], next_shift["end"], next_shift["kind"])
+        expires = next_shift["start"].isoformat()      # 출근 시각이 지나면 폴백 큐에서도 만료(발송 안 함)
         try:
             markdown, payload = self.compose_digest_briefing(now, calendar_rows, events, mail)
             self.digest_last_error = None
             s["jobs"][key] = dict(notice="digest_briefing", thread=None, body=payload["text"],
-                                  blocks=payload["blocks"], fallback_text=markdown)
+                                  blocks=payload["blocks"], fallback_text=markdown, expires=expires)
         except daily_digest.DigestInputError as exc:
             # 스냅샷이 깨졌다 — 필드 경로만 담긴 안전한 이유를 남기고 기존 브리핑으로 계속한다.
             self.digest_last_error = str(exc)[:160]
@@ -486,7 +487,7 @@ class Daemon:
                 cost=monitor.usage_line(self.root, self.budget, now), processed=len(s["done"]),
             )
             body += f"\n⚠ 통합 브리핑 입력 오류({self.digest_last_error}) — 기본 출근 브리핑으로 대체"
-            s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+            s["jobs"][key] = dict(notice="briefing", thread=None, body=body, expires=expires)
         except (KeyError, ValueError, TypeError) as exc:
             # 스냅샷 모양이 예상 밖(예: 캘린더 행 키 누락)일 때도 틱을 죽이지 않고 기본 브리핑으로 대체한다.
             self.digest_last_error = f"스냅샷 형식: {type(exc).__name__}"[:160]
@@ -496,7 +497,7 @@ class Daemon:
                 cost=monitor.usage_line(self.root, self.budget, now), processed=len(s["done"]),
             )
             body += f"\n⚠ 통합 브리핑 입력 오류({self.digest_last_error}) — 기본 출근 브리핑으로 대체"
-            s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+            s["jobs"][key] = dict(notice="briefing", thread=None, body=body, expires=expires)
         self.save()
 
     def _sync_pending_ledger(self, errors):
@@ -694,6 +695,15 @@ class Daemon:
             self.save()
         return removed
 
+    def _apply_notifier_policy(self, quiet):
+        """복구(flush)·기존 큐 재전송에도 조용한 시간 정책을 적용한다: P0 브리핑 복구가 P1 까지 내보내지 않도록."""
+        def allow(entry):
+            priority = entry.get("priority")
+            if not self.quiet.enabled or not quiet["quiet"] or not priority:
+                return True
+            return priority in quiet["allowed"]
+        self.notifier.set_policy(allow)
+
     async def flush_digest(self, quiet):
         """조용한 시간이 끝나면 보류된 알림(예산·API 경고)을 한 건으로 묶어 보낸다.
 
@@ -749,13 +759,16 @@ class Daemon:
             self.specs, self.fallback = self.local_team, "없음"     # local: 회로가 닫히면 자동 복귀
         events = []
         mail = ["조회 실패" if self.gmail else "감지 꺼짐"]
-        self.budget.roll()
-        await self.alert()
         s = self.state
-        errors = []
-        seen = set(s["done"]) | set(s["jobs"])
         # 캘린더를 못 읽어도 마지막으로 확인된 근무 일정으로 조용한 시간을 판정한다.
         shifts = notify.normalize_shifts(notify.shifts_from_state(s))
+        # 정책(조용한 시간)은 틱의 **모든 게시 이전**에 건다 — 시작 직후 alert()·상태 응답이 기존 큐를 flush 해도 P1 이 새지 않는다.
+        quiet = notify.evaluate(now, shifts, self.quiet)
+        self._apply_notifier_policy(quiet)
+        self.budget.roll()
+        await self.alert()
+        errors = []
+        seen = set(s["done"]) | set(s["jobs"])
         calendar_rows = None
         for name, source in (("slack", self.watch_slack), ("calendar", self.calendar), ("gmail", self.gmail)):
             if not source:
@@ -861,16 +874,13 @@ class Daemon:
                         cost=monitor.usage_line(self.root, self.budget, now),
                         processed=len(s["done"]),
                     )
-                    s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+                    s["jobs"][key] = dict(notice="briefing", thread=None, body=body, expires=work[0].isoformat())
                     self.save()
         self.queue_budget_alerts(now)
         await self.alert()
         quiet = notify.evaluate(now, shifts, self.quiet)
-        # 복구(flush) 때도 조용한 시간과 우선순위를 지킨다: P0 브리핑 복구가 P1 까지 함께 내보내지 않도록.
-        self.notifier.set_policy(
-            lambda entry: not (self.quiet.enabled and quiet["quiet"] and entry.get("priority")
-                               and entry.get("priority") not in quiet["allowed"])
-        )
+        # 캘린더로 근무 일정이 갱신됐을 수 있으니 정책을 다시 건다(복구 flush 포함).
+        self._apply_notifier_policy(quiet)
         if s.get("filter_logs") and not quiet["quiet"]:
             try:
                 while s["filter_logs"]:
