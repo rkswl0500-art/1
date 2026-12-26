@@ -278,8 +278,18 @@ def _sanitize_fx_rule(pair: str, rule) -> dict:
         raise SignalError(f"SIGNALS_FX_RULES.{pair}: min 은 max 보다 작아야 합니다")
     default_label = defaults.get("label", pair.upper())
     label = _clean_text(rule.get("label") or default_label, MAX_LABEL) or default_label
-    unit_default = rule.get("unit") if rule.get("unit") is not None else defaults.get("unit", "")
-    unit = _clean_text(unit_default, 12)
+    allowed_units = {_normalize_unit(u) for u in UNIT_ALLOWED.get(pair, ())}
+    spec = ASSET_SPECS.get(str(pair).upper())
+    if spec is not None:
+        allowed_units = {_normalize_unit(spec["unit"])}
+    if rule.get("unit") is not None:
+        given = _clean_text(rule.get("unit"), 12)
+        if allowed_units and _normalize_unit(given) not in allowed_units:
+            raise SignalError(f"SIGNALS_FX_RULES.{pair}.unit: 허용되지 않는 단위입니다")  # 예: USD/100JPY
+        if not allowed_units and not given:
+            raise SignalError(f"SIGNALS_FX_RULES.{pair}.unit: 비어 있습니다")
+    unit_default = defaults.get("unit") if defaults.get("unit") else (rule.get("unit") or "")
+    unit = _clean_text(unit_default, 12)                     # 알려진 지표는 정본 단위로 고정
     return {"label": label, "unit": unit, "levels": sorted(levels), "direction": direction,
             "min": low, "max": high}
 
@@ -671,15 +681,36 @@ def _is_stale(record: dict, now: datetime, cfg: dict) -> bool:
     return (now - ref) > timedelta(hours=cfg["max_age"][record["category"]])
 
 
-def _previous_value(previous, sid: str) -> tuple[float, datetime] | None:
-    """이전 스냅샷에서 같은 id 의 값과 관측 시각(신선·검증 레코드만)."""
+def _record_future(record: dict, now: datetime) -> bool:
+    """observed_at 과 published_at **둘 다** 미래 시각(5분 초과)인지 검사한다."""
+    limit = now + timedelta(minutes=FUTURE_SKEW_MINUTES)
+    observed = _parse_iso(record.get("observed_at"))
+    if observed is not None and observed > limit:
+        return True
+    published = _parse_iso(record.get("published_at"))
+    return published is not None and published > limit
+
+
+def _valid_previous(previous, *, now: datetime, env, cfg: dict) -> dict | None:
+    """델타 계산용 이전 스냅샷 — 구조·단위·범위·단계를 지금 규칙으로 온전히 검증한 것만 쓴다."""
+    if previous is None or not isinstance(previous, dict):
+        return None
+    try:
+        validate_signals(previous, now=now, env=env)
+    except SignalError:
+        return None
+    return previous
+
+
+def _previous_value(previous, sid: str, category: str) -> tuple[float, datetime] | None:
+    """이전 스냅샷에서 같은 id·같은 분류의 값과 관측 시각(검증된 스냅샷만 넘어온다)."""
     if previous is None:
         return None
-    records = previous.get("signals") if isinstance(previous, dict) else previous
+    records = previous.get("signals")
     if not isinstance(records, list):
         return None
     for rec in records:
-        if not isinstance(rec, dict) or rec.get("id") != sid:
+        if not isinstance(rec, dict) or rec.get("id") != sid or rec.get("category") != category:
             continue
         if rec.get("verified") is not True or rec.get("stale") is not False:
             continue
@@ -699,6 +730,11 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
     """
     now = _kst(now)
     cfg = load_config(env)
+    prev_invalid = previous is not None and not isinstance(previous, dict)
+    if isinstance(previous, dict):
+        checked_prev = _valid_previous(previous, now=now, env=env, cfg=cfg)
+        prev_invalid = checked_prev is None
+        previous = checked_prev
     quarantined: list[dict] = []
     candidates: list[dict] = []
     filtered = deduped = 0
@@ -799,7 +835,7 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
         if len(group) > 1:
             ref_unit = (group[-2]["value"], _parse_iso(group[-2]["observed_at"]))
         else:
-            ref_unit = _previous_value(previous, sid)
+            ref_unit = _previous_value(previous, sid, latest["category"])
             if ref_unit is not None and len(group) > 0:
                 # 이전 스냅샷 값이 이번 관측보다 뒤(미래)면 쓰지 않는다.
                 if ref_unit[1] >= _parse_iso(latest["observed_at"]):
@@ -834,6 +870,8 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
     if quarantined:
         detail = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
         warnings.append(f"시그널 {len(quarantined)}건을 검증에서 제외했어요 ({detail})")
+    if prev_invalid:
+        warnings.append("이전 시그널 스냅샷이 검증을 통과하지 못해 델타를 쓰지 않았습니다")
     if not accepted:
         warnings.append("신선하고 검증된 시그널이 없습니다")
     sources = sorted({r["source"] for r in accepted} | {str(name) for name, _ in payloads if name})
@@ -916,6 +954,8 @@ def parse_feed(raw, *, now: datetime | None = None, source_url: str = "",
         nodes = [n for n in root if _local(n.tag) == "entry"]
     elif root_name == "rdf":
         nodes = [n for n in root if _local(n.tag) == "item"]
+    if root_name not in {"rss", "feed", "rdf"}:
+        raise SignalError("feed: 지원하지 않는 XML 구조입니다 (RSS/Atom 만)")     # <error> 등은 실패로 본다
     if not nodes:
         return []
 
@@ -1489,10 +1529,10 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
 
     fresh = stale = future = 0
     for idx, rec in enumerate(records):
-        ref = _freshness_ref(rec)
-        if ref > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+        if _record_future(rec, now):
             future += 1
             continue
+        ref = _freshness_ref(rec)
         if (now - ref) > timedelta(hours=cfg["max_age"][rec["category"]]):
             stale += 1
         else:
@@ -1513,9 +1553,9 @@ def usable_signals(data, *, now: datetime | None = None, env=None) -> list[dict]
     cfg = load_config(env)
     out = []
     for rec in data.get("signals") or []:
-        ref = _freshness_ref(rec)
-        if ref > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+        if _record_future(rec, now):
             continue
+        ref = _freshness_ref(rec)
         if (now - ref) > timedelta(hours=cfg["max_age"][rec["category"]]):
             continue
         out.append(rec)
