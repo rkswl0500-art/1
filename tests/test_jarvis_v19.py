@@ -302,15 +302,79 @@ def test_go_live_checklist_has_three_stages_execution_scope_and_safe_rollback():
     assert "원장" in text and "승인" in text
     assert "## 1단계" in text and "## 2단계" in text and "## 3단계" in text
     assert text.index("## 1단계") < text.index("## 2단계") < text.index("## 3단계") < text.index("## 롤백")
-    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 세 스위치 0 검사 → 그럴 때만 재시작
+    # 롤백 순서: 데몬 중지 → UTF-8 임시 파일 쓰기 → 원자적 교체 → 세 스위치가 각각 정확히 =0 인지 검사 → 그럴 때만 재시작
     rb = text[text.index("## 롤백"):]
     assert rb.index("Stop-ScheduledTask") < rb.index("WriteAllText") < rb.index("[IO.File]::Replace")
-    assert rb.index("[IO.File]::Replace") < rb.index("Select-String -Path $p -Pattern '^(DIGEST_BRIEFING|PROACTIVE|WEEKLY_BRIEF)=1")
-    assert rb.index("if ($ok) { Start-ScheduledTask") < rb.index("Start-ScheduledTask", rb.index("if ($ok)"))
-    assert "exit 1" in rb and "재시작하지 않았습니다" in rb       # 오류·스위치 남음 → 재시작 차단
+    assert "=(1|true|yes|on)" in rb                                  # true·yes·on 도 활성으로 읽는 데몬과 같은 규칙으로 되돌린다
+    assert rb.index("[IO.File]::Replace") < rb.index("Where-Object { -not (Select-String -Path $p -Pattern ('^' + $_ + '=0")
+    assert "if ($ok) { Start-ScheduledTask" in rb
+    assert "exit 1" in rb and "재시작하지 않았습니다" in rb       # 오류·스위치가 0 이 아님 → 재시작 차단
     assert "Set-Content .env" not in rb and "Get-Content .env" not in rb      # 인코딩 깨질 수 있는 방식 금지
     assert "SLACK_TARGET_CHANNELS" in text and "SLACK_TEAM_ID" in text
     env = (REPO / ".env.example").read_text(encoding="utf8")
     for line in ("DIGEST_BRIEFING=0", "PROACTIVE=0", "WEEKLY_BRIEF=0", "ALLOW_PAID_API=0",
                  "QUIET_AUTO=0", "QUIET_START=", "QUIET_END="):
         assert line in env, line
+
+
+async def test_free_plan_prep_channel_count_uses_passing_targets_only(tmp_path):
+    # 전체 아카이브에는 다른 채널(OTHER)도 완전하게 있지만, 대상 채널은 CDEMO 하나 → SLACK_CHANNEL_COUNT=1 이면 통과
+    arc = tmp_path / "mixed"
+    await archive.export(archive.DemoWeb(), "CDEMO", out_root=arc, team="T", now=NOW)
+    await archive.export(archive.DemoWeb(), "OTHER", out_root=arc, team="T", now=NOW)
+    ok = _run_prep(tmp_path, _prep_env(arc, SLACK_TARGET_CHANNELS="CDEMO", SLACK_CHANNEL_COUNT="1"), "--free-plan-now", NOW_ISO)
+    assert ok.returncode == 0, ok.stdout[-900:]
+    # 대상 채널 수(1)와 SLACK_CHANNEL_COUNT(2)가 다르면 전체 아카이브 개수(2)로 메우지 못한다 → 3
+    over = _run_prep(tmp_path, _prep_env(arc, SLACK_TARGET_CHANNELS="CDEMO", SLACK_CHANNEL_COUNT="2"), "--free-plan-now", NOW_ISO)
+    assert over.returncode == 3 and "채널 수=실패" in over.stdout
+    assert "채널 2개 중 검증된 아카이브 채널 1개" in over.stdout
+
+
+def test_backup_chain_rejects_empty_or_other_workspace_links():
+    from debate.archive import KST as _KST  # noqa: F401 - 같은 모듈 상수
+
+    def _run(created, *, team="T", applied=None, newest=None, old_ts=None, verify_ok=True, complete=True):
+        collected = {}
+        if newest is not None:
+            collected["newest_ts"] = newest
+        if old_ts is not None:
+            collected["oldest_ts"] = old_ts
+        manifest = {"channel": "CDEMO", "team": team, "complete": complete, "missing_ranges": [],
+                    "created_at": created.isoformat(), "requested_range": {"oldest_applied": applied},
+                    "collected_range": collected}
+        return {"manifest": manifest, "verify": {"ok": verify_ok, "complete": complete},
+                "created": created, "channel": "CDEMO"}
+
+    t0 = datetime(2026, 12, 26, 9, 0, tzinfo=KST)
+    latest = _run(NOW, applied="1733700000.0", newest="1733700000.0004", old_ts="1733700000.0")
+    # 전체 조회 백업이 없으면 실패
+    assert archive._range_chain_ok([latest], latest, "T")[0] is False
+    # 전체 조회 백업이 있고 그 수집 범위가 이어지면 통과
+    full = _run(t0, applied=None, newest="1733700000.0004", old_ts="1733600000.0")
+    ok, why = archive._range_chain_ok([latest, full], latest, "T")
+    assert ok is True and "연속 사슬" in why
+    # 이전 백업이 빈 목록(newest_ts 없음)이면 이어져 있다고 보지 않는다 → 거짓 통과 차단
+    empty = _run(t0, applied=None, newest=None)
+    assert archive._range_chain_ok([latest, empty], latest, "T")[0] is False
+    # 다른 워크스페이스의 백업은 사슬 고리로 쓰지 않는다
+    other_team = _run(t0, team="OTHER", applied=None, newest="1733700000.0004", old_ts="1733600000.0")
+    assert archive._range_chain_ok([latest, other_team], latest, "T")[0] is False
+    # 이전 백업의 newest 가 지금 백업의 조회 시작보다 오래됐으면(중간 미조회 구간) 거부
+    gap = _run(t0, applied=None, newest="1733600000.0", old_ts="1733500000.0")
+    assert archive._range_chain_ok([latest, gap], latest, "T")[0] is False
+    # 무결성·완전성 없는 이전 백업도 거부
+    bad = _run(t0, applied=None, newest="1733700000.0004", complete=False)
+    assert archive._range_chain_ok([latest, bad], latest, "T")[0] is False
+
+
+def test_archive_team_id_must_match_configured_workspace():
+    from debate.jarvis import _resolve_archive_team
+
+    assert _resolve_archive_team("", "T0ABC") == "T0ABC"
+    assert _resolve_archive_team("T0ABC", "T0ABC") == "T0ABC"
+    assert _resolve_archive_team("", "") == "default"
+    try:
+        _resolve_archive_team("T0ABC", "T0OTHER")
+        raise AssertionError("다른 워크스페이스인데 통과했다")
+    except ValueError as exc:
+        assert "T0OTHER" in str(exc)

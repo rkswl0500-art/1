@@ -1382,16 +1382,29 @@ def _env_int(env, name):
     return value
 
 
-def _checklist_from_env(env, out, manifest=None, now=None):
-    """환경변수(SLACK_FREE_PLAN_DATE·SLACK_CHANNEL_COUNT·SLACK_APP_COUNT)로 무료 플랜 점검 결과를 만든다."""
+def _checklist_from_env(env, out, manifest=None, now=None, archived_channels=None):
+    """환경변수(SLACK_FREE_PLAN_DATE·SLACK_CHANNEL_COUNT·SLACK_APP_COUNT)로 무료 플랜 점검 결과를 만든다.
+
+    archived_channels: 채널 수 검증에 쓸 '검증된 채널' 목록. None 이면 전체 아카이브 기준(verified_channels),
+    `--free-plan-prep` 는 대상 채널 중 검증 성공한 것만 넘겨 SLACK_CHANNEL_COUNT 와 대조한다.
+    """
     return archive.free_plan_report(
         now or datetime.now(calendar.KST),
         transition=(env.get("SLACK_FREE_PLAN_DATE") or "") or None,
         channel_count=_env_int(env, "SLACK_CHANNEL_COUNT"),
-        archived_channels=archive.verified_channels(out),
+        archived_channels=archive.verified_channels(out) if archived_channels is None else list(archived_channels),
         app_count=_env_int(env, "SLACK_APP_COUNT"),
         manifest=manifest,
     )
+
+
+def _resolve_archive_team(configured, actual):
+    """--archive 의 팀 ID 결정 — SLACK_TEAM_ID 가 있으면 실제 auth.test 팀 ID 와 같아야 한다(다르면 ValueError)."""
+    configured = (configured or "").strip()
+    actual = (actual or "").strip()
+    if configured and actual and configured != actual:
+        raise ValueError(f"SLACK_TEAM_ID({configured}) 와 실제 워크스페이스({actual})가 다릅니다")
+    return configured or actual or "default"
 
 
 async def archive_cli(args):
@@ -1457,7 +1470,11 @@ async def archive_cli(args):
     free_plan = os.getenv("SLACK_FREE_PLAN", "0").strip().lower() in {"1", "true", "yes"}
     web = SlackWeb(token)
     try:
-        team = os.getenv("SLACK_TEAM_ID", "").strip() or await archive.team_id(web) or "default"
+        # v19 — 실제 워크스페이스(auth.test)와 SLACK_TEAM_ID 를 대조: 다르면 다른 워크스페이스를 백업하지 않도록 중단
+        try:
+            team = _resolve_archive_team(os.getenv("SLACK_TEAM_ID", "").strip(), await archive.team_id(web))
+        except ValueError as exc:
+            raise SystemExit(f"아카이브 중단: {exc}") from exc
         try:
             manifest = await archive.export(
                 web, channel, out_root=out, team=team, oldest=os.getenv("OLDEST") or None, free_plan=free_plan
@@ -1546,22 +1563,19 @@ def free_plan_prep_cli(args):
         print("  -", msg)
     if not verified["ok"]:
         raise SystemExit(2)                       # 검증 실패 — 점검표를 쓰지 않고 즉시 종료
-    try:
-        report = _checklist_from_env(os.environ, out, now=now)
-    except ValueError as exc:
-        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
-    boundary_ts = None
-    if report.get("boundary"):
-        try:
-            boundary_ts = datetime.fromisoformat(report["boundary"]).timestamp()
-        except ValueError:
-            boundary_ts = None
     # v19 보강 — 명시적인 워크스페이스(SLACK_TEAM_ID)·대상 채널 ID 목록(SLACK_TARGET_CHANNELS, 쉼표 구분)과 대조한다
     team = (os.getenv("SLACK_TEAM_ID") or "").strip() or None
     targets_raw = (os.getenv("SLACK_TARGET_CHANNELS") or "").strip()
     targets = [c.strip() for c in targets_raw.split(",") if c.strip()] if targets_raw else None
-    backups = archive.backup_status(out, now=now, boundary_ts=boundary_ts, targets=targets, team=team)
+    backups = archive.backup_status(out, now=now, targets=targets, team=team)
     print(archive.render_backup_status(backups))
+    # 채널 수(SLACK_CHANNEL_COUNT)는 전체 아카이브가 아니라 **대상 채널 중 검증 성공한 수**와 대조한다
+    passing_targets = [ch for ch, info in backups["channels"].items() if info.get("ok")]
+    try:
+        report = _checklist_from_env(os.environ, out, now=now,
+                                     archived_channels=passing_targets if targets is not None else None)
+    except ValueError as exc:
+        raise SystemExit(f"무료 플랜 점검표 설정 오류: {exc}") from exc
     report["checks"].append({
         "name": "채널별 최신 백업", "ok": bool(backups["ok"]),
         "detail": f"대상 채널 {len(backups['targets'])}개 · 최신 백업 {backups['max_age_hours']:.0f}시간 이내(검증된 manifest 시각) · "

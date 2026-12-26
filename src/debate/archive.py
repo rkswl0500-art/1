@@ -1250,13 +1250,16 @@ def _oldest_applied_ts(manifest: dict):
     return _ts_value(applied)
 
 
-def _range_chain_ok(ch_runs: list[dict], latest: dict) -> tuple[bool, str]:
+def _range_chain_ok(ch_runs: list[dict], latest: dict, team: str | None = None) -> tuple[bool, str]:
     """조회 범위 검증 — **전체 조회**이거나, 제한 조회면 그 이전 구간을 덮는 **연속 백업 사슬**이 전체 조회까지 이어져야 한다.
 
     (경계 하루 전에서 시작한 제한 조회는 그보다 오래된 대화가 빠질 수 있으므로 그 자체로는 승인하지 않는다.)
+    보강 — 사슬의 고리는 **같은 워크스페이스(manifest.team)** 이고 **수집 범위(newest_ts)가 있어** 지금 백업의 조회 시작까지
+    이어지는 백업만 인정한다(빈 목록·워크스페이스가 다른 백업은 고리로 쓰지 않는다).
     """
     chain = {id(latest)}
     cur = latest
+    base_team = latest["manifest"].get("team")
     while True:
         applied_ts = _oldest_applied_ts(cur["manifest"])
         if applied_ts is None:
@@ -1271,13 +1274,15 @@ def _range_chain_ok(ch_runs: list[dict], latest: dict) -> tuple[bool, str]:
                 continue
             if run["manifest"].get("missing_ranges"):
                 continue
-            older_applied = _oldest_applied_ts(run["manifest"])
-            # 이전 백업이 지금 백업의 조회 시작 지점까지 이어져야 한다(사이 구간 공백 없음)
+            if run["manifest"].get("team") != base_team or (team is not None and run["manifest"].get("team") != team):
+                continue                    # 다른 워크스페이스의 백업은 사슬 고리로 쓰지 않는다
+            # 이전 백업이 지금 백업의 조회 시작 지점까지 이어져야 한다(사이 구간 공백 없음 · 빈 목록은 범위 미입증)
             collected = run["manifest"].get("collected_range") if isinstance(run["manifest"].get("collected_range"), dict) else {}
             newest_raw = collected.get("newest_ts")
             newest_ts = _ts_value(newest_raw) if newest_raw not in (None, "") else None
-            if newest_ts is not None and newest_ts < applied_ts - 1:
+            if newest_ts is None or newest_ts < applied_ts - 1:
                 continue
+            older_applied = _oldest_applied_ts(run["manifest"])
             if older_applied is not None and older_applied >= applied_ts:
                 continue                    # 더 오래된 구간을 덮지 않는다
             candidates.append(run)
@@ -1331,7 +1336,7 @@ def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | N
             reasons.append("백업 시각이 기준 시각보다 미래")
         if team is not None and manifest.get("team") != team:
             reasons.append(f"워크스페이스 불일치(manifest team {manifest.get('team')} ≠ {team})")
-        range_ok, range_detail = _range_chain_ok(ch_runs, latest)
+        range_ok, range_detail = _range_chain_ok(ch_runs, latest, team)
         if not range_ok:
             reasons.append(range_detail)
         ok = not reasons
