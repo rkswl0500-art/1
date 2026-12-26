@@ -625,7 +625,7 @@ def test_briefing_and_dashboard_distinguish_stale_totals_and_items(tmp_path):
     lines = daily_digest._card_lines(daily_digest.card_summary(mix, NOW))
     totals_line = [ln for ln in lines if "합계" in ln][0]
     assert totals_line.startswith("부분 합계(신선한 항목만)") and "150,000원" in totals_line
-    assert "관측 오래된 카드 1개 제외(확인 불가)" in totals_line
+    assert "관측 오래된 항목 제외(카드 1개 · 고정비 1개, 확인 불가)" in totals_line
     assert any("⚠ [관측 오래됨" in ln and "카드B" in ln for ln in lines)
     assert any("통신요금" in ln and "관측 오래됨" in ln for ln in lines)
     # 전부 오래됨 → '합계 0원'이 아니라 확인 불가로 표시
@@ -637,4 +637,74 @@ def test_briefing_and_dashboard_distinguish_stale_totals_and_items(tmp_path):
     model = status_page.collect_status(NOW, tmp_path, {"ALLOW_PAID_API": "0"}, cards_snapshot=mix)
     html_text = status_page.render_html(model)
     assert "⚠ 관측 오래됨" in html_text and "카드B" in html_text
-    assert "⚠ 관측 오래됨(확인 불가)" in html_text and "관측 오래된 카드 1개는 '확인 불가'로 표시" in html_text
+    assert "⚠ 관측 오래됨(확인 불가)" in html_text and "관측 오래된 항목(카드 1 · 고정비 1)은 '확인 불가'로 표시" in html_text
+
+
+# ── v25 리뷰 4 보강 (아스트라 2건 · 경계) ─────────────────────────────────────────
+def test_fixed_cost_with_same_alias_as_card_is_not_treated_as_updated(tmp_path):
+    out = tmp_path / "snaps"
+    old = _iso(NOW - timedelta(days=5))
+    _write_snapshot(out, "cards.json", {"as_of": old, "cards": [{"name": "신한 B.Big", "spend": 100, "target": 900}],
+                                        "fixed_costs": [{"name": "신한 B.Big", "amount": 55000, "due": "2026-12-28",
+                                                         "autopay": True}]})
+    onboarding.update_card(out, alias="신한 B.Big", spent=500, now=NOW)
+    saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
+    assert saved["cards"][0]["observed_at"] == NOW.isoformat()
+    assert saved["fixed_costs"][0]["observed_at"] == old              # 같은 이름이어도 고정비는 갱신 대상이 아니다
+    summary = daily_digest.card_summary(saved, NOW)
+    assert summary["cards"][0]["observed_stale"] is False
+    assert summary["fixed_costs"][0]["observed_stale"] is True and summary["totals"]["fixed_cost_total"] == 0
+    assert any("고정비 신한 B.Big 관측 시각" in w for w in summary["warnings"])
+
+
+def test_duplicate_card_aliases_refused_and_raw_never_borrows_other_as_of(tmp_path):
+    out = tmp_path / "snaps"
+    old = _iso(NOW - timedelta(days=5))
+    _write_snapshot(out, "cards.json", {"as_of": old, "cards": [
+        {"name": "카드A", "spend": 100}, {"name": "카드A", "spend": 200}], "fixed_costs": []})
+    before = (out / "cards.json").read_bytes()
+    with pytest.raises(onboarding.QuickUpdateError, match="같은 이름의 카드가 여러 개"):
+        onboarding.update_card(out, alias="카드A", spent=500, now=NOW)
+    assert (out / "cards.json").read_bytes() == before
+    # raw-cards.json 에 as_of 가 없으면 cards.json 의 옛 as_of 를 빌려 쓰지 않고, 다른 항목이 있으면 거부한다
+    out2 = tmp_path / "snaps2"
+    raw = tmp_path / "raw"
+    _write_snapshot(out2, "cards.json", {"as_of": old, "cards": [{"name": "카드A", "spend": 1}, {"name": "카드B", "spend": 2}],
+                                         "fixed_costs": []})
+    _write_snapshot(raw, "raw-cards.json", {"cards": [{"name": "카드A", "spend": 1},
+                                                      {"name": "카드B", "spend": 2}]})   # as_of·observed_at 없음
+    before2 = (out2 / "cards.json").read_bytes()
+    with pytest.raises(onboarding.QuickUpdateError, match="raw-cards.json"):
+        onboarding.update_card(out2, alias="카드A", spent=500, now=NOW, raw_dir=raw)
+    assert (out2 / "cards.json").read_bytes() == before2
+    # raw 에 자기 as_of 가 있으면 그 관측 시각으로 고정해 갱신된다
+    raw3 = tmp_path / "raw3"
+    _write_snapshot(out2, "cards.json", {"as_of": old, "cards": [{"name": "카드A", "spend": 1}, {"name": "카드B", "spend": 2}],
+                                         "fixed_costs": []})
+    _write_snapshot(raw3, "raw-cards.json", {"as_of": old, "cards": [{"name": "카드A", "spend": 1},
+                                                                     {"name": "카드B", "spend": 2}]})
+    res = onboarding.update_card(out2, alias="카드A", spent=500, now=NOW, raw_dir=raw3)
+    raw_saved = json.loads((raw3 / "raw-cards.json").read_text(encoding="utf8"))
+    raw_cards = {c["name"]: c for c in raw_saved["cards"]}
+    assert raw_cards["카드A"]["observed_at"] == NOW.isoformat() and raw_cards["카드B"]["observed_at"] == old
+    assert res["raw_updated"] == str(raw3 / "raw-cards.json")
+
+
+def test_stale_fixed_only_totals_are_marked_partial_or_unconfirmed(tmp_path):
+    old = _iso(NOW - timedelta(days=5))
+    snap = {"as_of": _iso(NOW), "cards": [{"name": "카드A", "spend": 100000, "observed_at": _iso(NOW)}],
+            "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-28", "autopay": True,
+                             "observed_at": old}]}
+    s = daily_digest.card_summary(snap, NOW)
+    assert s["totals"]["stale_excluded"] == 0 and s["totals"]["stale_fixed_excluded"] == 1
+    assert s["totals"]["fixed_cost_total"] == 0 and s["totals"]["spend"] == 100000
+    line = [ln for ln in daily_digest._card_lines(s) if "합계" in ln][0]
+    assert line.startswith("부분 합계(신선한 항목만)") and "관측 오래된 항목 제외(카드 0개 · 고정비 1개, 확인 불가)" in line
+    # 카드도 없고 고정비만 오래됐으면 '합계 0원'이 아니라 확인 불가
+    only_fixed = {"as_of": _iso(NOW), "cards": [],
+                  "fixed_costs": [{"name": "통신요금", "amount": 55000, "due": "2026-12-28", "autopay": True,
+                                   "observed_at": old}]}
+    s2 = daily_digest.card_summary(only_fixed, NOW)
+    assert s2["totals"]["stale_fixed_excluded"] == 1 and s2["totals"]["fixed_cost_total"] == 0
+    line2 = [ln for ln in daily_digest._card_lines(s2) if "합계" in ln][0]
+    assert "확인 불가" in line2 and "0원" not in line2 and "고정비 1개" in line2

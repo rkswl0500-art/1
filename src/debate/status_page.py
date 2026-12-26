@@ -522,9 +522,10 @@ def render_html(model: dict) -> str:
                 f"{' · ⚠ 관측 오래됨(확인 불가)' if f.get('observed_stale') else ''}</li>" for f in fixed[:6]) + "</ul>")
         age = model.get("cards_age_hours")
         stale_n = int((cards.get("totals") or {}).get("stale_excluded") or 0)
+        stale_f = int((cards.get("totals") or {}).get("stale_fixed_excluded") or 0)
         age_txt = f" · 스냅샷 as_of {_esc(str(cards.get('as_of'))[:16])}" + (f" ({age}h 전)" if age is not None else "")
-        if stale_n:
-            age_txt += f" · ⚠ 관측 오래된 카드 {stale_n}개는 '확인 불가'로 표시"
+        if stale_n or stale_f:
+            age_txt += f" · ⚠ 관측 오래된 항목(카드 {stale_n} · 고정비 {stale_f})은 '확인 불가'로 표시"
         parts.append("<section><h2>카드 실적 프로그레스</h2>" + "".join(rows)
                      + f"<p class='muted'>{age_txt}</p></section>")
     else:
