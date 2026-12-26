@@ -2757,6 +2757,7 @@ def main():
                         help="v27 기억 요약 출력(브리핑·라우터용)")
     parser.add_argument("--memory-now", default=None, metavar="ISO", help="--remember/--recall/--forget/--context-summary 기준 시각")
     parser.add_argument("--memory-path", default=None, metavar="PATH", help="기억 저장소 경로(기본 state/memory.jsonl)")
+    parser.add_argument("--memory-source", default=None, metavar="NAME", help="--remember 출처 표기(영문·숫자·_.- 1~40자 · 기본 cli)")
     parser.add_argument("--memory-json", action="store_true", help="기억 명령 결과를 JSON 으로 출력")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
@@ -2927,10 +2928,20 @@ def main():
     if args.init_env_check:
         init_env_check_cli(args)
         return
-    if (args.remember is not None or args.recall is not None or args.forget is not None
-            or args.context_summary):
+    mem_main = [args.remember is not None, args.recall is not None, args.forget is not None,
+                bool(args.context_summary)]
+    mem_aux = any((args.tag is not None, args.ttl_hours is not None, args.memory_now is not None,
+                   args.memory_path is not None, args.memory_source is not None, args.memory_json))
+    if sum(mem_main) > 1:
+        print("기억 명령은 한 번에 하나만: --remember | --recall | --forget | --context-summary")
+        raise SystemExit(2)
+    if sum(mem_main) == 1:
         memory_cli(args)
         return
+    if mem_aux:
+        print("보조 기억 인자(--tag/--ttl-hours/--memory-now/--memory-path/--memory-source/--memory-json)는 "
+              "--remember/--recall/--forget/--context-summary 와 함께만 쓰세요")
+        raise SystemExit(2)
     if args.update_card:
         update_card_cli(args)
         return
