@@ -23,11 +23,12 @@ from html import escape
 from pathlib import Path
 
 from . import archive, briefing
-from .watchers.calendar import KST, entries
+from .watchers.calendar import KST, WINDOW_HOURS as CALENDAR_WINDOW_HOURS, entries
 
 SCHEMA = 1
 SHIFT_LEAD_MINUTES = 60
-SHIFT_HORIZON_HOURS = 72
+#: v17 — 앞으로의 근무 목록 기본 범위를 캘린더 조회 창과 같은 7일(168시간)로 넓혔다(예전 72시간).
+SHIFT_HORIZON_HOURS = CALENDAR_WINDOW_HOURS
 FIXED_COST_HORIZON_DAYS = 7
 FIXED_COST_SOON_DAYS = 3
 SLACK_SECTION_LIMIT = 2800
@@ -150,7 +151,12 @@ def due_keys(calendar_rows, now: datetime, *, lead_minutes: int = SHIFT_LEAD_MIN
     return [(f"briefing:{nxt['start'].date().isoformat()}:{nxt['kind']}", nxt)]
 
 
-def _shift_lines(plan: dict) -> list[str]:
+def _horizon_label(hours: int) -> str:
+    """168 → '7일', 72 → '72시간' 처럼 앞으로의 근무 범위를 읽기 쉽게."""
+    return f"{hours // 24}일" if hours and hours % 24 == 0 else f"{hours}시간"
+
+
+def _shift_lines(plan: dict, *, horizon_hours: int = SHIFT_HORIZON_HOURS) -> list[str]:
     if not plan.get("provided"):
         return ["캘린더 스냅샷 없음 — 근무 일정은 건너뜀"]
     lines = []
@@ -169,7 +175,7 @@ def _shift_lines(plan: dict) -> list[str]:
             line += " · ⏰ 출근 60분 전 브리핑 시점"
         lines.append(line)
     if not lines:
-        lines.append(f"앞으로 {SHIFT_HORIZON_HOURS}시간 안에 예정된 근무 없음")
+        lines.append(f"앞으로 {_horizon_label(horizon_hours)} 안에 예정된 근무 없음")
     others = [s for s in plan.get("upcoming", []) if s is not plan.get("next")]
     for s in others[:3]:
         lines.append(f"· 예정 {s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M} KST")
@@ -414,15 +420,15 @@ def build_digest(now: datetime, *, calendar_rows=None, cards_snapshot=None, budg
                  deferred=None, cost_line=None, fallback_status=None, thresholds=(50, 80),
                  paid_allowed: bool = False, lead_minutes: int = SHIFT_LEAD_MINUTES,
                  sample_sources: list[str] | None = None, agenda: list[str] | None = None,
-                 mail: list[str] | None = None) -> dict:
+                 mail: list[str] | None = None, window_hours: int = SHIFT_HORIZON_HOURS) -> dict:
     """세 갈래 입력을 한 통의 출근 전 브리핑으로 조립한다. 네트워크를 쓰지 않는다."""
     now = now.astimezone(KST)
-    plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes)
+    plan = shift_plan(calendar_rows, now, lead_minutes=lead_minutes, horizon_hours=window_hours)
     cards = card_summary(cards_snapshot, now)
     api = api_section(budget, deferred, thresholds=thresholds, cost_line=cost_line,
                       fallback_status=fallback_status, paid_allowed=paid_allowed, today=now.date())
     sections = [
-        {"id": "shift", "title": "근무 (3교대)", "lines": _shift_lines(plan)},
+        {"id": "shift", "title": "근무 (3교대)", "lines": _shift_lines(plan, horizon_hours=window_hours)},
         {"id": "cards", "title": "카드·고정비", "lines": _card_lines(cards)},
         {"id": "api", "title": "API 한도·비용·결제", "lines": api["warnings"] + api["lines"]},
     ]

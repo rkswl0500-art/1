@@ -178,8 +178,15 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
         if rows is None:
             notes.append(f"캘린더 스냅샷 없음 ({snapshot_dir.name}/calendar.json)")
     plan = None
+    # v17 — 데몬이 마지막으로 캘린더를 읽은 범위(state.last_calendar_coverage). 있을 때만 '지난 7일 근무시간' 숫자를 낸다.
+    coverage = None
+    raw_cov = processed.get("last_calendar_coverage")
+    if isinstance(raw_cov, list) and len(raw_cov) == 2:
+        cov_start, cov_end = _parse_iso(raw_cov[0]), _parse_iso(raw_cov[1])
+        if cov_start is not None and cov_end is not None and cov_start < cov_end:
+            coverage = (cov_start, cov_end)
     try:
-        plan = shifts.plan(rows if rows is not None else None, now)
+        plan = shifts.plan(rows if rows is not None else None, now, coverage=coverage)
     except (ValueError, KeyError, TypeError) as exc:
         notes.append(f"캘린더 스냅샷을 읽지 못함: {type(exc).__name__}")
 

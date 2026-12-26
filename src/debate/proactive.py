@@ -33,6 +33,8 @@ from .watchers.calendar import KST
 
 DEFAULT_COOLDOWN_HOURS = 24
 D1_COOLDOWN_HOURS = 12
+#: v17 — 주간 과로(주 48시간 이상)는 주 1회 트리거다: 같은 ISO 주에는 한 번만 말을 건다.
+WEEKLY_FATIGUE_COOLDOWN_HOURS = 144
 SIGNAL_MAX_AGE_HOURS = 24
 FUTURE_SKEW_MINUTES = 5
 RECORD_KEEP_DAYS = 30
@@ -292,7 +294,12 @@ def fatigue_triggers(shift_plan: dict | None, now: datetime) -> list[dict]:
                 continue                                   # 주간 근무시간이 검증되지 않았으면 문장을 만들지 않는다
             message = (f"최근 7일 근무가 {fatigue['weekly_hours']:.1f}시간이에요 — "
                        "피로가 쌓였을 수 있으니 쉬는 날 회복에 집중하세요.")
-            score = 58
+            iso = today.isocalendar()
+            out.append(_trigger(
+                f"fatigue:weekly_high:{iso[0]}-W{iso[1]:02d}", "fatigue", 58, "근무 피로 (weekly_high)", message,
+                cooldown=WEEKLY_FATIGUE_COOLDOWN_HOURS, expires=_end_of_day(today), source="shifts",
+            ))
+            continue
         else:
             continue
         out.append(_trigger(

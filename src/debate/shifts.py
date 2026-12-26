@@ -245,6 +245,36 @@ def week_shifts(shifts: list[dict], now: datetime, days: int = WEEK_DAYS) -> lis
     return [s for s in shifts if s["end"] > now and s["start"] < end]
 
 
+def conflicts(rows, now: datetime | None = None, *, days: int = WEEK_DAYS) -> list[dict]:
+    """v17 — [now, now+days) 안에서 정규화된 근무(오피스·데이·나이트)와 겹치는 '근무가 아닌 일정' 목록.
+
+    - 겹침 판정은 calendar.detect 와 같은 규칙: start < shift_end and shift_start < end (맞닿음은 아님).
+    - 종료 <= now 인 근무·일정은 보지 않는다. 종일 일정(start·end 가 날짜)은 KST 자정 기준이다.
+    - 결과는 시작 시각 순으로 돌려준다: [{start, end, title, kinds}].
+    """
+    now = _kst(now)
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("calendar: 이벤트 목록(list)이 필요합니다")
+    horizon = now + timedelta(days=days)
+    work_spans, events = [], []
+    for start, end, title, shift, _row in briefing.schedule(rows):
+        if end <= now or start >= horizon:
+            continue
+        if shift:
+            work_spans.append((start, end, shift))
+        else:
+            events.append((start, end, title))
+    out = []
+    for start, end, title in events:
+        kinds = [kind for a, b, kind in work_spans if start < b and a < end]
+        if kinds:
+            out.append({"start": start, "end": end, "title": title, "kinds": kinds})
+    out.sort(key=lambda item: (item["start"], item["end"], item["title"]))
+    return out
+
+
 def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_MINUTES,
          horizon_hours: int = HORIZON_HOURS, coverage=None) -> dict:
     """캘린더 행 → 출퇴근·수면·준비 창·조용한 시간·피로도 한 묶음. rows 가 None 이면 provided=False."""

@@ -149,6 +149,9 @@ class Daemon:
         # v14: 능동 트리거 엔진 · 일요일 21:00 주간 브리핑 (기본 0 = 꺼짐)
         self.proactive_enabled = _flag(env, "PROACTIVE", "0")
         self.weekly_enabled = _flag(env, "WEEKLY_BRIEF", "0")
+        # v17: 캘린더 조회 창(시간) — 기본 168(7일). CALENDAR_WINDOW_HOURS=48 이면 v16 이전과 같이 48시간.
+        self.calendar_window_hours = calendar.window_from_env(env)
+        self._calendar_coverage = None
         self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
         self.proactive_last_error = None
         self._proactive_valid = None
@@ -461,6 +464,7 @@ class Daemon:
             deferred=self._digest_deferred(), cost_line=monitor.usage_line(self.root, self.budget, now),
             fallback_status=self.notifier.status_line(), paid_allowed=self.paid_allowed,
             lead_minutes=self.lead, agenda=self._digest_agenda(events, now), mail=mail_subjects or None,
+            window_hours=self.calendar_window_hours,
         )
         return daily_digest.render_markdown(digest), daily_digest.render_slack_blocks(digest)
 
@@ -569,10 +573,13 @@ class Daemon:
         except daily_digest.DigestInputError as exc:
             self.proactive_last_error = f"budget: {exc}"[:160]
         signals = self._proactive_signals()
+        # v17: 캘린더를 지난 7일까지 조회했으면 그 범위를 넘겨 주간 피로도(주 48시간 힌트)도 검증된 숫자로 낸다.
+        coverage = self._calendar_coverage if calendar_rows is not None else None
         try:
             triggers = proactive.evaluate(
                 now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, signals=signals,
                 thresholds=self.thresholds, lead_minutes=self.lead, paid_allowed=self.paid_allowed,
+                coverage=coverage,
             )
         except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
@@ -683,9 +690,8 @@ class Daemon:
         # 사용 로그 파일이 없으면 0회로 지어내지 않고 '로그 파일 없음'으로 넘긴다
         log_path = self.root / "logs" / "token_usage.jsonl"
         usage_rows = monitor.load_usage(self.root, None) if log_path.is_file() else None
-        # 이 틱의 캘린더 watcher 가 실제로 조회한 범위 — 미래 48시간까지만 덮는다
-        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        coverage = (midnight - timedelta(days=1), now + timedelta(hours=48))
+        # 이 틱의 캘린더 watcher 가 실제로 조회한 범위(v17: [지금-7일, 지금+창(기본 168시간)]) — 없으면 None(부분 표시).
+        coverage = self._calendar_coverage if calendar_rows is not None else None
         weekly = weekly_brief.build_weekly(
             now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
             thresholds=self.thresholds, paid_allowed=self.paid_allowed, coverage=coverage,
@@ -958,6 +964,7 @@ class Daemon:
         # 이번 틱 재검증 전에는 능동 알림을 보내지 않는다(fail-closed) — 다음 줄에서 비운다.
         self._proactive_valid = None
         self._proactive_shift_checked = False
+        self._calendar_coverage = None
         if now is None:
             now = self.call_now()
         else:
@@ -1013,13 +1020,15 @@ class Daemon:
                     s["cursors"][name] = max(high, cursor, key=float)
                     self.notifier.note_poll_success(now)
                 elif name == "calendar":
-                    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-                    rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
+                    cal_start, cal_end = calendar.query_range(now, self.calendar_window_hours)
+                    rows = await source.events(cal_start, cal_end)
                     events = briefing.schedule(rows)       # 정규화가 성공한 뒤에만 브리핑 입력으로 넘긴다
                     calendar_rows = rows
+                    self._calendar_coverage = (cal_start, cal_end)
+                    s["last_calendar_coverage"] = [cal_start.isoformat(), cal_end.isoformat()]
                     shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
                     s["last_shifts"] = notify.shifts_to_state(shifts)
-                    items = calendar.detect(events, now)
+                    items = calendar.detect(events, now, window_hours=self.calendar_window_hours)
                 else:
                     items = await gmail.poll(source)
                     accepted = set(s.get("important", [])) & items.keys()
@@ -1824,10 +1833,14 @@ def digest_cli(args):
     deferred = daily_digest.SAMPLE_DEFERRED if not args.digest_cards and not args.digest_budget else None
     if deferred:
         sample.append("deferred")
+    digest_window = args.digest_window_hours or daily_digest.SHIFT_HORIZON_HOURS
+    if not 1 <= digest_window <= calendar.MAX_WINDOW_HOURS:
+        _fail2(f"--digest-window-hours: 1~{calendar.MAX_WINDOW_HOURS} 시간 범위가 아닙니다")
     try:
         digest = daily_digest.build_digest(
             now, calendar_rows=rows, cards_snapshot=cards, budget=budget, deferred=deferred,
             fallback_status="폴백 없음", paid_allowed=paid_allowed, sample_sources=sample,
+            window_hours=digest_window,
         )
     except daily_digest.DigestInputError as exc:
         raise SystemExit(f"통합 브리핑 입력 오류: {exc}") from exc
@@ -1878,6 +1891,8 @@ def main():
                         help="--digest 예산 스냅샷 JSON (없으면 샘플)")
     parser.add_argument("--digest-now", default=None, metavar="ISO",
                         help="--digest 기준 시각을 지정 (예: 2026-12-28T07:00:00+09:00, 리허설·미리보기용)")
+    parser.add_argument("--digest-window-hours", type=int, default=None, metavar="H",
+                        help="--digest 앞으로의 근무 목록 범위(시간, 기본 168=7일 · 1~336)")
     parser.add_argument("--validate-snapshots", metavar="DIR", default=None,
                         help="통합 브리핑 입력 스냅샷(calendar/cards/budget.json)을 검증 (외부 호출 0)")
     parser.add_argument("--build-snapshots", metavar="SRC_DIR", default=None,

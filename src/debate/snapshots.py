@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import archive, daily_digest
-from .watchers.calendar import KST, SHIFT
+from .watchers.calendar import KST, PAST_DAYS, SHIFT
 
 SCHEMA = 1
 RAW_FILES = {"calendar": "raw-calendar.json", "cards": "raw-cards.json", "budget": "raw-budget.json"}
@@ -82,9 +82,13 @@ def _event_rows(raw) -> list:
     raise SnapshotError("calendar: 이벤트 목록(list) 또는 {'items': [...]} 가 필요합니다")
 
 
-def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = 24,
+def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = PAST_DAYS * 24,
                       future_days: int = 8) -> tuple[list[dict], list[str]]:
-    """원본 캘린더 이벤트 → `[{summary, start, end}]` 만 남긴 목록(다가오는 창만, 시간순)."""
+    """원본 캘린더 이벤트 → `[{summary, start, end}]` 만 남긴 목록(시간순).
+
+    v17 — 창을 데몬과 같은 7일(과거 168시간 · 미래 8일)로 넓혔다. 과거 7일을 남겨야 주간 브리핑의
+    '지난 7일 근무시간'이 조회 범위와 같은 데이터로 계산된다.
+    """
     now = _now(now)
     rows = _event_rows(raw)
     dropped: list[str] = []

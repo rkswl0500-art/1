@@ -517,10 +517,14 @@ async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C90
         " · ".join(f"{k.split(':')[1]} {k.split(':')[2]} {briefing_counts[k]}건" for k in BRIEFING_KEYS))
 
     # 2. 나이트 08:00 로깅 → 20:00 보정(07:00엔 브리핑 없음, 19:00 브리핑)
-    night_posts = [p for p in posts if "나이트" in (p.get("text") or "") and "출근" in (p.get("text") or "")]
+    # v17 — 7일 조회 창으로 데이 브리핑 본문에도 '예정 나이트'가 실리므로, 본문 단어가 아니라
+    # 나이트 브리핑의 메시지 키로 고른다.
+    night_key = _key_id("briefing:2026-12-31:나이트")
+    night_posts = [p for p in posts if _post_key(p) == night_key]
     night_at = [p["at"] for p in night_posts]
     add("나이트 경계 보정 — 로깅 08:00 → 실제 20:00 출근(브리핑은 19:00, 07:00 아님)",
-        len(night_posts) == 1 and night_at and night_at[0].startswith("2026-12-31T19:00"),
+        len(night_posts) == 1 and night_at and night_at[0].startswith("2026-12-31T19:00")
+        and "20:00" in (night_posts[0].get("text") or ""),
         f"나이트 출근 글 {len(night_posts)}건 · 시각 {night_at}")
 
     # 3. 예산 50%·80% 경고(월) 1건씩 + 능동 엔진 중복 0
@@ -617,11 +621,12 @@ async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C90
     # 10. 일요일 21:00 주간 브리핑 1회 + 지난 7일 사용량이 실제 리플레이 기간에서 집계됨
     w_posts = [p for p in posts if "주간 브리핑" in (p.get("text") or "")]
     w_blocks_text = "\n".join(b.get("text", {}).get("text", "") for b in (w_posts[0].get("blocks") or [])) if w_posts else ""
-    add("일요일 21:00 주간 브리핑 1건(blocks + 평문) · 재틱에도 중복 0 · 지난 7일 사용 로그 집계",
+    add("일요일 21:00 주간 브리핑 1건(blocks + 평문) · 재틱에도 중복 0 · 지난 7일 사용 로그 집계 · 다음 주 7일 전체 합계",
         len(w_posts) == 1 and WEEKLY_KEY in done and w_posts[0]["at"].startswith("2027-01-03T21:00")
         and bool(w_posts[0].get("blocks"))
         and "토큰 사용 로그" in w_blocks_text and "토큰 사용 로그 0회" not in w_blocks_text
-        and "실제(비모의) 호출 기록 없음" not in w_blocks_text,
+        and "실제(비모의) 호출 기록 없음" not in w_blocks_text
+        and "합계 1교대 · 12.0시간" in w_blocks_text and "일부만 보일 수 있음" not in w_blocks_text,
         f"주간 브리핑 {len(w_posts)}건({w_posts[0]['at'][:16] if w_posts else '-'}) · "
         f"blocks {len(w_posts[0]['blocks']) if w_posts and w_posts[0].get('blocks') else 0}개 · "
         f"사용 로그 행 {usage['rows']}개")

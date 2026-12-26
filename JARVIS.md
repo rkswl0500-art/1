@@ -1,4 +1,4 @@
-# jarvis-daemon v16 운영 안내
+# jarvis-daemon v17 운영 안내
 
 클라우드 및 하이브리드 운영은 [CLOUD.md](CLOUD.md)를 참고한다. 아래 로컬 설정은 EXECUTION_MODE=local 기준이다.
 
@@ -84,7 +84,7 @@ WATCH_GMAIL=1
 GMAIL_MODEL=qwen2.5:14b
 ```
 
-- 기본 캘린더에서 오피스, 데이, 나이트 또는 데이 근무, [나이트] 같은 제목으로 근무 시간을 등록한다. 자정을 넘는 근무는 다음 날 종료로 등록한다. 종일 일정은 KST 자정부터 종료일 자정 직전까지로 본다. 향후 48시간과 겹치는 일정 중 근무와 겹치거나 2시간 이내 시작하는 일반 일정을 선별한다. 종료와 시작이 맞닿으면 충돌이 아니다. calendar:<event_id>:<updated> 단위로 한 번만 알리므로 충돌을 이미 알린 일정은 임박 시 재공지하지 않는다.
+- 기본 캘린더에서 오피스, 데이, 나이트 또는 데이 근무, [나이트] 같은 제목으로 근무 시간을 등록한다. 자정을 넘는 근무는 다음 날 종료로 등록한다. 종일 일정은 KST 자정부터 종료일 자정 직전까지로 본다. 앞으로 캘린더 조회 창(v17: `CALENDAR_WINDOW_HOURS`, 기본 168시간=7일 · 48로 줄이면 v16 이전과 같음)과 겹치는 일정 중 근무와 겹치거나 2시간 이내 시작하는 일반 일정을 선별한다. 종료와 시작이 맞닿으면 충돌이 아니다. calendar:<event_id>:<updated> 단위로 한 번만 알리므로 충돌을 이미 알린 일정은 임박 시 재공지하지 않는다.
 - 받은편지함 최근 2일을 조회한다. 발신자, 제목, 라벨과 제공되는 미리보기만 로컬 Ollama로 분류한다. GMAIL_MODEL은 qwen2.5:14b 또는 llama3.1:8b다. 분류 오류 시 유료 모델로 전환하지 않고 조회 기간 내 다시 시도한다. 제외한 메일도 gmail:<message_id>로 done에 기록한다. 분류 토큰은 비용 0으로 일일 한도 및 TOKEN-LOG에 포함한다.
 - 선별된 제목은 토론 모델과 브리핑 채널, 원장에 전달될 수 있다. 외부 모델 전송을 피하려면 MODELS도 기본 Ollama로 유지한다. 외부 신호는 DONE으로만 게시한다. REQ는 기존 Slack 승인 조건을 따른다.
 - --dry-run은 세 입력과 분류기를 모의 구현으로 대체하고 두 번 폴링한다. 실제 계정 권한, gog 버전 호환성, 모델 분류 정확도는 별도 확인이 필요하다. --once는 실제 게시와 원장 쓰기가 발생할 수 있다.
@@ -318,3 +318,21 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **패키징**: 최종 ZIP 은 **허용 파일 목록 기반** — `git ls-files` 로 추적 중인 소스·문서만 담는다. 실데이터 HTML(`--render-status` 출력)·`.env`·`state/`·`logs/`·`archive/`·`reports/`·`data/` 는 구조적으로 제외된다. PII 스캔 0건은 보증이 아니라 보조 확인이다(스캔에 안 걸리는 개인정보는 여전히 가능 — 그래서 목록 기반으로 담는다).
 - 기본값은 그대로: `PROACTIVE=0` · `WEEKLY_BRIEF=0` · `DIGEST_BRIEFING=0` — 실운영 활성화는 정렬님 승인 후에만.
 - **v16 리뷰 보강 2** — ① **사용 로그 엄격 검증**: `_usage_summary()` 가 빈 객체·손상 JSON·필수 필드(`model`·`input`·`output`·`at`·`usd`) 누락·음수·비숫자 USD 행을 `corrupt_rows` 로 세고, 판정 14 는 `corrupt_rows == 0` 도 요구한다(손상 행이 하나라도 있으면 FAIL). ② **리포트 덮어쓰기 방지**: 실행마다 `--out/run-<시각>-<hex>/` 새 폴더를 만들어 그 안에 `replay-week-report.{json,md}` 와 `state-root/` 를 둔다 — 고정 경로 덮어쓰기 없음, 기존 폴더·파일·리포트 보존. 저장은 `archive._atomic_text`(O_EXCL 임시 파일 · 0600 · 원자적 교체). `--out` 검증(심볼릭 링크 거부 · Git 무시 경로 확인)은 **디렉터리 생성 전에** 한다. ③ **알림 유실 최종 판정**: 기대 알림 9종의 **실제 게시 메시지 ID**(`_key_id(key)`)가 게시 목록 또는 폴백 `delivered` 엔트리에 있는지 대조하고, 종료 시 폴백 큐에 `queued`·`ambiguous`·`dead` 잔존 0 · 남은 jobs 0 을 함께 확인한다.
+
+## v17 — 캘린더 조회 창 48시간 → 7일(168시간) 확장
+
+- **`src/debate/watchers/calendar.py`** — 조회 창을 설정 가능하게 바꿨다. 기본 **7일(168시간)** · 상한 14일(336) · 하한 1시간.
+  - `CALENDAR_WINDOW_HOURS` 환경변수 (`.env`) · `calendar.parse_window_hours()` / `window_from_env(env)` / `window_hours` 상수. 빈 값은 168, 정수 아님·범위 밖은 `ValueError("CALENDAR_WINDOW_HOURS")`.
+  - `calendar.query_range(now, window)` = **[지금-7일, 지금+창]** — 과거 7일도 같은 요청으로 받아야 주간 브리핑의 '지난 7일 근무시간'을 조회 범위로 검증해 계산할 수 있다.
+  - `poll(source, now, window_hours=168)` · `detect(entries, now, window_hours=168)` — 충돌·2시간 임박 알림도 같은 창을 본다. 경계는 열린 구간(종료 ≤ now · 시작 ≥ 지금+창 제외), 맞닿음(start == 근무 종료)은 충돌 아님. `CALENDAR_WINDOW_HOURS=48` 이면 v16 이전 동작 그대로.
+- **`src/debate/jarvis.py` (데몬)** — `Daemon.calendar_window_hours` 를 `CALENDAR_WINDOW_HOURS` 에서 읽고(기본 168, 잘못된 값은 생성 시 `ValueError`), 매 틱 캘린더를 `[지금-7일, 지금+창]` 범위로 요청한다. 그 범위를 `state.last_calendar_coverage` 에 남기고(대시보드용), 같은 틱의 주간 브리핑 · 능동 트리거에 `coverage` 로 넘긴다.
+- **`src/debate/daily_digest.py`** — 앞으로의 근무 목록 기본 범위 `SHIFT_HORIZON_HOURS` 를 72시간 → 168시간(7일)으로 넓히고 `build_digest(window_hours=...)` 로 조절한다. 빈 목록 문구는 `앞으로 7일 안에 예정된 근무 없음` 처럼 읽기 쉽게. CLI `--digest-window-hours`.
+- **`src/debate/weekly_brief.py`** — 데몬 `coverage` 가 앞으로 7일을 덮으면 '다음 주 3교대'를 **전체 합계**(`합계 N교대 · X시간`, 겹침 합집합 · 나이트 08:00→20:00 보정 포함)로 렌더링하고, **다음 주 3교대와 겹치는 일반 일정은 '다음 주 챙길 것'에 `⚠ 근무 충돌`** 로 붙인다(`shifts.conflicts`). 조회 창이 짧으면(예: 48시간 설정) 예전처럼 '일부만 보일 수 있음'을 밝히고 합계를 내지 않는다.
+- **`src/debate/shifts.py`** — `conflicts(rows, now, days=7)` 추가: 정규화된 근무와 겹치는 비(非)근무 일정 목록(맞닿음 제외 · 종일 일정은 KST 자정 기준 · 과거 제외).
+- **`src/debate/status_page.py`** — `state/processed.json` 의 `last_calendar_coverage` 를 조회 범위로 `shifts.plan(coverage=...)` 에 넘겨 대시보드의 '최근 7일 근무시간'을 검증된 숫자로 표시한다(없으면 예전처럼 '계산 불가').
+- **`src/debate/snapshots.py`** — `sanitize_calendar` 기본 창을 과거 24시간 → **과거 7일**로 넓혔다(과거 7일을 남겨야 주간 브리핑의 지난 7일 근무시간이 조회 범위와 같은 데이터로 계산된다). 미래 8일은 그대로.
+- **`src/debate/connectors.py`** — 커넥터 상태 문구의 '앞으로 72시간 근무'는 `shift_plan(horizon_hours=72)` 로 그대로 72시간 기준을 유지한다(표시 문구와 실제 범위가 어긋나지 않게).
+- **`src/debate/proactive.py`** — 조회 범위가 검증된 이제 `weekly_high`(최근 7일 48시간 이상) 트리거가 실제로 발동한다. 다른 피로도 힌트와 달리 **ISO 주 단위 id**(`fatigue:weekly_high:2026-W53`)와 6일 쿨다운을 써서 같은 주에 매일 반복해 말을 걸지 않는다.
+- **`tests/test_jarvis_v17.py` (12건)** — 창 상수·환경변수·범위 검증 · poll/detect 창과 경계(종료==now · 시작==horizon · 맞닿음 · 2시간 임박 경계) · 데몬이 `[지금-7일, 지금+168시간]`을 요청하고 `last_calendar_coverage` 를 남기며 주간 브리핑이 전체 합계로 나오는지 · `CALENDAR_WINDOW_HOURS=48` 이면 48시간 부분 표시로 돌아가고 잘못된 값은 `ValueError` · 주간 브리핑 7일 전체 렌더(나이트 보정·합계·근무 충돌) · 경계(now+7일 정각 제외·now 종료 제외) · 중복 근무 1회 · KST 변환(UTC 행) · 조회 범위 경계(정확히 7일=전체, 1분 모자라면 부분) · 종일 일정은 근무로 안 세고 충돌로만 · 과거 7일 스냅샷 유지 · 주간 과로 트리거 주 1회 · 대시보드가 `last_calendar_coverage` 로 최근 7일 근무시간을 표시 · 통합 브리핑 7일 목록.
+- **v16 리플레이 보강** — 7일 창으로 데이 브리핑 본문에도 '예정 나이트'가 실려 나이트 글을 본문 단어로 고르면 오탐이 생기던 판정을 **나이트 브리핑 메시지 키** 기준으로 바꿨고, 주간 브리핑 판정에 `합계 1교대 · 12.0시간`(다음 주 전체 합계) 확인을 더했다. `tests/test_jarvis_v16.py` 의 `_run_cli` 는 같은 초에 두 번 돌면 이름 정렬로 새 폴더를 못 고를 수 있던 것을 실행 전후 차이로 찾게 고쳤다.
+- 기본값은 그대로: `PROACTIVE=0` · `WEEKLY_BRIEF=0` · `DIGEST_BRIEFING=0`. `CALENDAR_WINDOW_HOURS` 를 넣지 않아도 기본 창이 7일이며, 48시간으로 되돌리려면 `.env` 에 `CALENDAR_WINDOW_HOURS=48` 한 줄을 넣는다.
