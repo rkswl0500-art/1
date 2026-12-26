@@ -346,3 +346,14 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **v17 리뷰 보강 1** — ① 나이트 보정과 조회 경계: 요청 범위에 ±24시간 여유(`query_range`)를 붙이고 검증 범위(`coverage_range`)는 그대로 두어, 원본 08:00 로깅 나이트처럼 정규화가 원본과 어긋나 경계에 걸친 근무가 빠지지 않게 했다(최근 7일 근무시간 11시간 누락 재현 케이스 회귀 테스트). ② 대시보드 coverage 와 별도 스냅샷을 섞지 않는다(`collect_status(calendar_coverage=...)` 명시 시에만). ③ `weekly_high` 쿨다운 144h→168h. ④ 일정 알림 보내기 직전 재검증(취소·변경 폐기, 조회 실패 hold, ambiguous 유지). ⑤ 주간 브리핑 충돌 제목 기본 익명화.
 - **v16 리플레이 보강** — 7일 창으로 데이 브리핑 본문에도 '예정 나이트'가 실려 나이트 글을 본문 단어로 고르면 오탐이 생기던 판정을 **나이트 브리핑 메시지 키** 기준으로 바꿨고, 주간 브리핑 판정에 `합계 1교대 · 12.0시간`(다음 주 전체 합계) 확인을 더했다. `tests/test_jarvis_v16.py` 의 `_run_cli` 는 같은 초에 두 번 돌면 이름 정렬로 새 폴더를 못 고를 수 있던 것을 실행 전후 차이로 찾게 고쳤다.
 - 기본값은 그대로: `PROACTIVE=0` · `WEEKLY_BRIEF=0` · `DIGEST_BRIEFING=0`. `CALENDAR_WINDOW_HOURS` 를 넣지 않아도 기본 창이 7일이며, 48시간으로 되돌리려면 `.env` 에 `CALENDAR_WINDOW_HOURS=48` 한 줄을 넣는다.
+
+## v18 — 읽기 전용 실연결 드라이런 파이프라인 (`--pipeline-dry-run`)
+
+- **`src/debate/pipeline.py`** — raw 입력(또는 `gog --readonly` 캘린더 export) → 스냅샷 → (입력 커넥터 점검) → 주간 브리핑 → 통합 출근 브리핑 → 능동 트리거 평가 → 상태 대시보드 → 보고서(`pipeline-report.json/.md`)를 **한 번에** 이어 돌린다. 외부 게시 0 · 시트 쓰기 0 · 유료 API 호출 0 · 클라우드 배포 0.
+  - `export_calendar(src, now=, window_hours=)` — `gog --readonly --json calendar events primary --from … --to … --all` 로 `query_range`(±24h 여유 포함)만큼만 읽어 `raw-calendar.json` · `export-meta.json`(읽은 범위·시각·명령)을 저장한다.
+  - `run_pipeline(src_dir=, out_dir=, now=, env=, window_hours=, coverage=, show_titles=False, signals_path=, export=False, paid_allowed=None, write=True)` — 단계별 오류 격리: 한 단계가 실패해도 나머지는 계속 돌고 보고서에 `ok=False` 와 사유를 남긴다. 스냅샷 빌드가 실패하면 아무 스냅샷도 쓰지 않고(fail-closed) 입력 단계는 건너뛴다.
+  - **오래된 스냅샷 fail-closed** — `connectors.ConnectorSet` 의 유효기간으로 카드(as_of 48h 초과) · 예산(day≠오늘) · 캘린더 파일(7일 초과)을 판정해, 오래된 입력은 주간/통합/능동/대시보드 어디에도 넘기지 않고 비고에 `… 스냅샷 오래됨(…) — 쓰지 않음` 을 남긴다.
+  - **검증 범위(coverage)** — `coverage=` 로 명시하거나(±24h 아님: `coverage_range`), export 메타가 `coverage_range(now, window)` 를 덮으면 자동으로 잡는다. export 범위 밖이면 버리고 '부분 표시'로 둔다. 주간·능동·대시보드가 모두 같은 coverage·같은 스냅샷으로만 그려진다.
+  - 산출물 레이아웃: `snapshots/` · `weekly/` · `digest/` · `proactive/` · `status.html` · `pipeline-report.json/.md`. 모두 로컬 전용(`archive.ensure_safe_out` · 0600 원자적 쓰기).
+- **CLI** — `python -m debate.jarvis --pipeline-dry-run --pipeline-src <raw폴더> --pipeline-out <출력폴더> [--pipeline-now ISO] [--pipeline-window-hours N] [--pipeline-coverage-start/end ISO] [--pipeline-show-titles] [--pipeline-signals FILE] [--pipeline-export]`. 실패한 단계가 있으면 종료 코드 2.
+- **`tests/test_jarvis_v18.py` (8건)** — 끝까지 통과(출력·합계·충돌·권한 0600) · 개인정보 제목 비노출(스냅샷 단계 익명화 · show_titles 여도 원문 없음) · 잘못된 raw-cards 오류 격리 · 오래된 카드/예산 fail-closed 제외 · 보고서 원자적 쓰기(이전 보고서 보존 · 임시 파일 0) · export 단계 읽기 전용 명령·자동 coverage · export 범위 밖 coverage 폐기 · CLI 끝까지 실행.

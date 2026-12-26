@@ -68,6 +68,7 @@ WATCH_CALENDAR=1
 | 능동 트리거 후보 미리보기 | `python -m debate.jarvis --proactive --connectors-dir state/snapshots` |
 | 일요일 21:00 주간 브리핑 미리보기 | `python -m debate.jarvis --weekly --dry-run --weekly-now 2026-12-27T21:00:00+09:00` |
 | 로컬 상태 대시보드 HTML 한 장 | `python -m debate.jarvis --render-status --status-out reports/status.html` |
+| v18 읽기 전용 드라이런 한 번에 | `python -m debate.jarvis --pipeline-dry-run --pipeline-src data/raw --pipeline-out downloads/jarvis-dryrun --pipeline-export` |
 | 개인정보 유출 방지 스캔 | `python -m debate.jarvis --pii-scan` · `--pii-scan --pii-history` |
 | 7일 3교대 카오스 리플레이 | `python -m debate.jarvis --replay-week` |
 

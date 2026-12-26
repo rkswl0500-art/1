@@ -1904,6 +1904,42 @@ def weekly_cli(args):
     print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 일요일 21:00 창 {window} · 외부 호출 0회")
 
 
+def pipeline_cli(args):
+    """--pipeline-dry-run: 읽기 전용 드라이런 파이프라인 — gog ─raw→ 스냅샷 → 주간/통합/능동/대시보드 한 번에(외부 게시·유료 호출 0)."""
+    from . import pipeline
+
+    root = Path.cwd()
+    if (root / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    if not args.pipeline_src or not args.pipeline_out:
+        _fail2("--pipeline-dry-run 은 --pipeline-src raw폴더 와 --pipeline-out 출력폴더 가 필요합니다")
+    now = _digest_now(args.pipeline_now)
+    coverage = None
+    if args.pipeline_coverage_start or args.pipeline_coverage_end:
+        if not (args.pipeline_coverage_start and args.pipeline_coverage_end):
+            _fail2("--pipeline-coverage-start 와 --pipeline-coverage-end 는 함께 주어야 합니다")
+        coverage = (args.pipeline_coverage_start, args.pipeline_coverage_end)
+    window = None
+    if args.pipeline_window_hours is not None:
+        try:
+            window = calendar.parse_window_hours(args.pipeline_window_hours)
+        except ValueError:
+            _fail2("--pipeline-window-hours: 1~336 사이 정수")
+    try:
+        report = pipeline.run_pipeline(
+            src_dir=args.pipeline_src, out_dir=args.pipeline_out, now=now, env=env, window_hours=window,
+            coverage=coverage, show_titles=bool(args.pipeline_show_titles),
+            signals_path=args.pipeline_signals, export=bool(args.pipeline_export),
+            usage_rows=None, write=True,
+        )
+    except ValueError as exc:
+        _fail2(f"--pipeline-dry-run: {exc}")
+    print(pipeline.render_report(report))
+    if not report["ok"]:
+        raise SystemExit(2)
+
+
 def pii_cli(args):
     """--pii-scan: 개인정보 유출 방지 스캔(파일·디렉토리 + 선택적 git 이력). 값은 출력하지 않는다."""
     from . import pii_guard
@@ -2150,6 +2186,25 @@ def main():
                         help="--render-status 캘린더 행을 조회한 범위의 시작(같은 조회의 스냅샷일 때만 — 끝과 함께)")
     parser.add_argument("--status-coverage-end", default=None, metavar="ISO",
                         help="--render-status 캘린더 행을 조회한 범위의 끝(시작과 함께)")
+    parser.add_argument("--pipeline-dry-run", action="store_true",
+                        help="v18 — 읽기 전용 드라이런 파이프라인: (선택) gog export → 스냅샷 → 주간/통합/능동/대시보드 → 보고서 (외부 게시·유료 호출 0)")
+    parser.add_argument("--pipeline-src", default=None, metavar="DIR",
+                        help="--pipeline-dry-run 원본 입력 폴더(raw-calendar.json · raw-cards.json · raw-budget.json)")
+    parser.add_argument("--pipeline-out", default=None, metavar="DIR",
+                        help="--pipeline-dry-run 산출물·보고서 폴더 (로컬 전용 · 공개 저장소 밖/무시된 경로)")
+    parser.add_argument("--pipeline-now", default=None, metavar="ISO", help="--pipeline-dry-run 기준 시각(기본 지금 KST)")
+    parser.add_argument("--pipeline-window-hours", default=None, metavar="N",
+                        help="--pipeline-dry-run 캘린더 조회 창 시간(기본 CALENDAR_WINDOW_HOURS 또는 168)")
+    parser.add_argument("--pipeline-coverage-start", default=None, metavar="ISO",
+                        help="--pipeline-dry-run 캘린더를 조회한 범위의 시작(주간 근무시간·다음 주 합계 판정용 — 끝과 함께)")
+    parser.add_argument("--pipeline-coverage-end", default=None, metavar="ISO",
+                        help="--pipeline-dry-run 캘린더를 조회한 범위의 끝(시작과 함께)")
+    parser.add_argument("--pipeline-show-titles", action="store_true",
+                        help="--pipeline-dry-run 주간 근무 충돌 줄에 일반 일정 제목 원문 표시(기본 익명화)")
+    parser.add_argument("--pipeline-signals", default=None, metavar="FILE",
+                        help="--pipeline-dry-run 로컬 신호(환율·지수 등 임계치) JSON")
+    parser.add_argument("--pipeline-export", action="store_true",
+                        help="--pipeline-dry-run 첫 단계로 gog --readonly 캘린더 export 실행(읽기 전용)")
     args = parser.parse_args()
     if args.pii_scan is not None:
         pii_cli(args)
@@ -2168,6 +2223,9 @@ def main():
         return
     if args.weekly:
         weekly_cli(args)
+        return
+    if args.pipeline_dry_run:
+        pipeline_cli(args)
         return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)
