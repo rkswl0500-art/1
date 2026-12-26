@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, shifts, snapshots, status
+from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, proactive, shifts, snapshots, status, weekly_brief
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -146,6 +146,11 @@ class Daemon:
             raise ValueError("BRIEFING_MINUTES")
         # v11: 출근 60분 전 브리핑을 v10 통합 브리핑(daily_digest)으로 보낼지 (기본 0 = 기존 동작)
         self.digest_briefing = _flag(env, "DIGEST_BRIEFING", "0")
+        # v14: 능동 트리거 엔진 · 일요일 21:00 주간 브리핑 (기본 0 = 꺼짐)
+        self.proactive_enabled = _flag(env, "PROACTIVE", "0")
+        self.weekly_enabled = _flag(env, "WEEKLY_BRIEF", "0")
+        self.proactive_signals_path = (env.get("PROACTIVE_SIGNALS") or "").strip() or None
+        self.proactive_last_error = None
         snapshot_dir = (env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip()
         snapshot_path = Path(snapshot_dir)
         self.digest_dir = snapshot_path if snapshot_path.is_absolute() else Path(root) / snapshot_path
@@ -291,6 +296,11 @@ class Daemon:
             self.state["alert_keys"] = {}
         if not isinstance(self.state.get("last_shifts"), list):
             self.state["last_shifts"] = []
+        # v14: 능동 알림 상태 통합 기록(키별 마지막 시도 시각·점수)
+        if not isinstance(self.state.get("proactive"), dict):
+            self.state["proactive"] = {"records": {}}
+        elif not isinstance(self.state["proactive"].get("records"), dict):
+            self.state["proactive"]["records"] = {}
         if self.recovered:
             # .bak 은 한 박자 늦은 상태다. Slack과 대조하기 전에는 아무것도 게시·원장 쓰기를 하지 않는다.
             self.state["hold"] = "recovered_from_bak"
@@ -500,6 +510,100 @@ class Daemon:
             body += f"\n⚠ 통합 브리핑 입력 오류({self.digest_last_error}) — 기본 출근 브리핑으로 대체"
             s["jobs"][key] = dict(notice="briefing", thread=None, body=body, expires=expires)
         self.save()
+
+    # ── v14: 능동 트리거 엔진(기본 off) · 주간 브리핑(기본 off) ──────────────────
+    def _proactive_cards(self, now):
+        """능동 알림에 쓸 카드 스냅샷 — 없거나 깨졌거나 as_of 가 48시간을 넘으면 쓰지 않는다."""
+        try:
+            cards = self._digest_snapshot("cards")
+        except daily_digest.DigestInputError as exc:
+            self.proactive_last_error = f"cards: {exc}"[:160]
+            return None
+        if cards is None:
+            return None
+        as_of = cards.get("as_of")
+        try:
+            at = datetime.fromisoformat(str(as_of).replace("Z", "+00:00")) if as_of else None
+        except ValueError:
+            at = None
+        if at is None:
+            self.proactive_last_error = "cards 스냅샷에 as_of 가 없어 능동 알림에 쓰지 않음"
+            return None
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=calendar.KST)
+        if now - at.astimezone(calendar.KST) > timedelta(hours=proactive.CARD_STALE_HOURS):
+            self.proactive_last_error = f"cards 스냅샷 오래됨(as_of {as_of}) — 능동 알림에 쓰지 않음"
+            return None
+        return cards
+
+    def _proactive_signals(self):
+        """로컬 신호 JSON(PROACTIVE_SIGNALS 경로). 없으면 None, 깨졌으면 오류를 남기고 None."""
+        if not self.proactive_signals_path:
+            return None
+        try:
+            raw = json.loads(Path(self.proactive_signals_path).read_text(encoding="utf8"))
+            return proactive.normalize_signals(raw)
+        except (OSError, ValueError) as exc:
+            self.proactive_last_error = f"signals: {type(exc).__name__}: {str(exc)[:100]}"
+            return None
+
+    def queue_proactive(self, now, calendar_rows):
+        """v14: 능동 트리거 평가 → state.jobs['proactive:<id>'] 로 넣는다(모두 P1 — 조용한 시간이면 v5 가 보류)."""
+        s = self.state
+        cards = self._proactive_cards(now)
+        budget = None
+        try:
+            live = self._live_budget_snapshot()
+            daily_digest.api_section(live, None, today=now.date())
+            budget = live
+        except daily_digest.DigestInputError as exc:
+            self.proactive_last_error = f"budget: {exc}"[:160]
+        signals = self._proactive_signals()
+        try:
+            triggers = proactive.evaluate(
+                now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, signals=signals,
+                thresholds=self.thresholds, lead_minutes=self.lead, paid_allowed=self.paid_allowed,
+            )
+        except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
+            self.proactive_last_error = f"evaluate: {type(exc).__name__}: {str(exc)[:100]}"
+            return []
+        fired = proactive.queue_triggers(
+            triggers, state=s, entries=self.notifier.entries, now=now,
+            existing_keys=set(s.get("alert_keys") or {}) | set(s["jobs"]) | set(s.get("done") or []),
+        )
+        if fired:
+            self.save()
+        return fired
+
+    def queue_weekly(self, now, calendar_rows):
+        """v14: 일요일 21:00 주간 브리핑 1회 — 키 weekly:YYYY-MM-DD (P1 · blocks + Markdown 폴백)."""
+        key = weekly_brief.due_key(now)
+        if not key or key in self.state["jobs"] or key in self.state["done"]:
+            return None
+        cards = None
+        try:
+            cards = self._digest_snapshot("cards")
+        except daily_digest.DigestInputError as exc:
+            self.proactive_last_error = f"weekly cards: {exc}"[:160]
+        budget = None
+        try:
+            live = self._live_budget_snapshot()
+            daily_digest.api_section(live, None, today=now.date())
+            budget = live
+        except daily_digest.DigestInputError:
+            budget = None
+        usage_rows = monitor.load_usage(self.root, None)
+        weekly = weekly_brief.build_weekly(
+            now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
+            thresholds=self.thresholds, paid_allowed=self.paid_allowed,
+        )
+        markdown = weekly_brief.render_markdown(weekly)
+        payload = weekly_brief.render_slack_blocks(weekly)
+        expires = (now.replace(hour=23, minute=59, second=59, microsecond=0) + timedelta(seconds=1)).isoformat()
+        self.state["jobs"][key] = dict(notice="weekly_brief", thread=None, body=payload["text"],
+                                       blocks=payload["blocks"], fallback_text=markdown, expires=expires)
+        self.save()
+        return key
 
     def _sync_pending_ledger(self, errors):
         """폴백으로 보관됐다가 Slack 에 전달된 글의 원장 동기화를 마져 한다.
@@ -878,6 +982,18 @@ class Daemon:
                     s["jobs"][key] = dict(notice="briefing", thread=None, body=body, expires=work[0].isoformat())
                     self.save()
         self.queue_budget_alerts(now)
+        if self.proactive_enabled:
+            # v5 예산 경고를 먼저 큐에 넣고 alert_keys 를 기록한 뒤에 평가한다 — 같은 예산 경고를 두 번 말하지 않게.
+            try:
+                self.queue_proactive(now, calendar_rows)
+            except Exception as exc:  # noqa: BLE001 - 트리거 평가 실패가 틱 전체를 막지 않게
+                self.proactive_last_error = f"proactive: {type(exc).__name__}"[:160]
+                errors.append(("proactive", type(exc).__name__))
+        if self.weekly_enabled:
+            try:
+                self.queue_weekly(now, calendar_rows)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(("weekly", type(exc).__name__))
         await self.alert()
         quiet = notify.evaluate(now, shifts, self.quiet)
         # 캘린더로 근무 일정이 갱신됐을 수 있으니 정책을 다시 건다(복구 flush 포함).
@@ -1346,6 +1462,103 @@ def shift_plan_cli(args):
     print(shifts.render_text(p))
 
 
+def proactive_cli(args):
+    """--proactive: 로컬 스냅샷·신호로 능동 트리거 후보를 평가해 출력한다(외부 호출 0)."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.proactive_now)
+    cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
+                                    allow_mock=True if args.connectors_mock else None)
+    if cs.degraded():
+        _fail2("능동 트리거 입력 오류: 깨진 커넥터 — " + ", ".join(cs.degraded()))
+    params = {"calendar_rows": None, "cards_snapshot": None, "budget": None}
+    if cs.info[connectors.CALENDAR].source != "none":
+        params["calendar_rows"] = cs.calendar.events(now - timedelta(days=7), now + timedelta(days=14))
+    if cs.info[connectors.CARDS].source != "none":
+        cards = cs.cards.snapshot()
+        cards_info = cs.info[connectors.CARDS]
+        if cards_info.stale:
+            print(f"⚠ cards 스냅샷이 오래됨(as_of {cards_info.as_of}) — 카드 트리거에서 제외합니다.")
+        else:
+            params["cards_snapshot"] = cards
+    if cs.info[connectors.BUDGET].source != "none":
+        params["budget"] = cs.budget.snapshot()
+    signals = None
+    if args.proactive_signals:
+        try:
+            signals = proactive.normalize_signals(weekly_brief.load_json(args.proactive_signals))
+        except (daily_digest.DigestInputError, proactive.ProactiveInputError) as exc:
+            _fail2(f"능동 트리거 신호 오류: {exc}")
+    try:
+        triggers = proactive.evaluate(now, thresholds=(50, 80), paid_allowed=False, signals=signals, **params)
+    except (daily_digest.DigestInputError, proactive.ProactiveInputError, KeyError, ValueError, TypeError) as exc:
+        _fail2(f"능동 트리거 입력 오류: {exc}")
+    if cs.uses_mock():
+        print("ℹ Mock 커넥터(리플레이·드라이런 전용 가짜 데이터)로 평가했습니다.")
+    print(proactive.render_list(triggers, now))
+
+
+def weekly_cli(args):
+    """--weekly: 일요일 21:00 주간 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.weekly_now)
+    sample: list[str] = []
+    sample_inputs = weekly_brief.sample_inputs(now)
+    try:
+        if args.weekly_calendar:
+            path = Path(args.weekly_calendar)
+            if not path.is_file():
+                _fail2(f"주간 브리핑 입력 오류: 캘린더 파일이 없습니다 ({path})")
+            calendar_rows = weekly_brief.load_json(path)
+            snapshots.validate_calendar(calendar_rows, now=now)
+        else:
+            calendar_rows = sample_inputs["calendar_rows"]
+            sample.append("calendar")
+        if args.weekly_cards:
+            path = Path(args.weekly_cards)
+            if not path.is_file():
+                _fail2(f"주간 브리핑 입력 오류: 카드 파일이 없습니다 ({path})")
+            cards = weekly_brief.load_json(path)
+            snapshots.validate_cards(cards, now=now)
+        else:
+            cards = sample_inputs["cards_snapshot"]
+            sample.append("cards")
+        if args.weekly_budget:
+            path = Path(args.weekly_budget)
+            if not path.is_file():
+                _fail2(f"주간 브리핑 입력 오류: 예산 파일이 없습니다 ({path})")
+            budget = weekly_brief.load_json(path)
+            snapshots.validate_budget(budget, now=now)
+        else:
+            budget = sample_inputs["budget"]
+            sample.append("budget")
+    except (daily_digest.DigestInputError, snapshots.SnapshotError) as exc:
+        _fail2(f"주간 브리핑 입력 오류: {exc}")
+    if sample:
+        usage_rows = sample_inputs["usage_rows"]
+        sample.append("usage")
+    else:
+        usage_rows = monitor.load_usage(Path.cwd(), None)
+    paid_allowed = (os.environ.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes"}
+    try:
+        weekly = weekly_brief.build_weekly(
+            now, calendar_rows=calendar_rows, cards_snapshot=cards, budget=budget, usage_rows=usage_rows,
+            paid_allowed=paid_allowed, sample_sources=sample,
+        )
+    except (daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+        _fail2(f"주간 브리핑 입력 오류: {exc}")
+    print(weekly_brief.render_markdown(weekly))
+    blocks = weekly_brief.render_slack_blocks(weekly)
+    if not args.dry_run:
+        out = Path(args.out or f"reports/weekly-{now:%Y-%m-%d}")
+        paths = weekly_brief.write_outputs(weekly, out)
+        print(f"저장: {paths['markdown']} · {paths['json']} · {paths['slack_blocks']}")
+    key = weekly_brief.due_key(now)
+    window = f"맞음 → {key}" if key else "아님(미리보기)"
+    print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 일요일 21:00 창 {window} · 외부 호출 0회")
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
@@ -1460,12 +1673,31 @@ def main():
                         help="--shift-plan 캘린더를 조회한 범위의 시작(7일 주간 근무시간 계산용 — 끝과 함께)")
     parser.add_argument("--shift-coverage-end", default=None, metavar="ISO",
                         help="--shift-plan 캘린더를 조회한 범위의 끝(시작과 함께)")
+    parser.add_argument("--proactive", action="store_true",
+                        help="능동 트리거 후보(카드 마감·고정비·예산·기준선·피로도)를 로컬에서 평가해 출력(외부 호출 0)")
+    parser.add_argument("--proactive-now", default=None, metavar="ISO",
+                        help="--proactive 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--proactive-signals", default=None, metavar="FILE",
+                        help="--proactive 로컬 신호(환율·지수 등 임계치) JSON")
+    parser.add_argument("--weekly", action="store_true",
+                        help="일요일 21:00 주간 브리핑을 로컬 입력/샘플로 조립해 출력(외부 호출 0)")
+    parser.add_argument("--weekly-now", default=None, metavar="ISO",
+                        help="--weekly 기준 시각 (예: 2026-12-27T21:00:00+09:00)")
+    parser.add_argument("--weekly-calendar", default=None, metavar="FILE", help="--weekly 캘린더 스냅샷 JSON")
+    parser.add_argument("--weekly-cards", default=None, metavar="FILE", help="--weekly 카드·고정비 스냅샷 JSON")
+    parser.add_argument("--weekly-budget", default=None, metavar="FILE", help="--weekly 예산 스냅샷 JSON")
     args = parser.parse_args()
     if args.connectors:
         connectors_cli(args)
         return
     if args.shift_plan:
         shift_plan_cli(args)
+        return
+    if args.proactive:
+        proactive_cli(args)
+        return
+    if args.weekly:
+        weekly_cli(args)
         return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)

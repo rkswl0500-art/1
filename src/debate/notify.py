@@ -84,7 +84,7 @@ def priority(job: dict) -> str:
         return "P0" if job.get("level") == "billing" else "P1"
     if notice == "budget":
         return "P1"
-    if notice in {"breaker", "recovery"}:
+    if notice in {"breaker", "recovery", "proactive", "weekly_brief"}:
         return "P1"
     if job.get("urgent"):
         return "P0"

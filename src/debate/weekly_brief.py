@@ -1,0 +1,275 @@
+"""v14 — 일요일 21:00 주간 브리핑 (카드 · 고정비 · 예산 · 3교대 요약 + 다음 주 3교대).
+
+원칙
+  - **단일 스냅샷으로 과거 실적을 추정하지 않는다**: 카드 스냅샷은 '현재 스냅샷(as_of)' 기준으로만 보여주고
+    '지난주 카드 실적'이라고 부르지 않는다. 지난주 숫자는 시간 표시가 있는 토큰 사용 로그에서만 계산한다.
+  - **주간 근무시간은 조회 범위(coverage)가 지난 7일을 덮을 때만** 숫자로 낸다. 아니면 '계산 불가' + 이유.
+    겹치는 근무는 합집합으로 한 번만 센다.
+  - 수면 창 라벨은 '권장 시간대'로만 표기한다(실제 수면 기록 아님 — shifts 모듈의 표현을 그대로 쓴다).
+  - 출력은 네트워크 없이 로컬에서만 만든다(외부 호출 0).
+
+CLI: `python -m debate.jarvis --weekly [--weekly-now ISO] [--weekly-calendar FILE] [--weekly-cards FILE]
+                                  [--weekly-budget FILE] [--dry-run] [--out DIR]`
+데몬: `.env` `WEEKLY_BRIEF=1` 이면 일요일 21:00~21:59 창에서 키 `weekly:YYYY-MM-DD` 로 한 번 게시(P1).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from html import escape
+from pathlib import Path
+
+from . import archive, daily_digest, shifts
+from .watchers.calendar import KST
+
+SCHEMA = 1
+WEEKLY_WEEKDAY = 6            # 일요일 (월=0)
+WEEKLY_HOUR = 21
+SLACK_SECTION_LIMIT = 2800
+
+
+def _kst(now: datetime | None) -> datetime:
+    now = now or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def _safe(line) -> str:
+    text = escape(str(line), quote=False)
+    return re.sub(r"!\[", lambda _m: "\\![\u200b", text)
+
+
+def due_key(now: datetime | None) -> str | None:
+    """일요일 21:00~21:59 창이면 `weekly:YYYY-MM-DD`, 아니면 None."""
+    now = _kst(now)
+    if now.weekday() == WEEKLY_WEEKDAY and now.hour == WEEKLY_HOUR:
+        return f"weekly:{now.date().isoformat()}"
+    return None
+
+
+def usage_summary(usage_rows, start: datetime, end: datetime) -> dict:
+    """토큰 사용 로그(행마다 `at` ISO · `input` · `output` · `usd`)에서 [start, end) 합계를 낸다."""
+    calls = tokens = 0
+    usd = Decimal(0)
+    for row in usage_rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw = row.get("at")
+        if not isinstance(raw, str):
+            continue
+        try:
+            at = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=KST)
+        at = at.astimezone(KST)
+        if not (start <= at < end):
+            continue
+        calls += 1
+        try:
+            tokens += int(row.get("input") or 0) + int(row.get("output") or 0)
+        except (TypeError, ValueError):
+            pass
+        try:
+            usd += Decimal(str(row.get("usd") or "0"))
+        except (InvalidOperation, ValueError):
+            pass
+    return {"calls": calls, "tokens": tokens, "usd": str(usd)}
+
+
+def _shift_line(s: dict) -> str:
+    line = f"{s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M} KST ({s['hours']:.1f}시간)"
+    if s["corrected"]:
+        line += f" — 로깅 {s['logged_start']:%m/%d %H:%M} → 실제 {s['start']:%m/%d %H:%M} 보정"
+    return line
+
+
+def build_weekly(now: datetime, *, calendar_rows=None, cards_snapshot=None, budget=None, usage_rows=None,
+                 coverage=None, thresholds=(50, 80), paid_allowed: bool = False,
+                 sample_sources: list[str] | None = None) -> dict:
+    """주간 요약을 한 통으로 조립한다(네트워크 0)."""
+    now = _kst(now)
+    start = now - timedelta(days=7)
+    plan = shifts.plan(calendar_rows, now, coverage=coverage) if calendar_rows is not None else None
+    cards = daily_digest.card_summary(cards_snapshot, now) if cards_snapshot is not None else None
+    api = (daily_digest.api_section(budget, None, thresholds=thresholds, paid_allowed=paid_allowed, today=now.date())
+           if budget is not None else None)
+
+    warnings: list[str] = []
+    sections: list[dict] = []
+
+    # ① 지난 7일 — 시간 표시가 있는 로그에서만
+    last_lines = []
+    if usage_rows is None:
+        last_lines.append("토큰 사용 로그 없음 — 지난 7일 사용량 계산 불가")
+    else:
+        usage = usage_summary(usage_rows, start, now)
+        last_lines.append(f"토큰 사용 로그 {usage['calls']}회 · {usage['tokens']:,} tok · USD {usage['usd']}")
+    if plan is None:
+        last_lines.append("캘린더 없음 — 지난 7일 근무시간 계산 불가")
+    else:
+        fatigue = plan["fatigue"]
+        if fatigue.get("weekly_ready"):
+            last_lines.append(f"지난 7일 근무 {fatigue['weekly_hours']:.1f}시간 (겹침 합집합 · 조회 범위 검증)")
+        else:
+            last_lines.append(f"지난 7일 근무시간: {fatigue.get('weekly_note') or '계산 불가'}")
+    sections.append({"id": "last_week", "title": "지난 7일 (로그 기준)", "lines": last_lines})
+
+    # ② 카드·고정비 — 현재 스냅샷 기준(과거 실적이라고 부르지 않는다)
+    card_lines = []
+    if cards is None or not cards.get("provided"):
+        card_lines.append("카드·고정비 스냅샷 없음 — 건너뜀")
+    else:
+        as_of = cards.get("as_of")
+        card_lines.append(f"현재 스냅샷 기준 · as_of {as_of:%m/%d %H:%M}" if as_of else "현재 스냅샷 기준")
+        card_lines += daily_digest._card_lines(cards)
+        warnings += list(cards.get("warnings") or [])
+    sections.append({"id": "cards", "title": "카드·고정비 (현재 스냅샷 기준)", "lines": card_lines})
+
+    # ③ 예산 — 오늘 기준
+    api_lines = []
+    if api is None:
+        api_lines.append("예산 스냅샷 없음 — 건너뜀")
+    else:
+        api_lines += api["warnings"] + api["lines"]
+        warnings += list(api["warnings"])
+    sections.append({"id": "api", "title": "예산 (오늘 기준)", "lines": api_lines})
+
+    # ④ 다음 주 3교대 (향후 7일)
+    next_lines = []
+    if plan is None:
+        next_lines.append("캘린더 없음 — 다음 주 근무 계산 불가")
+    else:
+        week = plan["week"]
+        if not week:
+            next_lines.append("향후 7일 예정된 근무 없음")
+        else:
+            next_lines = [_shift_line(s) for s in week]
+            intervals = shifts.merge_intervals(week)
+            total = shifts.hours_in(intervals, now, now + timedelta(days=7))
+            next_lines.append(f"합계 {len(week)}교대 · {total:.1f}시간 (캘린더에 잡힌 근무 · 겹침 합집합)")
+    sections.append({"id": "next_week", "title": "다음 주 3교대 (향후 7일)", "lines": next_lines})
+
+    # ⑤ 다음 주 챙길 것
+    todo = []
+    if cards is not None and cards.get("provided"):
+        for c in cards.get("cards") or []:
+            if c.get("deadline") and c.get("remaining_to_target"):
+                days = c.get("days_to_deadline")
+                if days is not None and 0 <= days <= 7:
+                    todo.append(f"{c['name']} 실적 마감 {c['deadline'][5:].replace('-', '/')} (D-{days}) — "
+                                f"{c['remaining_to_target']:,}원 남음")
+        for f in cards.get("fixed_costs") or []:
+            todo.append(f"{f['name']} {f['amount']:,}원 · {f['due']:%m/%d} · "
+                        + ("자동납부" if f["autopay"] else "수동 납부"))
+        for f in cards.get("overdue_fixed_costs") or []:
+            todo.append(f"⚠ {f['name']} {f['amount']:,}원 납부일({f['due']:%m/%d}) 경과")
+    if api is not None:
+        todo += api["warnings"]
+    sections.append({"id": "todo", "title": "다음 주 챙길 것", "lines": todo or ["없음"]})
+
+    title = f"주간 브리핑 · {now:%m/%d %H:%M} KST"
+    return {
+        "schema": SCHEMA, "generated_at": now.isoformat(), "title": title,
+        "window": {"from": start.isoformat(), "to": now.isoformat()},
+        "sections": sections, "warnings": warnings, "sample_sources": list(sample_sources or []),
+    }
+
+
+def render_markdown(weekly: dict) -> str:
+    lines = [f"# {_safe(weekly['title'])}", ""]
+    if weekly.get("sample_sources"):
+        lines.append(f"> 샘플 데이터 사용: {_safe(', '.join(weekly['sample_sources']))} (실제 개인정보 아님)")
+        lines.append("")
+    if weekly.get("warnings"):
+        lines.append("**한눈에 경고**")
+        lines += [f"- {_safe(w)}" for w in weekly["warnings"]]
+        lines.append("")
+    for sec in weekly["sections"]:
+        lines.append(f"## {_safe(sec['title'])}")
+        lines += [f"- {_safe(line)}" for line in sec["lines"]] or ["- 없음"]
+        lines.append("")
+    lines.append(f"_생성 {weekly['generated_at']} · 외부 호출 0_")
+    return "\n".join(lines) + "\n"
+
+
+def render_slack_blocks(weekly: dict) -> dict:
+    blocks: list[dict] = [{"type": "header", "text": {"type": "plain_text", "text": _safe(weekly["title"])[:150]}}]
+    if weekly.get("warnings"):
+        warn = "\n".join(f"• {_safe(w)}" for w in weekly["warnings"])[:SLACK_SECTION_LIMIT]
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*한눈에 경고*\n{warn}"}})
+    for sec in weekly["sections"]:
+        body = f"*{_safe(sec['title'])}*\n" + ("\n".join(_safe(line) for line in sec["lines"]) or "없음")
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": body[:SLACK_SECTION_LIMIT]}})
+    plain = weekly["title"] + "\n" + "\n".join(
+        f"[{sec['title']}] " + " / ".join(sec["lines"][:2]) for sec in weekly["sections"]
+    )
+    return {"text": _safe(plain)[:SLACK_SECTION_LIMIT], "blocks": blocks}
+
+
+def write_outputs(weekly: dict, out_dir: Path | str) -> dict:
+    out = archive.ensure_safe_out(out_dir)
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        out.chmod(0o700)
+    except OSError:
+        pass
+    paths = {"markdown": out / "weekly.md", "json": out / "weekly.json", "slack_blocks": out / "weekly.slack.json"}
+    archive._atomic_text(paths["markdown"], render_markdown(weekly))
+    archive._atomic_text(paths["json"], json.dumps(weekly, ensure_ascii=False, indent=2, default=str))
+    archive._atomic_text(paths["slack_blocks"], json.dumps(render_slack_blocks(weekly), ensure_ascii=False, indent=2))
+    return {key: str(path) for key, path in paths.items()}
+
+
+def load_json(path: Path | str):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf8"))
+    except OSError as exc:
+        raise daily_digest.DigestInputError(f"{path}: 읽을 수 없습니다 ({type(exc).__name__})") from None
+    except ValueError as exc:
+        raise daily_digest.DigestInputError(f"{path}: JSON 이 아닙니다 ({exc})") from None
+
+
+def sample_inputs(now: datetime) -> dict:
+    """CLI 샘플 입력(가짜 · 실제 개인정보 아님). now 기준 상대 날짜로 만든다."""
+    now = _kst(now)
+
+    def _shift(summary: str, start: datetime, hours: float) -> dict:
+        return {"summary": summary, "start": {"dateTime": start.isoformat()},
+                "end": {"dateTime": (start + timedelta(hours=hours)).isoformat()}}
+
+    def _at(days: int, hour: int) -> datetime:
+        day = (now + timedelta(days=days)).date()
+        return datetime(day.year, day.month, day.day, hour, 0, tzinfo=KST)
+
+    calendar = [
+        _shift("데이", _at(-3, 8), 12),
+        _shift("나이트", _at(-1, 8), 24),
+        _shift("데이", _at(2, 8), 12),
+        _shift("나이트", _at(5, 8), 24),
+    ]
+    cards = {
+        "as_of": now.isoformat(),
+        "cards": [
+            {"name": "샘플카드A", "spend": 412000, "target": 500000, "rate": 0.05, "cap": 30000,
+             "cashback_so_far": 12000, "deadline": (now.date() + timedelta(days=3)).isoformat()},
+            {"name": "샘플카드B", "spend": 610000, "target": 600000, "rate": 0.03, "cap": 20000},
+        ],
+        "fixed_costs": [
+            {"name": "통신요금(샘플)", "amount": 55000, "due": (now.date() + timedelta(days=1)).isoformat(),
+             "autopay": True},
+            {"name": "전기요금(샘플)", "amount": 43000, "due": (now.date() + timedelta(days=3)).isoformat(),
+             "autopay": False},
+        ],
+    }
+    budget = dict(daily_digest.SAMPLE_BUDGET, day=now.strftime("%Y-%m-%d"))
+    usage_rows = [
+        {"at": (now - timedelta(days=5)).isoformat(), "model": "fake/sample", "input": 1200, "output": 400, "usd": "0"},
+        {"at": (now - timedelta(days=2)).isoformat(), "model": "fake/sample", "input": 800, "output": 200, "usd": "0"},
+    ]
+    return {"calendar_rows": calendar, "cards_snapshot": cards, "budget": budget, "usage_rows": usage_rows}

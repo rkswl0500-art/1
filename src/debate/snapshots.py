@@ -28,7 +28,7 @@ from .watchers.calendar import KST, SHIFT
 SCHEMA = 1
 RAW_FILES = {"calendar": "raw-calendar.json", "cards": "raw-cards.json", "budget": "raw-budget.json"}
 SNAPSHOT_FILES = {"calendar": "calendar.json", "cards": "cards.json", "budget": "budget.json"}
-CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far")
+CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far", "deadline")
 FIXED_KEYS = ("name", "amount", "due", "autopay")
 BUDGET_KEYS = ("day", "tokens", "limit_tokens", "usd", "limit_usd", "paused")
 CALENDAR_ROW_KEYS = ("summary", "start", "end")
@@ -194,6 +194,17 @@ def validate_calendar(rows, *, now: datetime | None = None) -> dict:
 
 
 # ── 카드·고정비 ──────────────────────────────────────────────────────────────
+def _deadline(value, field: str) -> str:
+    """카드 실적 마감일(선택) — YYYY-MM-DD 문자열만. 다른 모양은 거부한다."""
+    if not isinstance(value, str):
+        raise SnapshotError(f"{field}: YYYY-MM-DD 문자열이 필요합니다")
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise SnapshotError(f"{field}: YYYY-MM-DD 형식이 아닙니다") from None
+    return value
+
+
 def _number_like(value, field: str):
     if isinstance(value, bool) or value is None:
         raise SnapshotError(f"{field}: 숫자가 필요합니다")
@@ -233,6 +244,8 @@ def sanitize_cards(raw) -> tuple[dict, list[str]]:
         for key in ("target", "rate", "cap", "cashback_so_far"):
             if kept.get(key) is not None:
                 entry[key] = _number_like(kept[key], f"cards[{idx}].{key}")
+        if kept.get("deadline") is not None:
+            entry["deadline"] = _deadline(kept["deadline"], f"cards[{idx}].deadline")
         cards_out.append(entry)
     fixed_out = []
     for idx, item in enumerate(fixed_in):
@@ -264,6 +277,8 @@ def validate_cards(snapshot, *, now: datetime | None = None) -> dict:
         if extra:
             raise SnapshotError(f"cards[{idx}]: 화이트리스트 밖 필드 {', '.join(sorted(extra))}")
         _alias(item.get("name"), f"cards[{idx}].name")
+        if item.get("deadline") is not None:
+            _deadline(item["deadline"], f"cards[{idx}].deadline")
     for idx, item in enumerate(snapshot.get("fixed_costs", []) or []):
         if not isinstance(item, dict):
             raise SnapshotError(f"fixed_costs[{idx}]: 객체가 필요합니다")

@@ -189,7 +189,9 @@ class StateBudgetSource:
 
     def __init__(self, path: Path | str, env=None, *, now: datetime | None = None):
         self.path = Path(path)
-        self.env = env or {}
+        # 환경변수 전체를 들고 있지 않는다 — 필요한 두 설정값만 화이트리스트로 보관한다
+        env = env if isinstance(env, dict) else {}
+        self.env = {k: env[k] for k in ("DAILY_TOKENS", "DAILY_USD") if k in env}
         self.now = now
         self._data: dict | None = None
 
