@@ -9,10 +9,13 @@
 원칙
   - LLM 0 · 외부 호출 0: 정해진 키워드·패턴으로 의도를 고르고, 답은 기존 로컬 스냅샷·기억·함수에서만 만든다.
   - **확인 게이트 제안**: "보내/갱신/꺼줘" 같은 행동 요청은 실행하지 않고
-    `proposal_id · action · impact · requires_approval: true · command` 구조의 제안만 만든다.
-    외부 전송·게시·결제는 자동 실행하지 않는다(approval 대기 상태로 state/proposals.jsonl 에 0600 저장).
-  - 세션: --chat-session <id> → state/chat_sessions/<id>.json (0600 원자 저장 · 최근 20턴).
-  - bot_commands.answer() 의 알 수 없는 문장은 이 라우터로 한 번 넘긴다(읽기 전용 · 파일 쓰기 없음).
+    `proposal_id · action · impact · requires_approval: true · argv(구조화된 인자) · command(표시용)`
+    구조의 제안만 만든다. 외부 전송·게시·결제는 자동 실행하지 않는다.
+  - **쓰기 0 모드**: --dry-run 이거나 봇 읽기 전용 경로(persist=False)에서는 기억·세션·제안 파일을 만들지 않는다.
+  - **상태 파일 보호**: 세션·제안 저장소는 v27 기억 저장소와 같은 정책 — archive.ensure_safe_out(무시된 경로만),
+    심볼릭 링크·디렉터리 거부, 엄격한 JSON 스키마, 손상 시 저장 중단·원본 보존, FileLock 으로 읽기→수정→저장 보호.
+  - **개인정보**: 세션에 남기는 입력은 절단 전 **전체 원문**을 pii_guard·토큰 규칙으로 검사해 민감하면 남기지 않는다.
+    기억 검색 실패·삭제 실패 메시지에 검색어·입력 원문을 되풀이하지 않는다.
 """
 
 from __future__ import annotations
@@ -26,14 +29,18 @@ from zoneinfo import ZoneInfo
 
 from filelock import FileLock
 
-from . import archive, bot_commands, briefing, memory_store, pii_guard, shifts, signals
+from . import archive, bot_commands, briefing, memory_store, shifts, signals
 
 KST = ZoneInfo("Asia/Seoul")
 SESSION_DIR = "state/chat_sessions"
 PROPOSALS_FILE = "state/proposals.jsonl"
+SESSIONS_DIR = "state/chat_sessions"
 MAX_TURNS = 20
 MAX_TEXT_CHARS = 400
+LOCK_TIMEOUT_S = 10.0
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+PROPOSAL_ID_RE = re.compile(r"^prop-[0-9a-f]{8}$")
+TOPICS = ("cards", "shifts", "signals", "memory_recall", "briefing", "status", "proposal", "remember")
 
 NATURAL_INTENTS = ("remember", "memory_recall", "proposal", "shifts", "cards", "signals",
                    "briefing", "status", "help", "followup", "blocked")
@@ -47,7 +54,7 @@ HELP_EXAMPLES = (
     "  · \"내일 브리핑 미리 보내\" · \"알림 잠시 꺼줘\" (→ 확인 필요 제안만)"
 )
 
-_REMEMBER_RE = re.compile(r"^(?:기억해\s*둬|기억해|잊지\s*마|메모해\s*둬|메모해)\s*[:：]?\s*(.*)$", re.S)
+_REMEMBER_RE = re.compile(r"^(?:기억해\s*둬|기억해|잊지\s*마|메모해\s*둬|메모해)(?:\s*[:：]\s*|\s+)(.*)$", re.S)
 _CARD_WORDS = ("신한", "롯데", "삼성", "현대", "국민", "하나", "우리", "농협", "비씨")
 _SHIFT_WORDS = ("근무", "출근", "퇴근", "교대", "오피스", "나이트", "스케줄", "데이")
 _CARD_KW = ("카드", "캐시백", "실적", "한도", "고정비", "납부")
@@ -55,6 +62,13 @@ _SIGNAL_KW = ("환율", "엔화", "달러", "유로", "시그널", "반도체", 
               "s6088", "정책", "금리")
 _IMPERATIVE_RE = re.compile(r"(보내|발송|게시|전송|올려|예약|신청|결제|삭제|해지|켜줘|꺼줘|꺼\s*줘|꺼|중지|멈춰|갱신|업데이트|반영|최신화)")
 _FOLLOWUP_RE = re.compile(r"^(그거|그건|그게|그것|그 카드|아까|방금|거기서|그럼|그러면|더 자세|자세히|또 뭐|그때)")
+_PROPOSAL_KEYS = ("proposal_id", "action", "title", "impact", "requires_approval", "executed", "status",
+                  "created_at")
+_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:=+@-]+$")
+
+
+class RouterStateError(Exception):
+    """세션·제안 저장소 손상·경로 문제 — 저장을 멈추고 원본을 보존한다(값은 메시지에 넣지 않는다)."""
 
 
 def _kst(now: datetime | None) -> datetime:
@@ -89,49 +103,150 @@ def _has(text: str, words) -> bool:
     return any(w.casefold() in low for w in words)
 
 
+def _display_command(argv: list[str] | None) -> str | None:
+    """argv → 표시용 문자열(PowerShell 안전: 공백·특수문자는 작은따옴표로 감싸고 ' 는 '' 로)."""
+    if not argv:
+        return None
+    parts = []
+    for arg in argv:
+        arg = str(arg)
+        if _SAFE_ARG_RE.fullmatch(arg):
+            parts.append(arg)
+        else:
+            parts.append("'" + arg.replace("'", "''") + "'")
+    return " ".join(parts)
+
+
+# ── 경로·저장소 보호(동일 정책) ───────────────────────────────────────────────
+def _check_state_path(path: Path) -> None:
+    """ensure_safe_out(parent) · symlink · 디렉터리 거부 — v27 기억 저장소와 같은 정책."""
+    try:
+        memory_store._check_path(path)
+        memory_store._check_lock_path(path.with_name(path.name + ".lock"))
+    except memory_store.MemoryStoreError as exc:
+        raise RouterStateError(str(exc).replace("기억 저장소", "상태 저장소")) from None
+
+
+def _lock_for(path: Path) -> FileLock:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return FileLock(str(path.with_name(path.name + ".lock")), timeout=LOCK_TIMEOUT_S)
+
+
 # ── 세션 ──────────────────────────────────────────────────────────────────────
 def _session_path(root: Path, session_id: str) -> Path:
     if not SESSION_ID_RE.fullmatch(str(session_id or "")):
         raise ValueError("--chat-session 은 영문·숫자·_- 1~40자만 허용합니다")
-    return Path(root) / SESSION_DIR / f"{session_id}.json"
+    return Path(root) / SESSIONS_DIR / f"{session_id}.json"
+
+
+def _validate_session(data, session_id: str) -> dict:
+    if not isinstance(data, dict):
+        raise RouterStateError("세션 파일 손상 — 원본을 보존하고 중단합니다")
+    if set(data) - {"id", "turns", "last_intent", "updated_at"} or data.get("id") != session_id:
+        raise RouterStateError("세션 파일 스키마가 맞지 않습니다 — 원본을 보존하고 중단합니다")
+    turns = data.get("turns")
+    if not isinstance(turns, list) or len(turns) > MAX_TURNS:
+        raise RouterStateError("세션 turns 형식 오류 — 원본을 보존하고 중단합니다")
+    for turn in turns:
+        if not isinstance(turn, dict) or set(turn) - {"at", "text", "intent", "redacted"}:
+            raise RouterStateError("세션 turn 스키마 오류 — 원본을 보존하고 중단합니다")
+        if not isinstance(turn.get("at"), str) or memory_store._parse_iso(turn["at"]) is None:
+            raise RouterStateError("세션 turn 시각 형식 오류 — 원본을 보존하고 중단합니다")
+        if turn.get("text") is not None and not isinstance(turn.get("text"), str):
+            raise RouterStateError("세션 turn text 형식 오류 — 원본을 보존하고 중단합니다")
+    if data.get("last_intent") is not None and data.get("last_intent") not in TOPICS:
+        raise RouterStateError("세션 last_intent 값 오류 — 원본을 보존하고 중단합니다")
+    if data.get("updated_at") is not None and memory_store._parse_iso(data["updated_at"]) is None:
+        raise RouterStateError("세션 updated_at 형식 오류 — 원본을 보존하고 중단합니다")
+    return data
 
 
 def load_session(root: Path | str, session_id: str) -> dict:
+    """세션 읽기 — 파일이 없으면 새 세션, 손상·스키마 오류는 RouterStateError(원본 보존)."""
     path = _session_path(Path(root), session_id)
-    if not path.is_file():
+    _check_state_path(path)
+    if not path.exists():
         return {"id": session_id, "turns": [], "last_intent": None, "updated_at": None}
     try:
-        data = json.loads(path.read_text(encoding="utf8"))
-    except (OSError, ValueError):
-        return {"id": session_id, "turns": [], "last_intent": None, "updated_at": None}
-    if not isinstance(data, dict):
-        return {"id": session_id, "turns": [], "last_intent": None, "updated_at": None}
-    return data
+        raw = path.read_text(encoding="utf8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise RouterStateError("세션 파일을 읽지 못했습니다 — 원본을 보존하고 중단합니다") from None
+    return _validate_session(data, session_id)
 
 
 def save_session(root: Path | str, session_id: str, data: dict, *, now: datetime) -> Path:
     path = _session_path(Path(root), session_id)
+    _check_state_path(path)
     data = dict(data)
     data["id"] = session_id
     data["updated_at"] = _iso(now)
     data["turns"] = list(data.get("turns") or [])[-MAX_TURNS:]
+    _validate_session(data, session_id)
     archive._atomic_text(path, json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
     return path
 
 
 # ── 제안(확인 게이트) ─────────────────────────────────────────────────────────
-def _proposals_path(root: Path | str) -> Path:
+def proposals_path(root: Path | str) -> Path:
     return Path(root) / PROPOSALS_FILE
 
 
-def _safe_text(value: str, env: dict | None) -> bool:
-    return not pii_guard.scan_text(str(value), denylist=pii_guard.load_denylist(env), source="proposal")
+def _validate_proposals(data) -> list[dict]:
+    if not isinstance(data, list):
+        raise RouterStateError("제안 저장소 손상(목록 아님) — 원본을 보존하고 중단합니다")
+    seen: set[str] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            raise RouterStateError("제안 저장소 손상 — 원본을 보존하고 중단합니다")
+        if any(k not in item for k in _PROPOSAL_KEYS):
+            raise RouterStateError("제안 저장소 스키마 오류 — 원본을 보존하고 중단합니다")
+        pid = item.get("proposal_id")
+        if not isinstance(pid, str) or not PROPOSAL_ID_RE.fullmatch(pid) or pid in seen:
+            raise RouterStateError("제안 저장소 proposal_id 오류 — 원본을 보존하고 중단합니다")
+        seen.add(pid)
+        if item.get("requires_approval") is not True or item.get("executed") is not False:
+            raise RouterStateError("제안 저장소 상태 값 오류 — 원본을 보존하고 중단합니다")
+        if memory_store._parse_iso(item.get("created_at")) is None:
+            raise RouterStateError("제안 저장소 시각 형식 오류 — 원본을 보존하고 중단합니다")
+        if item.get("argv") is not None and (not isinstance(item["argv"], list)
+                                             or not all(isinstance(a, str) for a in item["argv"])):
+            raise RouterStateError("제안 저장소 argv 형식 오류 — 원본을 보존하고 중단합니다")
+    return data
 
 
-def make_proposal(root: Path | str, *, action: str, title: str, impact: str, command: str | None,
+def load_proposals(root: Path | str) -> list[dict]:
+    """제안 목록 엄격 읽기 — 없으면 [], 손상·스키마 오류는 RouterStateError(원본 보존)."""
+    path = proposals_path(root)
+    _check_state_path(path)
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise RouterStateError("제안 저장소를 읽지 못했습니다 — 원본을 보존하고 중단합니다") from None
+    return _validate_proposals(data)
+
+
+def _safe_argv(argv: list[str] | None, env: dict | None) -> list[str] | None:
+    if argv is None:
+        return None
+    vals = [str(a) for a in argv]
+    for val in vals:
+        if memory_store.sensitive_kinds(val, env):
+            return None
+    return vals
+
+
+def make_proposal(root: Path | str, *, action: str, title: str, impact: str, argv: list[str] | None,
                   now: datetime, env: dict | None = None, source: str = "chat",
-                  extra: dict | None = None, persist: bool = True) -> dict:
-    """확인 필요 제안 — 실행은 절대 하지 않는다(제안 구조만 만들고 저장)."""
+                  extra: dict | None = None, persist: bool = True, dry_run: bool = False) -> dict:
+    """확인 필요 제안 — 실행은 절대 하지 않는다(제안 구조만 만들고 0600 으로 저장).
+
+    쓰기 모드(persist and not dry_run)에서만 파일에 남긴다. 저장소가 손상됐으면 RouterStateError.
+    """
+    safe_argv = _safe_argv(argv, env)
     proposal = {
         "proposal_id": "prop-" + secrets.token_hex(4),
         "action": action,
@@ -140,24 +255,18 @@ def make_proposal(root: Path | str, *, action: str, title: str, impact: str, com
         "requires_approval": True,
         "executed": False,
         "status": "pending_approval",
-        "command": command if (command and _safe_text(command, env)) else None,
+        "argv": safe_argv,
+        "command": _display_command(safe_argv),
         "created_at": _iso(now),
         "source": source,
     }
     if extra:
         proposal.update(extra)
-    if persist:
-        path = _proposals_path(root)
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with FileLock(str(path) + ".lock", timeout=10):
-            existing = []
-            if path.is_file():
-                try:
-                    existing = json.loads(path.read_text(encoding="utf8"))
-                except (OSError, ValueError):
-                    existing = []
-                if not isinstance(existing, list):
-                    existing = []
+    if persist and not dry_run:
+        path = proposals_path(root)
+        _check_state_path(path)
+        with _lock_for(path):
+            existing = load_proposals(root)                 # 손상이면 여기서 중단(원본 보존)
             existing.append(proposal)
             archive._atomic_text(path, json.dumps(existing[-200:], ensure_ascii=False, indent=1) + "\n")
     return proposal
@@ -289,10 +398,12 @@ def _memory_recall_answer(text: str, store: memory_store.MemoryStore, now: datet
                  "알려줘", "알려", "목록", "정리", "요약", "아까", "정한", "거", "있어", "있나", "뭐", "해둬", "?"):
         query = query.replace(word, " ")
     query = re.sub(r"\s+", " ", query).strip()
+    if not memory_store.validate_note(query, {})["ok"] and query:
+        query = ""                                  # 검색어에 민감 정보가 섞이면 검색하지 않는다
     hits = store.recall(query, now=now, limit=8) if query else store.recall("", now=now, limit=8)
     if not hits:
         return ("기억하고 있는 게 없어요. \"기억해둬: 내용\" 으로 저장할 수 있어요."
-                if not query else f"'{query[:40]}' 와 맞는 기억은 없어요.")
+                if not query else "그런 기억은 없어요.")          # 검색어 원문 미출력
     lines = [f"기억하고 있는 것 — {len(hits)}개"]
     lines += [" · " + memory_store.format_record(rec) for rec in hits]
     return "\n".join(lines)
@@ -305,49 +416,110 @@ def _next_brief_time(now: datetime, text: str) -> datetime:
     return seven
 
 
-def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool = True) -> dict:
-    cards = (ctx.get("cards") or {}).get("cards") if isinstance(ctx.get("cards"), dict) else None
+def _snapshot_dir(root: Path, env: dict) -> Path:
+    snap = Path((env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip())
+    return snap if snap.is_absolute() else root / snap
+
+
+def _briefing_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool, dry_run: bool) -> dict:
+    root = Path(root)
+    target = _next_brief_time(now, text)
+    argv = ["python", "-m", "debate.jarvis", "--digest", "--dry-run", "--digest-now", _iso(target)]
+    missing: list[str] = []
+    snap_dir = _snapshot_dir(root, ctx.get("env") or {})
+    cal = snap_dir / "calendar.json"
+    if cal.is_file():
+        argv += ["--digest-calendar", str(cal)]
+    else:
+        missing.append("calendar_snapshot")
+    cards = snap_dir / "cards.json"
+    if cards.is_file():
+        argv += ["--digest-cards", str(cards)]
+    else:
+        missing.append("cards_snapshot")
+    budget = root / "state" / "budget.json"
+    if budget.is_file():
+        argv += ["--digest-budget", str(budget)]
+    sample_note = (" 스냅샷 파일이 없어 빠진 입력은 샘플 데이터로 미리보게 됩니다." if missing else
+                   " 실제 스냅샷 파일(state/snapshots·state/budget.json)로 조립합니다.")
+    impact = ("통합 브리핑을 로컬에서 조립해 화면에만 보여 줍니다(dry-run · 파일 쓰기 0 · Slack 게시 0 · 유료 0)."
+              + sample_note)
+    return make_proposal(root, action="briefing_preview", title=f"브리핑 미리보기 ({target:%m/%d %H:%M})",
+                         impact=impact, argv=argv, now=now, env=ctx.get("env"), source="chat",
+                         extra={"missing_inputs": missing} if missing else None,
+                         persist=persist, dry_run=dry_run)
+
+
+def _cards_fresh(ctx: dict, now: datetime) -> dict | None:
+    """카드 스냅샷이 구조 검증됐고 48시간 안이면 그 스냅샷, 아니면 None(오래됨·없음)."""
+    snap = ctx.get("cards")
+    if not isinstance(snap, dict):
+        return None
+    as_of = memory_store._parse_iso(snap.get("as_of"))
+    if as_of is None:
+        return None
+    age_h = (now - as_of).total_seconds() / 3600
+    if age_h < 0 or age_h > bot_commands.CARD_STALE_HOURS:
+        return None
+    return snap
+
+
+def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool, dry_run: bool) -> dict:
+    snap = ctx.get("cards") if isinstance(ctx.get("cards"), dict) else None
+    fresh = _cards_fresh(ctx, now)
+    cards = [c for c in (snap or {}).get("cards", []) if isinstance(c, dict) and c.get("name")]
+    named = [w for w in _CARD_WORDS if w in text]
     card = None
-    if isinstance(cards, list) and cards:
-        named = [w for w in _CARD_WORDS if w in text]
-        card = next((c for c in cards if isinstance(c, dict) and any(w in str(c.get("name", "")) for w in named)), None)
-        if card is None and len(cards) == 1:
-            card = cards[0] if isinstance(cards[0], dict) else None
-    if card and card.get("name"):
-        alias = str(card["name"])
-        spend, target = card.get("spend"), card.get("target")
-        parts = [f'--card-alias "{alias}"']
-        missing = []
-        if spend is not None:
-            parts.append(f"--spent {int(spend)}")
-        else:
-            parts.append("--spent <사용액>")
-            missing.append("spent")
-        if target is not None:
-            parts.append(f"--target {int(target)}")
-        else:
-            parts.append("--target <목표액>")
-            missing.append("target")
-        if card.get("rate") is not None:
-            parts.append(f"--rate {card['rate']}")
-        if card.get("cap") is not None:
-            parts.append(f"--cap {int(card['cap'])}")
-        if card.get("deadline"):
-            parts.append(f"--deadline {card['deadline']}")
-        command = "python -m debate.jarvis --update-card " + " ".join(parts)
-        title = f"{alias} 실적 갱신"
-        impact = "로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."
-        return make_proposal(root, action="card_update", title=title, impact=impact, command=command,
-                             now=now, env=ctx.get("env"), source="chat", extra={"missing_inputs": missing} or None,
-                             persist=persist)
-    command = "python -m debate.jarvis --update-card --card-alias <카드별칭> --spent <사용액> --target <목표액>"
-    return make_proposal(root, action="card_update", title="카드 실적 갱신",
-                         impact="로컬 카드 스냅샷의 실적을 갱신합니다(외부 전송 0). 카드 스냅샷이 없어 값이 비어 있어요.",
-                         command=command, now=now, env=ctx.get("env"), source="chat",
-                         extra={"missing_inputs": ["card_alias", "spent", "target"]}, persist=persist)
+    if named:
+        card = next((c for c in cards if any(w in str(c["name"]) for w in named)), None)
+        if card is None:
+            return make_proposal(root, action="card_update",
+                                 title=f"카드 실적 갱신 — {'/'.join(named)} 카드를 스냅샷에서 찾지 못함",
+                                 impact="스냅샷에 그 이름의 카드가 없어 다른 카드로 대신 제안하지 않았어요. "
+                                        "카드 이름을 확인하거나 스냅샷을 먼저 갱신해 주세요(외부 전송 0).",
+                                 argv=None, now=now, env=ctx.get("env"), source="chat",
+                                 extra={"missing_inputs": ["card_alias"]}, persist=persist, dry_run=dry_run)
+    elif len(cards) == 1:
+        card = cards[0]
+    else:
+        return make_proposal(root, action="card_update", title="카드 실적 갱신 — 어느 카드인지 알려 주세요",
+                             impact="스냅샷에 카드가 여러 장(또는 없음)이라 어떤 카드를 갱신할지 먼저 정해야 해요"
+                                    "(외부 전송 0).", argv=None, now=now, env=ctx.get("env"), source="chat",
+                             extra={"missing_inputs": ["card_alias"]}, persist=persist, dry_run=dry_run)
+    alias = str(card["name"])
+    # 실제 사용액은 지어내지 않는다 — 사용자가 말한 숫자만 쓴다(쉼표 허용 · 3자리 이상)
+    numbers = [int(m.replace(",", "")) for m in re.findall(r"(?<!\d)(\d{1,3}(?:,\d{3})+|\d{3,})(?!\d)", text)]
+    numbers = [n for n in numbers if n >= 1000]
+    spent = numbers[0] if numbers else None
+    target = numbers[1] if len(numbers) >= 2 else (card.get("target") if fresh else None)
+    missing: list[str] = []
+    argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias]
+    if spent is not None:
+        argv += ["--spent", str(int(spent))]
+    else:
+        missing.append("spent")
+    if target is not None:
+        argv += ["--target", str(int(target))]
+    else:
+        missing.append("target")
+    if fresh:
+        for key, flag in (("rate", "--rate"), ("cap", "--cap"), ("deadline", "--deadline")):
+            if card.get(key) is not None:
+                argv += [flag, str(card[key])]
+    impact_parts = ["로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."]
+    if not fresh:
+        impact_parts.append("카드 스냅샷이 오래되어(또는 없어) 목표·비율은 자동으로 채우지 않았어요 — 금액을 직접 말해 주세요.")
+    if missing:
+        impact_parts.append("빠진 값: 실제 사용액" + ("·목표액" if "target" in missing else "")
+                            + ". 예: \"신한카드 실적 갱신해 260000원\"")
+    extra = {"missing_inputs": missing} if missing else None
+    return make_proposal(root, action="card_update", title=f"{alias} 실적 갱신", impact=" ".join(impact_parts),
+                         argv=argv, now=now, env=ctx.get("env"), source="chat", extra=extra,
+                         persist=persist, dry_run=dry_run)
 
 
-def _snooze_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool = True) -> dict:
+def _snooze_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: bool,
+                     dry_run: bool) -> dict:
     m = re.search(r"(\d+)\s*(분|시간)", text)
     minutes = 60
     if m:
@@ -355,13 +527,14 @@ def _snooze_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist
     minutes = max(1, min(minutes, 24 * 60))
     hours = round(minutes / 60, 2)
     note = f"알림 일시중지 {minutes}분"
-    command = (f'python -m debate.jarvis --remember "{note}" --tag shift --ttl-hours {hours} '
-               f'--memory-now "{_iso(now)}"')
-    return make_proposal(root, action="snooze_alerts", title=f"알림 {minutes}분 일시중지",
-                         impact=(f"기억 저장소(state/memory.jsonl)에 TTL {hours}시간 메모를 추가해 그동안 "
-                                 "비긴급 알림을 보류합니다. 외부 게시·전송 0."),
-                         command=command, now=now, env=ctx.get("env"), source="chat",
-                         extra={"minutes": minutes}, persist=persist)
+    argv = ["python", "-m", "debate.jarvis", "--remember", note, "--tag", "shift",
+            "--ttl-hours", str(hours), "--memory-now", _iso(now)]
+    impact = (f"기억 저장소(state/memory.jsonl)에 '{note}' TTL {hours}시간 메모를 기록합니다. "
+              "이 메모는 알림 발송 자체를 끄지 않아요 — 상황 인지 브리핑(v29)이 이 메모를 읽어 비긴급 알림을 보류합니다. "
+              "외부 게시·전송 0.")
+    return make_proposal(root, action="snooze_alerts", title=f"알림 일시중지 메모 저장 ({minutes}분)",
+                         impact=impact, argv=argv, now=now, env=ctx.get("env"), source="chat",
+                         extra={"minutes": minutes}, persist=persist, dry_run=dry_run)
 
 
 # ── 라우터 본체 ───────────────────────────────────────────────────────────────
@@ -394,123 +567,151 @@ def _classify(text: str) -> str:
 
 def chat(text: str, *, root: Path | str, env: dict | None = None, ctx: dict | None = None,
          now: datetime | None = None, session_id: str | None = None, store: memory_store.MemoryStore | None = None,
-         persist: bool = True, source: str = "chat") -> dict:
-    """자연어 한 문장 → 결정적 의도·답·(필요하면) 확인 대기 제안. 부작용: 기억 1건 저장/세션 파일만."""
+         persist: bool = True, dry_run: bool = False, source: str = "chat") -> dict:
+    """자연어 한 문장 → 결정적 의도·답·(필요하면) 확인 대기 제안.
+
+    persist=False(읽기 전용 봇 경로) 또는 dry_run=True 면 기억·세션·제안 파일을 **하나도** 쓰지 않는다.
+    """
     root = Path(root)
     env = dict(env or {})
-    raw = _clean(text)
+    full = _clean(text)
     result: dict = {"ok": True, "intent": "unknown", "matched": False, "reply": "", "proposal": None,
-                    "warnings": [], "session_id": session_id}
-    if not raw:
+                    "warnings": [], "session_id": session_id, "dry_run": bool(dry_run), "wrote": False}
+    if not full:
         result["reply"] = "무엇을 도와드릴까요?\n" + HELP_EXAMPLES
         return result
-    if len(raw) > MAX_TEXT_CHARS:
-        raw = raw[:MAX_TEXT_CHARS]
+    allow_write = bool(persist and not dry_run)
+    # 세션에 남길지 판단 — 절단 전 **전체 원문**을 검사한다
+    sensitive = bool(memory_store.sensitive_kinds(full, env))
+    raw = full[:MAX_TEXT_CHARS]
     if ctx is None:
         ctx = bot_commands.load_context(root, env, now=now)
     when = _kst(now or ctx.get("now"))
     ctx = dict(ctx)
     ctx["now"] = when
     store = store or memory_store.MemoryStore(root, env)
-    session = load_session(root, session_id) if session_id else None
 
-    intent = _classify(raw)
-    # 세션 문맥: "그거 마감 언제야?" 같은 후속 질문은 직전 화제로 보낸다
-    if intent == "unknown" and session and session.get("last_intent") and _FOLLOWUP_RE.match(raw):
-        prev = session["last_intent"]
-        if prev in ("cards", "shifts", "signals", "memory_recall", "briefing", "status"):
-            intent = "followup"
-            result["resolved_intent"] = prev
-
+    session = None
+    session_lock = None
     try:
-        if intent == "remember":
-            m = _REMEMBER_RE.match(raw)
-            note = (m.group(1) if m else "").strip().strip("\"'")
-            if not note:
-                result.update(intent="remember", matched=True,
-                              reply="무엇을 기억할까요? 예: 기억해둬: 일요일 저녁에 장 본다")
-            else:
-                tag = _remember_tag(note)
-                res = store.remember(note, tag, source="chat", now=when)
-                if res["ok"]:
-                    verb = "이미 기억하고 있어요(합침)" if res.get("deduped") else "기억해 둘게요"
+        if session_id:
+            session = load_session(root, session_id)          # 손상이면 RouterStateError → 아래 except
+            if allow_write:
+                spath = _session_path(root, session_id)
+                session_lock = _lock_for(spath)
+                session_lock.acquire()
+        intent = _classify(raw)
+        if intent == "unknown" and session and session.get("last_intent") and _FOLLOWUP_RE.match(raw):
+            prev = session["last_intent"]
+            if prev in ("cards", "shifts", "signals", "memory_recall", "briefing", "status"):
+                intent = "followup"
+                result["resolved_intent"] = prev
+        try:
+            if intent == "remember":
+                m = _REMEMBER_RE.match(raw)
+                note = (m.group(1) if m else "").strip().strip("\"'")
+                if not note:
                     result.update(intent="remember", matched=True,
-                                  reply=f"{verb} — [{memory_store.TAG_LABELS[tag]}] "
-                                        f"{res['record']['note']} ({res['record']['id']})")
+                                  reply="무엇을 기억할까요? 예: 기억해둬: 일요일 저녁에 장 본다")
                 else:
-                    kinds = ", ".join(res.get("kinds") or [])
-                    tail = f" (걸림: {kinds})" if kinds else ""
-                    result.update(intent="remember", matched=True, ok=False,
-                                  reply=f"그 내용은 저장하지 않았어요 — {res.get('error')}{tail}")
-        elif intent == "memory_recall":
-            result.update(intent="memory_recall", matched=True, reply=_memory_recall_answer(raw, store, when))
-        elif intent == "proposal":
-            if _has(raw, ("알림", "조용", "방해", "시끄")):
-                proposal = _snooze_proposal(root, ctx, raw, when, persist=persist)
-            elif "브리핑" in raw:
-                target = _next_brief_time(when, raw)
-                command = f'python -m debate.jarvis --digest --dry-run --digest-now "{_iso(target)}"'
-                proposal = make_proposal(
-                    root, action="briefing_preview", title=f"브리핑 미리보기 ({target:%m/%d %H:%M})",
-                    impact="통합 브리핑을 로컬에서 조립해 화면에만 보여 줍니다(dry-run · 파일 쓰기 0 · Slack 게시 0 · 유료 0).",
-                    command=command, now=when, env=env, source="chat", persist=persist)
+                    tag = _remember_tag(note)
+                    res = store.remember(note, tag, source="chat", now=when, dry_run=not allow_write)
+                    if not res["ok"]:
+                        kinds = ", ".join(res.get("kinds") or [])
+                        tail = f" (걸림: {kinds})" if kinds else ""
+                        result.update(intent="remember", matched=True, ok=False,
+                                      reply=f"그 내용은 저장하지 않았어요 — {res.get('error')}{tail}")
+                    elif not persist:
+                        result.update(intent="remember", matched=True,
+                                      reply="봇 경로는 읽기 전용이라 기억을 저장하지 않았어요 — "
+                                            "--chat 또는 --remember 로 저장할 수 있어요.")
+                    else:
+                        verb = "이미 기억하고 있어요(합침)" if res.get("deduped") else "기억해 둘게요"
+                        if dry_run:
+                            verb = "[미리보기 · 저장 안 함] " + verb
+                        result.update(intent="remember", matched=True,
+                                      reply=f"{verb} — [{memory_store.TAG_LABELS[tag]}] "
+                                            f"{res['record']['note']} ({res['record']['id']})")
+            elif intent == "memory_recall":
+                result.update(intent="memory_recall", matched=True,
+                              reply=_memory_recall_answer(raw, store, when))
+            elif intent == "proposal":
+                if _has(raw, ("알림", "조용", "방해", "시끄")):
+                    proposal = _snooze_proposal(root, ctx, raw, when, persist=persist, dry_run=dry_run)
+                elif "브리핑" in raw:
+                    proposal = _briefing_proposal(root, ctx, raw, when, persist=persist, dry_run=dry_run)
+                else:
+                    proposal = _card_proposal(root, ctx, raw, when, persist=persist, dry_run=dry_run)
+                result.update(intent="proposal", matched=True, proposal=proposal,
+                              reply="바로 실행하지 않았어요. 아래 제안을 확인한 뒤 승인해 주세요.\n"
+                                    + render_proposal(proposal))
+            elif intent == "cards":
+                result.update(intent="cards", matched=True, reply=_cards_answer(raw, ctx))
+            elif intent == "shifts":
+                result.update(intent="shifts", matched=True, reply=_shifts_answer(raw, ctx))
+            elif intent == "signals":
+                result.update(intent="signals", matched=True, reply=_signals_answer(raw, ctx))
+            elif intent == "briefing":
+                result.update(intent="briefing", matched=True, reply=bot_commands.answer("브리핑", ctx)["reply"])
+            elif intent == "status":
+                result.update(intent="status", matched=True, reply=bot_commands.answer("상태", ctx)["reply"])
+            elif intent == "help":
+                result.update(intent="help", matched=True,
+                              reply="자비스입니다. 읽기 전용으로 답하고, 행동은 확인 제안으로만 만들어요.\n" + HELP_EXAMPLES)
+            elif intent == "followup":
+                prev = result.get("resolved_intent")
+                if prev == "cards":
+                    reply = bot_commands.answer("카드", ctx)["reply"]
+                elif prev == "shifts":
+                    reply = _shifts_answer(raw, ctx)
+                elif prev == "signals":
+                    reply = _signals_answer(raw, ctx)
+                elif prev == "memory_recall":
+                    reply = _memory_recall_answer(raw, store, when)
+                elif prev == "briefing":
+                    reply = bot_commands.answer("브리핑", ctx)["reply"]
+                else:
+                    reply = bot_commands.answer("상태", ctx)["reply"]
+                result.update(intent=f"followup:{prev}", matched=True, reply="(이어서) " + reply)
             else:
-                proposal = _card_proposal(root, ctx, raw, when, persist=persist)
-            result.update(intent="proposal", matched=True, proposal=proposal,
-                          reply="바로 실행하지 않았어요. 아래 제안을 확인한 뒤 승인해 주세요.\n" + render_proposal(proposal))
-        elif intent == "cards":
-            result.update(intent="cards", matched=True, reply=_cards_answer(raw, ctx))
-        elif intent == "shifts":
-            result.update(intent="shifts", matched=True, reply=_shifts_answer(raw, ctx))
-        elif intent == "signals":
-            result.update(intent="signals", matched=True, reply=_signals_answer(raw, ctx))
-        elif intent == "briefing":
-            result.update(intent="briefing", matched=True, reply=bot_commands.answer("브리핑", ctx)["reply"])
-        elif intent == "status":
-            result.update(intent="status", matched=True, reply=bot_commands.answer("상태", ctx)["reply"])
-        elif intent == "help":
-            result.update(intent="help", matched=True, reply="자비스입니다. 읽기 전용으로 답하고, 행동은 확인 제안으로만 만들어요.\n" + HELP_EXAMPLES)
-        elif intent == "followup":
-            prev = result.get("resolved_intent")
-            if prev == "cards":
-                reply = bot_commands.answer("카드", ctx)["reply"]
-            elif prev == "shifts":
-                reply = _shifts_answer(raw, ctx)
-            elif prev == "signals":
-                reply = _signals_answer(raw, ctx)
-            elif prev == "memory_recall":
-                reply = _memory_recall_answer(raw, store, when)
-            elif prev == "briefing":
-                reply = bot_commands.answer("브리핑", ctx)["reply"]
-            else:
-                reply = bot_commands.answer("상태", ctx)["reply"]
-            result.update(intent=f"followup:{prev}", matched=True, reply="(이어서) " + reply)
-        else:
-            if _IMPERATIVE_RE.search(raw) and not raw.endswith("?"):
-                result.update(intent="blocked", matched=True,
-                              reply=("외부로 나가는 일(전송·게시·결제·예약)은 제가 앞서 실행하지 않아요. "
-                                     "무엇을 할지 확인 제안으로 정리해 드릴게요 — 브리핑 미리보기, 카드 실적 갱신, "
-                                     "알림 일시중지 중 하나면 그대로 말해 주세요."))
-            else:
-                result["reply"] = "잘 알아듣지 못했어요.\n" + HELP_EXAMPLES
-    except (ValueError, KeyError, TypeError, signals.SignalError, memory_store.MemoryStoreError) as exc:
-        result.update(ok=False, intent=intent, matched=True,
-                      reply=f"처리 중 데이터 문제가 있어요 ({type(exc).__name__}) — 스냅샷·기억 저장소를 확인해 주세요.",
-                      warnings=[f"{intent}: {type(exc).__name__}"])
+                if _IMPERATIVE_RE.search(raw) and not raw.endswith("?"):
+                    result.update(intent="blocked", matched=True,
+                                  reply=("외부로 나가는 일(전송·게시·결제·예약)은 제가 앞서 실행하지 않아요. "
+                                         "무엇을 할지 확인 제안으로 정리해 드릴게요 — 브리핑 미리보기, 카드 실적 갱신, "
+                                         "알림 일시중지 메모 저장 중 하나면 그대로 말해 주세요."))
+                else:
+                    result["reply"] = "잘 알아듣지 못했어요.\n" + HELP_EXAMPLES
+        except (ValueError, KeyError, TypeError, signals.SignalError, memory_store.MemoryStoreError) as exc:
+            result.update(ok=False, intent=intent, matched=True,
+                          reply=f"처리 중 데이터 문제가 있어요 ({type(exc).__name__}) — 스냅샷·기억 저장소를 확인해 주세요.",
+                          warnings=[f"{intent}: {type(exc).__name__}"])
 
-    primary = result["intent"].split(":")[0]
-    if session is not None and persist and primary not in ("unknown", "help", "blocked"):
-        topic = result.get("resolved_intent") if intent == "followup" else primary
-        if topic in ("cards", "shifts", "signals", "memory_recall", "briefing", "status", "proposal", "remember"):
-            session["last_intent"] = topic
-        session["turns"] = list(session.get("turns") or []) + [
-            {"at": _iso(when), "text": raw[:200], "intent": result["intent"]}]
-        save_session(root, session_id, session, now=when)
+        primary = result["intent"].split(":")[0]
+        if session is not None and allow_write and primary not in ("unknown", "help", "blocked"):
+            topic = result.get("resolved_intent") if intent == "followup" else primary
+            if topic in TOPICS:
+                session["last_intent"] = topic
+            turn = {"at": _iso(when), "intent": result["intent"]}
+            if sensitive or (intent == "remember" and not result.get("ok", True)):
+                turn["text"] = None
+                turn["redacted"] = True
+            else:
+                turn["text"] = raw[:200]
+            session["turns"] = list(session.get("turns") or []) + [turn]
+            save_session(root, session_id, session, now=when)
+            result["wrote"] = True
+        elif allow_write and result.get("proposal") and (result["intent"] == "proposal"):
+            result["wrote"] = True
+    except RouterStateError as exc:
+        result.update(ok=False, reply=f"상태 파일 오류 — {exc}", warnings=["state: RouterStateError"])
+    finally:
+        if session_lock is not None:
+            session_lock.release()
     return result
 
 
 def route_fallback(text: str, ctx: dict) -> dict | None:
-    """bot_commands.answer() 의 알 수 없는 문장을 자연어 라우터로 한 번 넘긴다(쓰기 0 · 제안 저장 0)."""
+    """bot_commands.answer() 의 알 수 없는 문장을 자연어 라우터로 한 번 넘긴다(쓰기 0 · 읽기 전용)."""
     raw = _clean(text)
     if not raw or "<@" in raw:
         return None
@@ -539,8 +740,9 @@ def cli(args, *, root: Path | str | None = None, env: dict | None = None) -> int
         print("--chat-session 은 영문·숫자·_- 1~40자만 허용합니다")
         return 2
     try:
-        res = chat(args.chat, root=root, env=env, now=now, session_id=session_id)
-    except ValueError as exc:
+        res = chat(args.chat, root=root, env=env, now=now, session_id=session_id,
+                   dry_run=bool(getattr(args, "dry_run", False)))
+    except (ValueError, RouterStateError) as exc:
         print(str(exc))
         return 2
     if getattr(args, "chat_json", False):

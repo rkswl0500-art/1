@@ -119,6 +119,23 @@ def check_source(source: str, env: dict | None = None) -> dict:
     return validate_note(text, env)
 
 
+def sensitive_kinds(text: str, env: dict | None = None) -> list[str]:
+    """정규화한 원문에서 개인정보·비밀값 **종류만** 돌려준다(길이 제한 없음 · 값 미반환).
+
+    v28 — 세션·제안 저장 전 원문 검사에도 같은 정책을 쓴다(절단 전 전체 입력 검사).
+    """
+    norm = re.sub(r"\s+", " ", str(text or "").strip())
+    kinds: list[str] = []
+    denylist = pii_guard.load_denylist(env)
+    for finding in pii_guard.scan_text(norm, denylist=denylist, source="memory"):
+        if finding["kind"] not in kinds:
+            kinds.append(finding["kind"])
+    for kind, pattern in SECRET_PATTERNS:
+        if pattern.search(norm) and kind not in kinds:
+            kinds.append(kind)
+    return kinds
+
+
 def validate_note(note: str, env: dict | None = None) -> dict:
     """메모 검증 — (ok, reason, kinds). 정규화한 원문에 대해 검사하고 값은 돌려주지 않는다."""
     text = re.sub(r"\s+", " ", str(note or "").strip())
@@ -126,14 +143,7 @@ def validate_note(note: str, env: dict | None = None) -> dict:
         return {"ok": False, "reason": "빈 메모는 저장할 수 없습니다", "kinds": []}
     if len(text) > MAX_NOTE_CHARS:
         return {"ok": False, "reason": f"메모가 너무 깁니다(최대 {MAX_NOTE_CHARS}자)", "kinds": []}
-    kinds: list[str] = []
-    denylist = pii_guard.load_denylist(env)
-    for finding in pii_guard.scan_text(text, denylist=denylist, source="memory"):
-        if finding["kind"] not in kinds:
-            kinds.append(finding["kind"])
-    for kind, pattern in SECRET_PATTERNS:
-        if pattern.search(text) and kind not in kinds:
-            kinds.append(kind)
+    kinds = sensitive_kinds(text, env)
     if kinds:
         return {"ok": False, "reason": "개인정보·비밀값 모양이 있어 저장하지 않았습니다", "kinds": kinds}
     return {"ok": True, "reason": "", "kinds": []}

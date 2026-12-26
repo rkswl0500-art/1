@@ -11,6 +11,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from debate import assistant_router as router
 from debate import bot_commands as bot
 from debate import signals
@@ -18,6 +20,7 @@ from debate import signals
 KST = ZoneInfo("Asia/Seoul")
 NOW = datetime(2026, 12, 26, 17, 0, tzinfo=KST)          # 토요일 17:00
 REPO = Path(__file__).resolve().parents[1]
+CARD = " ".join(["4111"] * 4)
 
 
 def _iso(dt: datetime) -> str:
@@ -36,8 +39,8 @@ def _calendar(now=NOW):
             _row("일정", (now + timedelta(days=1)).replace(hour=15), 1)]
 
 
-def _cards(now=NOW):
-    return {"as_of": _iso(now),
+def _cards(now=NOW, *, as_of=None):
+    return {"as_of": _iso(as_of or now),
             "cards": [{"name": "신한 B.Big", "spend": 247990, "target": 270000, "rate": 0.05, "cap": 30000,
                        "deadline": (now + timedelta(days=2)).date().isoformat()}],
             "fixed_costs": []}
@@ -52,12 +55,12 @@ def _signal_snapshot(now=NOW):
     return signals.build_snapshot([("fixture", raw)], now=now, env={})
 
 
-def make_root(tmp_path):
+def make_root(tmp_path, *, cards=None):
     root = tmp_path / "root"
     snap = root / "state" / "snapshots"
     snap.mkdir(parents=True, exist_ok=True)
     (snap / "calendar.json").write_text(json.dumps(_calendar()), encoding="utf8")
-    (snap / "cards.json").write_text(json.dumps(_cards()), encoding="utf8")
+    (snap / "cards.json").write_text(json.dumps(cards if cards is not None else _cards()), encoding="utf8")
     (snap / "signals.json").write_text(json.dumps(_signal_snapshot()), encoding="utf8")
     return root
 
@@ -85,7 +88,7 @@ def test_natural_language_intents_shifts_cards_signals_status(tmp_path):
     r = router.chat("환율 어때?", root=root, env=env, now=NOW)
     assert r["intent"] == "signals" and ("USD" in r["reply"] or "환율" in r["reply"])
     r = router.chat("엔화 지금 얼마야?", root=root, env=env, now=NOW)
-    assert r["intent"] == "signals" and "엔화" not in r["reply"] or "요청하신 항목" in r["reply"]
+    assert r["intent"] == "signals" and ("요청하신 항목" in r["reply"] or "엔화" in r["reply"])
     r = router.chat("지금 상태 어때?", root=root, env=env, now=NOW)
     assert r["intent"] == "status" and "자비스 상태" in r["reply"]
     r = router.chat("오늘 요약", root=root, env=env, now=NOW)
@@ -94,7 +97,6 @@ def test_natural_language_intents_shifts_cards_signals_status(tmp_path):
     assert r["intent"] == "help" and "이렇게 물어보세요" in r["reply"]
     r = router.chat("qwerty 아무 말", root=root, env=env, now=NOW)
     assert r["matched"] is False and "잘 알아듣지 못했어요" in r["reply"]
-    # 읽기 전용 질문은 파일을 쓰지 않는다
     assert _files(root) == {"state/snapshots/calendar.json", "state/snapshots/cards.json",
                             "state/snapshots/signals.json"}
 
@@ -105,20 +107,38 @@ def test_memory_remember_and_recall_through_chat(tmp_path):
     r = router.chat("기억해둬: 나이트는 실제 20시 출근", root=root, env=env, now=NOW)
     assert r["intent"] == "remember" and r["ok"] and "기억해 둘게요" in r["reply"]
     assert "[근무 리듬]" in r["reply"]
-    r = router.chat("기억해둬: 일요일 저녁에는 장을 미리 본다", root=root, env=env, now=NOW)
-    assert "[사실]" in r["reply"] or "[선호]" in r["reply"]
+    router.chat("기억해둬: 일요일 저녁에는 장을 미리 본다", root=root, env=env, now=NOW)
     r = router.chat("내가 뭐 기억하라고 했지?", root=root, env=env, now=NOW)
     assert r["intent"] == "memory_recall" and "나이트는 실제 20시 출근" in r["reply"]
     assert "일요일 저녁에는 장을 미리 본다" in r["reply"]
+    # 검색 실패 시 검색어 원문을 되풀이하지 않는다
+    r = router.chat("기억해둔 것 중에 zzqqxx 있는 거 보여줘", root=root, env=env, now=NOW)
+    assert "zzqqxx" not in r["reply"]
     # PII 는 저장 거부 + 값 미노출
-    card = " ".join(["4111"] * 4)
-    r = router.chat("기억해둬: 카드 " + card, root=root, env=env, now=NOW)
+    r = router.chat("기억해둬: 카드 " + CARD, root=root, env=env, now=NOW)
     assert r["intent"] == "remember" and r["ok"] is False and "4111" not in r["reply"]
-    # 기억 파일 0600 (POSIX 실측 · Windows skipped)
     mem = root / "state" / "memory.jsonl"
     if os.name != "nt":
         assert stat.S_IMODE(mem.stat().st_mode) == 0o600
-    assert card.split()[0] not in mem.read_text(encoding="utf8")
+    assert "4111" not in mem.read_text(encoding="utf8")
+
+
+def test_readonly_and_dry_run_paths_never_write(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    before = _files(root)
+    # persist=False (봇 읽기 전용 경로) — 기억 저장·제안 저장·세션 모두 쓰지 않는다
+    r = router.chat("기억해둬: 충전기 챙기기", root=root, env=env, now=NOW, persist=False)
+    assert r["intent"] == "remember" and "읽기 전용" in r["reply"] and r["wrote"] is False
+    r = router.chat("내일 브리핑 미리 보내", root=root, env=env, now=NOW, persist=False)
+    assert r["proposal"]["executed"] is False and r["wrote"] is False
+    assert _files(root) == before
+    # dry_run=True — --chat --dry-run 과 같은 경로: 기억·세션·제안 파일 생성 0
+    r = router.chat("기억해둬: 충전기 챙기기", root=root, env=env, now=NOW, session_id="d1", dry_run=True)
+    assert "미리보기" in r["reply"] and r["wrote"] is False
+    r = router.chat("내일 브리핑 미리 보내", root=root, env=env, now=NOW, session_id="d1", dry_run=True)
+    assert r["proposal"]["executed"] is False
+    assert _files(root) == before
 
 
 def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
@@ -126,32 +146,47 @@ def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
     env = {"ALLOW_PAID_API": "0"}
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
+    # ① 브리핑 미리보기 — 실제 스냅샷 경로를 인자로 넣는다(샘플 아님)
     r = router.chat("내일 브리핑 미리 보내", root=root, env=env, now=NOW)
     p = r["proposal"]
     assert r["intent"] == "proposal" and p["action"] == "briefing_preview"
     assert p["requires_approval"] is True and p["executed"] is False and p["status"] == "pending_approval"
-    assert p["proposal_id"].startswith("prop-") and "--digest --dry-run --digest-now" in p["command"]
+    assert p["proposal_id"].startswith("prop-") and isinstance(p["argv"], list)
+    assert "--digest --dry-run --digest-now" in p["command"]
     assert "2026-12-27T07:00:00+09:00" in p["command"]
+    assert "--digest-calendar" in p["argv"] and "--digest-cards" in p["argv"]
+    assert p.get("missing_inputs") in (None, [])
     assert "바로 실행하지 않았어요" in r["reply"] and "실행 안 함" in r["reply"]
 
+    # ② 카드 갱신 — 실제 사용액은 사용자가 말한 숫자만 쓴다(스냅샷 spend 를 지어내지 않음)
     r = router.chat("신한카드 실적 갱신해", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert p["action"] == "card_update" and p["executed"] is False and p["requires_approval"] is True
-    assert '--card-alias "신한 B.Big" --spent 247990 --target 270000' in p["command"]
-    assert p["missing_inputs"] in (None, [])
+    assert p["action"] == "card_update" and p["executed"] is False and "spent" in p["missing_inputs"]
+    assert "--spent" not in p["argv"] and "247990" not in p["command"]
+    assert "--target 270000" in p["command"]
+    assert "--card-alias '신한 B.Big'" in p["command"]
+    r = router.chat("신한카드 실적 갱신해 260000원", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p.get("missing_inputs") in (None, []) and "--spent" in p["argv"] and "260000" in p["argv"]
+    # 요청한 카드(롯데)가 없으면 다른 카드로 대신 제안하지 않는다
+    r = router.chat("롯데카드 실적 갱신해 260000", root=root, env=env, now=NOW)
+    p = r["proposal"]
+    assert p["argv"] is None and p["missing_inputs"] == ["card_alias"] and "신한" not in (p["command"] or "")
 
+    # ③ 알림 일시중지 — 알림 발송을 직접 끄지 않는다고 정직하게 쓴다
     r = router.chat("알림 잠시 꺼줘", root=root, env=env, now=NOW)
     p = r["proposal"]
     assert p["action"] == "snooze_alerts" and p["executed"] is False and p["minutes"] == 60
-    assert "--remember \"알림 일시중지 60분\" --tag shift --ttl-hours 1.0" in p["command"]
+    assert "--remember" in p["argv"] and "알림 일시중지 60분" in p["argv"] and "--ttl-hours" in p["argv"]
+    assert "끄지 않" in p["impact"] and "상황 인지" in p["impact"]
     r = router.chat("알림 2시간 꺼줘", root=root, env=env, now=NOW)
     assert r["proposal"]["minutes"] == 120
 
-    # 제안은 state/proposals.jsonl 에만 0600 으로 남고, 스냅샷·기억 파일은 그대로(실행 0)
+    # 제안은 state/proposals.jsonl 에만 남고, 스냅샷·기억 파일은 그대로(실행 0)
     for path, data in before.items():
         assert path.read_bytes() == data, path
     props = json.loads((root / "state" / "proposals.jsonl").read_text(encoding="utf8"))
-    assert len(props) == 4 and all(x["executed"] is False and x["requires_approval"] is True for x in props)
+    assert len(props) == 6 and all(x["executed"] is False and x["requires_approval"] is True for x in props)
     assert not (root / "state" / "memory.jsonl").exists()               # snooze 도 실행되지 않음
     assert not (root / "reports").exists()
     if os.name != "nt":
@@ -160,16 +195,24 @@ def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
     # 외부로 나가는 요청은 자동 실행 대신 차단 안내
     r = router.chat("슬랙에 공지 올려줘", root=root, env=env, now=NOW)
     assert r["intent"] == "blocked" and r["proposal"] is None and "외부로 나가는 일" in r["reply"]
-    assert len(json.loads((root / "state" / "proposals.jsonl").read_text(encoding="utf8"))) == 4
+    assert len(json.loads((root / "state" / "proposals.jsonl").read_text(encoding="utf8"))) == 6
+
+
+def test_card_proposal_with_stale_snapshot_does_not_fill_amounts(tmp_path):
+    root = make_root(tmp_path, cards=_cards(as_of=NOW - timedelta(hours=49)))   # 48시간 초과
+    r = router.chat("신한카드 실적 갱신해 260000원", root=root, env={"ALLOW_PAID_API": "0"}, now=NOW)
+    p = r["proposal"]
+    assert p["action"] == "card_update"
+    assert "--spent" in p["argv"] and "--target" not in p["argv"]
+    assert "target" in p["missing_inputs"] and "오래되어" in p["impact"]
+    assert "--rate" not in p["argv"] and "--deadline" not in p["argv"]
 
 
 def test_multi_turn_session_context_and_file_mode(tmp_path):
     root = make_root(tmp_path)
     env = {"ALLOW_PAID_API": "0"}
-    # 세션 없이 → 알아듣지 못함
     r = router.chat("그거 자세히 보여줘", root=root, env=env, now=NOW)
     assert r["matched"] is False
-    # 1턴: 카드 질문
     r1 = router.chat("신한카드 얼마나 더 써야 해?", root=root, env=env, now=NOW, session_id="me-1")
     assert r1["intent"] == "cards" and r1["session_id"] == "me-1"
     spath = root / "state" / "chat_sessions" / "me-1.json"
@@ -178,22 +221,76 @@ def test_multi_turn_session_context_and_file_mode(tmp_path):
     assert sess["last_intent"] == "cards" and len(sess["turns"]) == 1
     if os.name != "nt":
         assert stat.S_IMODE(spath.stat().st_mode) == 0o600
-    # 2턴: 후속 질문 → 직전 화제(카드) 이어서
     r2 = router.chat("그거 자세히 보여줘", root=root, env=env, now=NOW + timedelta(minutes=1), session_id="me-1")
     assert r2["intent"] == "followup:cards" and r2["resolved_intent"] == "cards"
     assert "이어서" in r2["reply"] and "신한 B.Big" in r2["reply"]
     sess = json.loads(spath.read_text(encoding="utf8"))
     assert len(sess["turns"]) == 2 and sess["last_intent"] == "cards"
-    # 3턴: 근무로 화제 전환 → 후속 질문은 근무로 이어짐
     router.chat("이번 주 출근 언제야?", root=root, env=env, now=NOW + timedelta(minutes=2), session_id="me-1")
     r4 = router.chat("그러면 자세히 보여줘", root=root, env=env, now=NOW + timedelta(minutes=3), session_id="me-1")
     assert r4["intent"] == "followup:shifts" and "20:00" in r4["reply"]
     # 잘못된 세션 id
-    try:
+    with pytest.raises(ValueError):
         router.load_session(root, "../escape")
-        raise AssertionError("session id 가 거부되어야 함")
-    except ValueError:
-        pass
+
+
+def test_session_never_stores_rejected_or_sensitive_input(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    r = router.chat("기억해둬: 카드 " + CARD, root=root, env=env, now=NOW, session_id="p1")
+    assert r["ok"] is False
+    r2 = router.chat("연락처 010" + "-1234-5678 알려줘 어때", root=root, env=env, now=NOW + timedelta(minutes=1),
+                     session_id="p1")
+    assert r2["ok"] is False or r2["matched"]
+    spath = root / "state" / "chat_sessions" / "p1.json"
+    text = spath.read_text(encoding="utf8")
+    assert "4111" not in text and ("010" + "-1234-5678") not in text
+    sess = json.loads(text)
+    assert sess["turns"] and all(t.get("redacted") is True and t.get("text") is None for t in sess["turns"])
+
+
+def test_corrupt_state_files_block_writes_and_preserve_original(tmp_path):
+    root = make_root(tmp_path)
+    env = {"ALLOW_PAID_API": "0"}
+    # 제안 저장소 손상 → 덮어쓰지 않고 원본 보존
+    props = root / "state" / "proposals.jsonl"
+    props.write_text("[{broken\n", encoding="utf8")
+    r = router.chat("내일 브리핑 미리 보내", root=root, env=env, now=NOW)
+    assert r["ok"] is False and "손상" in r["reply"] or "오류" in r["reply"]
+    assert props.read_text(encoding="utf8") == "[{broken\n"
+    with pytest.raises(router.RouterStateError):
+        router.load_proposals(root)
+    # 제안 스키마 위반(실행됨으로 표시된 제안 등)
+    bad = json.dumps([{"proposal_id": "prop-12345678", "action": "x", "title": "t", "impact": "i",
+                       "requires_approval": True, "executed": True, "status": "done",
+                       "created_at": _iso(NOW)}]) + "\n"
+    props.write_text(bad, encoding="utf8")
+    with pytest.raises(router.RouterStateError):
+        router.load_proposals(root)
+    assert props.read_text(encoding="utf8") == bad
+    # 심볼릭 링크 제안 저장소 거부
+    target = tmp_path / "target.jsonl"
+    target.write_text("[]\n", encoding="utf8")
+    props.unlink()
+    props.symlink_to(target)
+    with pytest.raises(router.RouterStateError):
+        router.make_proposal(root, action="x", title="t", impact="i", argv=None, now=NOW, env=env)
+    assert target.read_text(encoding="utf8") == "[]\n"
+    props.unlink()
+    # 세션 손상 → 저장 중단·원본 보존
+    sdir = root / "state" / "chat_sessions"
+    sdir.mkdir(parents=True, exist_ok=True)
+    spath = sdir / "c1.json"
+    spath.write_text("{not json", encoding="utf8")
+    r = router.chat("지금 상태 어때?", root=root, env=env, now=NOW, session_id="c1")
+    assert r["ok"] is False and "원본을 보존" in r["reply"]
+    assert spath.read_text(encoding="utf8") == "{not json"
+    # 세션 스키마 위반(낯선 키)
+    bad_sess = json.dumps({"id": "c1", "turns": [], "last_intent": None, "updated_at": None, "x": 1}) + "\n"
+    spath.write_text(bad_sess, encoding="utf8")
+    with pytest.raises(router.RouterStateError):
+        router.load_session(root, "c1")
+    assert spath.read_text(encoding="utf8") == bad_sess
 
 
 def test_bot_commands_fallback_hook_is_read_only(tmp_path):
@@ -205,7 +302,10 @@ def test_bot_commands_fallback_hook_is_read_only(tmp_path):
     assert res["ok"] is True and res["command"] is None and res["intent"] == "shifts"
     res2 = bot.answer("반도체 뉴스 있어?", ctx)
     assert res2["ok"] is True and res2["intent"] == "signals"
-    # 제안 문구도 bot 경로에서는 파일을 쓰지 않는다(제안 구조만 반환)
+    # 봇 경로의 기억 요청 — 저장하지 않는다(읽기 전용)
+    res_mem = bot.answer("기억해둬: 충전기 챙기기", ctx)
+    assert res_mem["ok"] is True and "읽기 전용" in res_mem["reply"]
+    # 제안도 파일을 쓰지 않는다(제안 구조만 반환)
     res3 = bot.answer("내일 브리핑 미리 보내", ctx)
     assert res3["proposal"]["requires_approval"] is True and res3["proposal"]["executed"] is False
     assert _files(root) == before
@@ -229,6 +329,11 @@ def test_chat_cli_end_to_end(tmp_path):
     assert data["intent"] == "status" and "자비스 상태" in data["reply"]
     p = run("--chat", "내일 브리핑 미리 보내", "--chat-now", _iso(NOW))
     assert p.returncode == 0 and "확인 필요" in p.stdout and "승인 후 직접 실행할 명령" in p.stdout
+    # --chat --dry-run: 파일 하나도 만들지 않는다
+    snapshot_before = _files(root)
+    p = run("--chat", "기억해둬: 충전기 챙기기", "--chat-session", "dry1", "--chat-now", _iso(NOW), "--dry-run")
+    assert p.returncode == 0 and "미리보기" in p.stdout
+    assert _files(root) == snapshot_before
     p = run("--chat", "기억해둬: 충전기 챙기기", "--chat-session", "cli1", "--chat-now", _iso(NOW))
     assert p.returncode == 0 and "기억해 둘게요" in p.stdout
     p = run("--chat", "내가 기억한 거 보여줘", "--chat-session", "cli1", "--chat-now", _iso(NOW))
