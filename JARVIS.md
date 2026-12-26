@@ -425,7 +425,15 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
   ③ **최신성·투명성**: 카드 최신성 검사(`_cards_freshness`)를 `카드`·`브리핑`·`주간` 이 공통으로 적용(오래됨·미래·as_of 없음 → 금액 빼고 경고). 조회 범위(coverage)가 없는 7일 합계는 `부분 합계(조회 범위 미확인)`. `ALLOW_PAID_API=1` 이면 상태·브리핑·주간 응답에 경고.
   ④ **개인정보 검사 순서**: 원문 검사 → HTML 이스케이프·멘션 무력화 → 이스케이프 후 기준 2800자 절단 → 최종 검사 (`_sanitize_and_clip`). `&` 3000자가 이스케이프로 14,000자가 되지 않는다.
   ⑤ **아카이브 거짓 '완전' 차단**: 최신 manifest 는 `archive.verify_archive()` 로 재검증 — `complete` 는 `is True` + 검증 통과일 때만 '완전', 변조(`"false"` 문자열 등)는 `미검증`/`불완전`.
-  `tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
+  `tests/test_jarvis_v21.py` 54건(기존 44 + 보강 10).
+
+- **v21 리뷰 보강 2 (아스트라 경계 조건 3건)** —
+  ① **명령 판별·쿨다운**: 명시적 명령 판별을 `_gate()`(쿨다운·중복 기록) **전에** 수행 — 일반 대화는 쿨다운을 소모하지 않는다. `normalize_command` 는 꼬리말 허용 목록(`_TAIL_RE`)을 지켜 `카드 분실했어` 같은 문장은 명령이 아니고, 맨 앞 멘션 **하나만**(app_mention) 벗긴 뒤 다른 멘션이 남으면 명령이 아니다(`message` 이벤트는 멘션이 있으면 명령 아님). 중복(`event_id`·`team:channel:ts`)은 명령 판정 전에 거른다.
+  ② **아카이브 루트 무결성**: `archive.verify_archive(ARCHIVE_DIR)` 로 루트(`index.json`·모든 run 대조)까지 검증 — `index.json` 이 손상되면 manifest 가 멀쩡해도 `미검증/불완전`(완전은 루트 검증 `ok`+`complete is True`+manifest `is True` 일 때만).
+  ③ **캘린더 완전성**: coverage 없는 빈 스냅샷은 `스냅샷 내 근무 없음 — 전체 조회 범위 미확인` (단정적 '예정된 근무 없음' 금지).
+  `tests/test_jarvis_v21.py` 54건.
+
+tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 
 ## v22 — 지능형 투자·생활 브리핑 연계 + 통합 E2E 리플레이
 
