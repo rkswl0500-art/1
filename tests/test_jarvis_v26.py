@@ -15,22 +15,44 @@ REPO = Path(__file__).resolve().parents[1]
 
 def test_replay_v26_passes_offline_with_zero_external_and_paid_calls(tmp_path):
     report = replay_v26.run_replay_v26(tmp_path / "r26")
-    assert report["result"]["ok"] is True
-    assert report["result"]["total"] >= 30
-    assert report["result"]["passed"] == report["result"]["total"]
+    res = report["result"]
+    assert res["ok"] is True
+    assert res["total"] >= 30
+    assert res["passed"] + res["skipped"] == res["total"] and res["failed"] == 0
+    # POSIX 는 0600 실측 3건 포함 전부 통과, Windows 는 그 3건을 skipped 로 (거짓 PASS 없음)
+    assert res["skipped"] == (3 if os.name == "nt" else 0)
+    names = "\n".join(a["name"] for a in report["assertions"])
+    if os.name != "nt":
+        assert res["passed"] == res["total"] and "POSIX 0600 실측" in names
+        assert report["permissions"]["posix_0600_checked"] is True
     assert report["network"]["real_external_calls_blocked"] == 0
     assert report["network"]["httpx_calls_blocked"] == 0
     ext = report["external"]
     assert ext["paid_api_calls"] == 0 and ext["paid_usage_files"] == 0          # 실측: 사용 로그 0
     assert ext["slack_posts"] == 0 and ext["slack_read_calls"] > 0               # 실측: 읽기만, 게시 0
     assert ext["not_exercised"] == ["sheet_writes", "cloud_deploys"]             # 경로 미실행을 0 으로 지어내지 않음
-    names = "\n".join(a["name"] for a in report["assertions"])
     for needle in ("다중 출처 환율", "타임아웃", "429", "회로 열림", "archive-all", "resume", "무료 플랜 게이트",
                    "update-card", "환경 점검", "--write-env-template", "기본 OFF"):
         assert needle in names, needle
     md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
     js = json.loads(Path(report["files"]["json"]).read_text(encoding="utf8"))
     assert "v26 리플레이 보고서" in md and "✓ 통과" in md and js["version"] == "26"
+
+
+def test_replay_v26_windows_branch_marks_acl_manual_check_and_never_false_passes(tmp_path, monkeypatch):
+    monkeypatch.setattr(replay_v26, "_is_windows", lambda: True)
+    report = replay_v26.run_replay_v26(tmp_path / "r26-win")
+    res = report["result"]
+    assert res["ok"] is True and res["failed"] == 0 and res["skipped"] == 3
+    assert res["passed"] == res["total"] - 3
+    skipped = [a for a in report["assertions"] if a.get("skipped")]
+    assert len(skipped) == 3 and all("ACL 별도 확인 필요" in a["name"] for a in skipped)
+    assert all(a["ok"] is False for a in skipped)                              # 확인 필요는 PASS 로 세지 않는다
+    assert not any("POSIX 0600 실측" in a["name"] for a in report["assertions"])
+    assert report["permissions"]["posix_0600_checked"] is False
+    md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
+    assert "✓ 통과(확인 필요 3건)" in md and "[⚠ 확인 필요]" in md and "ACL 별도 확인 필요" in md
+    assert f"{res['total']}/{res['total']} 단언" not in md
 
 
 def test_replay_v26_cli_exit_zero_and_report_saved(tmp_path):
@@ -64,6 +86,19 @@ def test_tonight_start_checklist_is_one_page_and_covers_all_steps():
     assert "xoxb-" in text and "xoxb-A" not in text
     assert "010-" not in text
     assert "Get-Content" not in text and "Set-Content" not in text
+    # v26 리뷰 2: DIGEST_BRIEFING=0 이어도 데몬의 기존 게시·원장 동기화가 일어난다는 점을 분명히 적는다
+    assert "DIGEST_BRIEFING=0` 이어도" in text and "원장(시트) 동기화" in text
+    assert "DIGEST_BRIEFING=1` 만이" not in text
+
+
+def test_jarvis_doc_v26_section_matches_tonight_start_facts():
+    doc = (REPO / "JARVIS.md").read_text(encoding="utf8")
+    section = doc.split("## v26 —", 1)[1].split("### v26 리뷰", 1)[0]        # 본문 설명(리뷰 이력·수정 전 인용 제외)
+    assert ".env` 8개 키" not in section                         # 수정 전 설명이 남지 않았는지
+    assert "모든 단계가 오프라인" not in section
+    assert "실제 게시는 ⑤ 뿐" not in section
+    assert "10개 키" in section and "DIGEST_BRIEFING=0" in section
+    assert "38단언" in section and "Windows" in section and "skipped" in section
 
 
 def test_first_run_ps1_points_to_replay_v26_and_keeps_encoding():

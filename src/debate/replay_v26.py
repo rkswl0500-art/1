@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import secrets
 import stat
 from datetime import datetime, timedelta
@@ -40,6 +41,28 @@ def _iso(when: datetime) -> str:
 def _report_check(rp: list[dict], name: str, ok: bool, detail="") -> bool:
     rp.append({"ok": bool(ok), "name": name, "detail": str(detail)[:300]})
     return bool(ok)
+
+
+def _is_windows() -> bool:
+    """Windows 판정 — 테스트에서 monkeypatch 로 두 갈래(POSIX · Windows)를 모두 검증한다."""
+    return os.name == "nt"
+
+
+def _report_permission(rp: list[dict], base: str, path: Path) -> dict:
+    """파일 권한(0600) 단언 — POSIX 는 실측, Windows 는 '확인 필요(skipped)'로 남긴다(거짓 PASS 금지).
+
+    Windows 의 chmod() 는 NTFS ACL 을 POSIX 권한 방식으로 설정하지 못하므로 S_IMODE 가 0o600 으로 보이지 않는다.
+    그래서 Windows 에서는 0600 을 pass 로 세지 않고 skipped 로 기록해 "NTFS ACL 별도 확인 필요"를 드러낸다.
+    """
+    if _is_windows():
+        rp.append({"ok": False, "skipped": True,
+                   "name": f"{base} — Windows: POSIX 0600 자동 검사 불가 · NTFS ACL 별도 확인 필요",
+                   "detail": "Windows chmod() 는 NTFS ACL 을 POSIX 0600 처럼 설정하지 못합니다 — 파일 속성 → 보안에서 ACL 을 직접 확인하세요"})
+        return {"checked": False, "ok": None, "mode": None}
+    mode = stat.S_IMODE(path.stat().st_mode)
+    ok = mode == 0o600
+    rp.append({"ok": ok, "name": f"{base} — POSIX 0600 실측(stat.S_IMODE={oct(mode)})", "detail": f"mode={oct(mode)}"})
+    return {"checked": True, "ok": ok, "mode": oct(mode)}
 
 
 def _fx_item(value, observed: datetime, *, source: str, url: str = FX_A, pair: str = "USD/KRW") -> dict:
@@ -351,12 +374,12 @@ def _replay_card(rp: list[dict], work: Path) -> dict:
     result = onboarding.update_card(out, alias="신한 B.Big", spent="247990", target="270000", rate="0.05",
                                     cap="30000", deadline="2026-12-31", now=NOW)
     saved = json.loads((out / "cards.json").read_text(encoding="utf8"))
-    cards_mode = stat.S_IMODE((out / "cards.json").stat().st_mode)
-    _report_check(rp, "별칭 카드 갱신(파일 0600 실측 · as_of=now · 바로 validate_snapshots 통과 · 남은 실적 22,010원)",
+    _report_check(rp, "별칭 카드 갱신(as_of=now · 바로 validate_snapshots 통과 · 남은 실적 22,010원)",
                   result["ok"] is True and result["observed_at"] == NOW.isoformat() and saved["as_of"] == NOW.isoformat()
                   and result["remaining_to_target"] == 22010 and result["progress_pct"] == 91.8
-                  and result["verification"]["ok"] is True and cards_mode == 0o600,
-                  f"remaining={result['remaining_to_target']} mode={oct(cards_mode)} verification={result['verification'].get('ok')}")
+                  and result["verification"]["ok"] is True,
+                  f"remaining={result['remaining_to_target']} verification={result['verification'].get('ok')}")
+    _report_permission(rp, "카드 스냅샷(cards.json) 저장 권한", out / "cards.json")
     digest = daily_digest.build_digest(NOW, cards_snapshot=saved)
     card_sec = next(s for s in digest["sections"] if s["id"] == "cards")
     weekly = weekly_brief.build_weekly(NOW, cards_snapshot=saved)
@@ -369,11 +392,11 @@ def _replay_card(rp: list[dict], work: Path) -> dict:
                                       paused=False)
     budget_sec = next(s for s in daily_digest.build_digest(NOW, cards_snapshot=saved, budget=json.loads(
         (out / "budget.json").read_text(encoding="utf8")))["sections"] if s["id"] == "api")
-    budget_mode = stat.S_IMODE((out / "budget.json").stat().st_mode)
-    _report_check(rp, "--update-budget: 오늘 날짜·1,200/100,000 토큰 · 파일 0600 실측 · 검증 통과 · 브리핑 한도 줄 반영",
-                  budget["ok"] is True and budget["day"] == NOW.date().isoformat() and budget_mode == 0o600
+    _report_check(rp, "--update-budget: 오늘 날짜·1,200/100,000 토큰 · 검증 통과 · 브리핑 한도 줄 반영",
+                  budget["ok"] is True and budget["day"] == NOW.date().isoformat()
                   and any("1,200 / 100,000" in line for line in budget_sec["lines"]),
-                  [oct(budget_mode)] + budget_sec["lines"][:2])
+                  budget_sec["lines"][:2])
+    _report_permission(rp, "예산 스냅샷(budget.json) 저장 권한", out / "budget.json")
     return {"out": str(out)}
 
 
@@ -399,11 +422,11 @@ def _replay_env(rp: list[dict], work: Path) -> dict:
                   and "--write-env-template" in onboarding.render_env_check(missing))
     created = onboarding.write_env_template(env_path)
     text = env_path.read_text(encoding="utf8")
-    env_mode = stat.S_IMODE(env_path.stat().st_mode)
-    _report_check(rp, "--write-env-template: 파일 0600 실측 · BOM 없는 UTF-8 · 비밀값 빈칸 · 아카이브 스위치 0",
-                  created == env_path and env_mode == 0o600 and not env_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    _report_check(rp, "--write-env-template: BOM 없는 UTF-8 · 비밀값 빈칸 · 아카이브 스위치 0",
+                  created == env_path and not env_path.read_bytes().startswith(b"\xef\xbb\xbf")
                   and "SLACK_BOT_TOKEN=\n" in text and "ARCHIVE_ALL_ENABLED=0" in text
-                  and "ALLOW_PAID_API=0" in text, f"mode={oct(env_mode)}")
+                  and "ALLOW_PAID_API=0" in text)
+    _report_permission(rp, "환경 템플릿(.env) 저장 권한", env_path)
     overwrite_refused = False
     try:
         onboarding.write_env_template(env_path, force=True)
@@ -516,10 +539,18 @@ def run_replay_v26(out_dir: Path | str | None = None) -> dict:
         usage = _replay_switches_and_offline(rp, work, net, stub_calls)
         slack_read = int(archive_info.get("slack_read_calls") or 0)
         slack_write = int(archive_info.get("slack_write_calls") or 0)
-        passed = sum(1 for a in rp if a["ok"])
+        passed = sum(1 for a in rp if a["ok"] and not a.get("skipped"))
+        skipped = sum(1 for a in rp if a.get("skipped"))
+        failed = len(rp) - passed - skipped
+        windows = _is_windows()
         report = {
             "version": "26", "generated_at": NOW.isoformat(), "replay_at": datetime.now().isoformat(),
-            "result": {"ok": passed == len(rp), "passed": passed, "total": len(rp)},
+            "result": {"ok": failed == 0 and passed > 0, "passed": passed, "failed": failed, "skipped": skipped,
+                       "total": len(rp)},
+            "permissions": {"posix_0600_checked": not windows,
+                            "skipped": skipped,
+                            "note": ("Windows — chmod() 가 NTFS ACL 을 POSIX 0600 으로 설정하지 못해 자동 검사 생략 · NTFS ACL 별도 확인 필요"
+                                     if windows else "POSIX — stat.S_IMODE 로 0600 실측")},
             "network": {"real_external_calls_blocked": net["blocked"],
                         "httpx_calls_blocked": net["httpx_blocked"], "stub_http_calls": stub_calls},
             "external": {"paid_api_calls": usage["usage_hits"], "paid_usage_files": usage["usage_files"],
@@ -548,11 +579,16 @@ def run_replay_v26(out_dir: Path | str | None = None) -> dict:
 
 def render_markdown(report: dict) -> str:
     res = report["result"]
+    skipped = int(res.get("skipped") or 0)
     mark = "✓ 통과" if res["ok"] else "✗ 실패"
+    if res["ok"] and skipped:
+        mark = f"✓ 통과(확인 필요 {skipped}건)"
     lines = [
         "# jarvis-daemon v26 리플레이 보고서",
         "",
-        f"- 결과: **{mark}** — {res['passed']}/{res['total']} 단언",
+        f"- 결과: **{mark}** — {res['passed']}/{res['total']} 단언"
+        + (f" · 확인 필요 {skipped}건(Windows ACL 별도 확인 필요 — 자동 PASS 아님)" if skipped else ""),
+        f"- 권한 검사: {'POSIX 0600 실측' if report.get('permissions', {}).get('posix_0600_checked') else report.get('permissions', {}).get('note', '확인 필요')}",
         f"- 기준 시각: {report['generated_at']}",
         f"- 외부 호출: 실제 HTTP·DNS {report['network']['real_external_calls_blocked']}회(차단) · "
         f"httpx 차단 {report['network']['httpx_calls_blocked']}회 · 스텁 http {report['network']['stub_http_calls']}회 · "
@@ -566,7 +602,10 @@ def render_markdown(report: dict) -> str:
         "## 단언",
     ]
     for item in report["assertions"]:
-        lines.append(f"- [{'✓' if item['ok'] else '✗'}] {item['name']}"
-                     + (f" — {item['detail']}" if item.get("detail") and not item["ok"] else ""))
+        if item.get("skipped"):
+            lines.append(f"- [⚠ 확인 필요] {item['name']}" + (f" — {item['detail']}" if item.get("detail") else ""))
+        else:
+            lines.append(f"- [{'✓' if item['ok'] else '✗'}] {item['name']}"
+                         + (f" — {item['detail']}" if item.get("detail") and not item["ok"] else ""))
     lines += ["", f"_리포트 저장: {report['files']['markdown']} · {report['files']['json']}_", ""]
     return "\n".join(lines)
