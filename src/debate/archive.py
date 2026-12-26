@@ -33,6 +33,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,15 +78,29 @@ def sha256_file(path: Path) -> str:
 
 
 def _atomic_text(path: Path, text: str) -> None:
-    """0600 파일, 0700 폴더로 원자적 교체. 아카이브 원문이 남는 곳이다."""
+    """0600 파일, 0700 폴더로 원자적 교체. 아카이브 원문이 남는 곳이다.
+
+    임시 파일은 매번 고유한 이름으로 O_EXCL 생성한다 — 고정 `.tmp` 경로에 심볼릭 링크를
+    만들어 두면 대상 밖 파일이 덮어써지는 문제를 막는다. 완성된 파일은 0600 으로 강제한다.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def ensure_safe_out(out_root: Path | str) -> Path:

@@ -34,15 +34,24 @@ def test_sanitize_calendar_keeps_whitelist_only_and_drops_personal_fields():
         {"summary": "종일", "start": {"date": "2027-02-02"}, "end": {"date": "2027-02-03"}, "visibility": "private"},
     ]
     rows, dropped = snapshots.sanitize_calendar(raw, now=NOW)
-    assert [r["summary"] for r in rows] == ["데이", "종일"]
+    # 근무(교대) 이름만 남기고, 근무 외 일정 제목(이름·장소·회의 URL 이 섞일 수 있음)은 '일정' 으로 익명화한다
+    assert [r["summary"] for r in rows] == ["데이", snapshots.ANON_TITLE]
     for row in rows:
         assert set(row) == {"summary", "start", "end"}
         assert set(row["start"]) <= {"dateTime", "date"} and set(row["end"]) <= {"dateTime", "date"}
     text = json.dumps(rows, ensure_ascii=False)
-    for secret in ("고객사", "meet.example", "a@example.invalid", "o@example.invalid", "ev1", "visibility"):
+    for secret in ("고객사", "meet.example", "a@example.invalid", "o@example.invalid", "ev1", "visibility", "종일"):
         assert secret not in text
     assert any("attendees" in f for f in dropped) and any("description" in f for f in dropped)
     assert any("location" in f for f in dropped) and any("conferenceData" in f for f in dropped)
+    assert any("summary(익명화)" in f for f in dropped)
+    # 문자열이 아닌 summary(객체·숫자)는 거부
+    with pytest.raises(SnapshotError):
+        snapshots.sanitize_calendar([{"summary": {"name": "예시"}, "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                      "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}], now=NOW)
+    with pytest.raises(SnapshotError):
+        snapshots.sanitize_calendar([{"summary": 1234, "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                      "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}], now=NOW)
 
 
 def test_sanitize_calendar_accepts_gog_wrapper_and_rejects_bad_shapes():
@@ -79,9 +88,15 @@ def test_sanitize_cards_whitelist_and_alias_rules():
     assert any("card_number" in f for f in dropped) and any("meta" in f for f in dropped)
     snapshots.validate_cards(data, now=NOW)                       # 정제 결과는 검증기 통과
 
-    for bad_name in ("카드 1234", "0000-****", "me@example.com", "  "):
+    for bad_name in ("카드 1234", "0000-****", "me@example.com", "  ", "https://meet.example/abc"):
         with pytest.raises(SnapshotError):
             snapshots.sanitize_cards({"cards": [{"name": bad_name, "spend": 1}]})
+    # 문자열이 아닌 이름(명의자가 든 객체 등)은 str() 로 바꿔 통과시키지 않고 거부한다
+    for bad_value in ({"holder": "예시명의자"}, ["예시명의자"], 1234, None):
+        with pytest.raises(SnapshotError):
+            snapshots.sanitize_cards({"cards": [{"name": bad_value, "spend": 1}]})
+        with pytest.raises(SnapshotError):
+            snapshots.sanitize_cards({"fixed_costs": [{"name": bad_value, "amount": 1, "due": "2027-02-03"}]})
 
 
 def test_sanitize_budget_fills_limits_and_drops_extras():
@@ -107,6 +122,33 @@ def test_validate_rejects_whitelist_outside_fields_and_bad_values():
     with pytest.raises(SnapshotError):
         snapshots.validate_budget({"day": "2027-02-01", "tokens": 0, "limit_tokens": 1, "usd": "0",
                                    "limit_usd": "1", "note": "x"}, now=NOW)
+    # 근무 외 일정 제목은 익명화된 것만, start/end 는 필수 필드·형식·순서를 엄격히 검사한다
+    with pytest.raises(SnapshotError):
+        snapshots.validate_calendar([_event("치과", "2027-02-01T10:00:00+09:00", "2027-02-01T11:00:00+09:00")], now=NOW)
+    with pytest.raises(SnapshotError):
+        snapshots.validate_calendar([{"summary": "데이", "start": {}, "end": {}}], now=NOW)
+    with pytest.raises(SnapshotError):
+        snapshots.validate_calendar([{"summary": "데이", "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                      "end": {"dateTime": "2027-02-01T07:00:00+09:00"}}], now=NOW)
+    with pytest.raises(SnapshotError):
+        snapshots.validate_calendar([{"summary": "데이", "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                      "end": {"dateTime": "not-a-time"}}], now=NOW)
+    with pytest.raises(SnapshotError):
+        snapshots.validate_calendar([{"summary": "데이", "start": {"dateTime": 123},
+                                      "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}], now=NOW)
+
+
+def test_validate_snapshots_reports_bad_calendar_shapes_as_errors_not_keyerror(tmp_path):
+    d = tmp_path / "bad-cal"
+    d.mkdir()
+    for rows in ([{"summary": "데이", "start": {}, "end": {}}],
+                 [{"summary": "데이", "start": {"dateTime": "2027-02-01T08:00:00+09:00"}, "end": {}}],
+                 [{"summary": "데이", "start": "x", "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}]):
+        (d / "calendar.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
+        report = snapshots.validate_snapshots(d, now=NOW)
+        assert report["ok"] is False and report["checked"] == []
+        assert any(e.startswith("calendar.json:") for e in report["errors"])
+        assert "Traceback" not in json.dumps(report)
 
 
 def test_build_snapshots_from_examples_is_end_to_end(tmp_path):
@@ -123,8 +165,11 @@ def test_build_snapshots_from_examples_is_end_to_end(tmp_path):
             assert (path.stat().st_mode & 0o777) == 0o600
     combined = "".join((out / n).read_text(encoding="utf8") for n in ("calendar.json", "cards.json", "budget.json"))
     for secret in ("attendee1@example.invalid", "meet.example.invalid", "예시 회의실", "0000-****", "예시명의자",
-                   "예시 거래처", "예시 메모", "warned"):
+                   "예시 거래처", "예시 메모", "warned", "예시 회의"):
         assert secret not in combined
+    cal = json.loads((out / "calendar.json").read_text(encoding="utf8"))
+    assert [r["summary"] for r in cal] == ["데이", snapshots.ANON_TITLE]        # 근무 외 일정은 익명화
+    assert any("summary(익명화)" in f for f in report["dropped_fields"]["calendar"])
     # 예제의 고정비(2/3 수동 납부)는 7일 창 안이라 남는다
     cards = json.loads((out / "cards.json").read_text(encoding="utf8"))
     assert cards["fixed_costs"][0]["name"] == "예시 고정비"
@@ -213,6 +258,7 @@ def test_cli_build_validate_and_digest_preview(tmp_path):
     assert "예시카드A · 182,000원 / 300,000원 (60.7%)" in digest.stdout
     assert "⚠ 예시 고정비 12,000원 2/3 마감 · 자동납부 아님" in digest.stdout
     assert "0000-****" not in digest.stdout and "예시명의자" not in digest.stdout
+    assert "예시 회의" not in digest.stdout                              # 익명화된 제목은 CLI 브리핑에도 없다
 
     dummy_card_number = "-".join(["0000"] * 4)          # 16자리 카드번호 모양(더미) — 소스에 리터럴로 두지 않는다
     (out / "cards.json").write_text('{"cards": [{"name": "C", "spend": 1, "card_number": "' + dummy_card_number + '"}]}',
@@ -226,3 +272,59 @@ def test_cli_build_validate_and_digest_preview(tmp_path):
                               "--snapshots-now", "nope"],
                              cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=120)
     assert bad_now.returncode != 0
+
+
+# ── v12 리뷰 지적 회귀 테스트 ─────────────────────────────────────────────────
+def test_build_validates_all_first_and_preserves_existing_on_any_error(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    old_calendar = json.dumps([{"summary": "나이트", "start": {"dateTime": "2027-02-01T08:00:00+09:00"},
+                                "end": {"dateTime": "2027-02-01T09:00:00+09:00"}}], ensure_ascii=False)
+    (out / "calendar.json").write_text(old_calendar, encoding="utf8")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "raw-calendar.json").write_text(json.dumps(
+        [_event("데이", "2027-02-01T08:00:00+09:00", "2027-02-01T09:00:00+09:00")], ensure_ascii=False), encoding="utf8")
+    (src / "raw-cards.json").write_text('{"cards": [{"name": "C", "spend": "many"}]}', encoding="utf8")
+    report = snapshots.build_snapshots(src, out, now=NOW)
+    assert report["ok"] is False and report["built"] == []
+    assert any("raw-cards.json" in e for e in report["errors"])
+    # 오류가 하나라도 있으면 정상이던 캘린더도 새로 쓰지 않는다(기존 스냅샷 보존)
+    assert (out / "calendar.json").read_text(encoding="utf8") == old_calendar
+    assert not (out / "cards.json").exists()
+
+
+def test_atomic_write_does_not_follow_preexisting_tmp_symlink(tmp_path):
+    from debate import archive
+
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SAFE", encoding="utf8")
+    (out / "cards.json.tmp").symlink_to(victim)             # 공격자가 고정 .tmp 경로에 심볼릭 링크
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "raw-cards.json").write_text(RAW_EXAMPLES.joinpath("raw-cards.json").read_text(encoding="utf8"),
+                                         encoding="utf8")
+    report = snapshots.build_snapshots(src, out, now=NOW, limit_tokens=100000, limit_usd="1")
+    assert report["ok"] is True
+    assert victim.read_text(encoding="utf8") == "SAFE"       # 대상 밖 파일이 덮어써지지 않았다
+    assert json.loads((out / "cards.json").read_text(encoding="utf8"))["cards"]
+    # archive._atomic_text 직접 호출도 같은 공격에 안전하다
+    target = out / "target.txt"
+    (out / "target.txt.tmp").symlink_to(victim)
+    archive._atomic_text(target, "NEW")
+    assert victim.read_text(encoding="utf8") == "SAFE" and target.read_text(encoding="utf8") == "NEW"
+
+
+def test_start_here_launcher_matches_real_commands():
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "START-HERE.md").read_text(encoding="utf8")
+    assert "JARVIS_ROLE=pc" in text and "--set-owner-mode" in text          # 운영 주체 설정 없이는 --once 가 멈춘다
+    assert r"data\snapshots-raw" in text and "inbox" not in text           # data/ 는 .gitignore 됨
+    assert "-Remove" not in text                                            # register.ps1 에 없는 인자
+    assert "Disable-ScheduledTask" in text and "Unregister-ScheduledTask" in text
+    assert "여러 건" in text                                                # --once 가 한 건만 보낸다는 보장 없음
+    assert r".\deploy\setup-windows.ps1" in text and "--replay-v11" in text
+    guide = (root / "GUIDE.md").read_text(encoding="utf8")
+    assert "-Mode Task -Remove" not in guide

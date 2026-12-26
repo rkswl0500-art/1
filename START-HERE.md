@@ -1,33 +1,32 @@
-# 시작 여기서 — 드라이런에서 실전까지 3줄
+# 시작 여기서 — 모의 실행 3줄, 실전은 승인 후에
 
-Windows PC 에서 **프로젝트 폴더 안의 PowerShell** 에 아래 3줄이면 됩니다.
-(`.\deploy\setup-windows.ps1` 이 `.venv` 를 만들고 pytest·`--dry-run`·`--doctor` 까지 돌립니다.)
+Windows PC 에서 **프로젝트 폴더 안의 PowerShell** 기준입니다.
+아래 **① 모의 실행 3줄**은 외부로 아무것도 보내지 않습니다(외부 게시 0 · 유료 호출 0).
 
+## ① 모의 실행 (안전 — 여기까지만 쳐도 점검 끝)
 ```powershell
 .\deploy\setup-windows.ps1
 .\.venv\Scripts\python.exe -m debate.jarvis --replay-v11
-.\.venv\Scripts\python.exe -m debate.jarvis --once
+.\.venv\Scripts\python.exe -m debate.jarvis --doctor --online
 ```
-
 | 줄 | 하는 일 | 외부로 나가는 것 |
 | --- | --- | --- |
-| 1 | 설치·테스트·모의 실행(`--dry-run`)까지 | **없음** |
-| 2 | 통합 리허설(**50/50**, v10 39 + v11 11) | **없음** (외부 HTTP 0 · 유료 0) |
-| 3 | ⚠ **실전 1회** — Slack 채널에 실제 게시 | Slack 글 1회 (`.env` 의 `SLACK_CHANNEL`) |
+| 1 | 설치(`.venv`) · pytest · `--dry-run` · `--doctor` | **없음** |
+| 2 | 통합 리허설 **50/50** (v10 39 + v11 11) | **없음** (외부 HTTP 0 · 유료 0) |
+| 3 | 한국어 체크리스트 진단(Slack `auth.test` 만 무료로 확인) | **없음**(조회만) |
 
-> 3줄 전에 **`.env`** 를 채웁니다: `SLACK_BOT_TOKEN` · `SLACK_CHANNEL` · `SHEET_ID` · 무료 API 키 1개(`GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY`), `EXECUTION_MODE=cloud`(PC에 Ollama가 없으면). `.env` 는 `.gitignore` 되고 **절대 커밋하지 않습니다**.
+## ② 실전 전환 (정렬님 승인이 있을 때만 — 실제로 보냅니다)
+> ⚠ 아래 `--once` 는 **실제로 Slack 채널에 게시합니다** — 그 틱에서 처리할 알림이 여러 건이면 **여러 건**이 나가고, `SHEET_ID` 를 채웠으면 **Google 시트(원장)에도 씁니다**. 한 번만 보낸다는 보장이 없으니, 먼저 테스트용 채널·작은 `DAILY_TOKENS` 로 확인하세요.
 
-## 3줄을 치기 전에 (1분)
 ```powershell
-.\deploy\setup-windows.ps1 -SkipTests       # .venv · .env.example 복사만 먼저 하고 싶을 때
-notepad .env                                # 위 값을 채운다
-.\.venv\Scripts\python.exe -m debate.jarvis --doctor --online   # [✓] 만 남으면 OK
+notepad .env                                        # SLACK_BOT_TOKEN · SLACK_CHANNEL · SHEET_ID · 무료 API 키 1개 · EXECUTION_MODE=cloud · JARVIS_ROLE=pc
+.\.venv\Scripts\python.exe -m debate.jarvis --check-deploy --deploy-mode cloud
+.\.venv\Scripts\python.exe -m debate.jarvis --once
 ```
-
-## 잘 되면 켜는 것 — 자동 시작
-```powershell
-.\scripts\register.ps1 -Mode Task           # 로그인 때 자동 시작 (끄기: -Mode Task -Remove)
-```
+- `.env` 값: `SLACK_BOT_TOKEN` · `SLACK_CHANNEL` · `SHEET_ID` · 무료 API 키 1개(`GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `GROQ_API_KEY`), `EXECUTION_MODE=cloud`(PC에 Ollama가 없으면), **`JARVIS_ROLE=pc`**. `JARVIS_ROLE` 이 없으면 데몬은 운영 주체를 추측하지 않고 안내하며 멈춥니다 — 대신 `--set-owner-mode pc` 로 먼저 정해도 됩니다.
+- `.env` 는 `.gitignore` 되고 **절대 커밋하지 않습니다**.
+- 문제가 없으면 자동 시작(로그인할 때): `.\scripts\register.ps1 -Mode Task` (PM2를 쓰면 `-Mode PM2`).
+  끄기: `Disable-ScheduledTask -TaskName jarvis-daemon` · 다시 켜기: `Start-ScheduledTask -TaskName jarvis-daemon` · 완전히 빼기: `Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false`.
 
 ## 통합 출근 브리핑(선택) — 60분 전 한 통
 `.env` 에 두 줄을 더하고, 카드·고정비는 로컬 스냅샷으로 넣습니다. (기본 `DIGEST_BRIEFING=0` 은 기존 출근 브리핑 그대로)
@@ -37,14 +36,15 @@ WATCH_CALENDAR=1
 ```
 ```powershell
 # 원본(raw-calendar/raw-cards/raw-budget.json) → 정제된 스냅샷 (화이트리스트만 · 개인정보 버림)
-.\.venv\Scripts\python.exe -m debate.jarvis --build-snapshots inbox\snapshots --snapshots-out state\snapshots
-# 모양은 examples\snapshots\ 를 복사해서 채운다. 검증만 하려면:
+# data\ 는 .gitignore 됨 — 원본은 저장소 밖이나 data\ 아래에 둡니다 (예: data\snapshots-raw)
+.\.venv\Scripts\python.exe -m debate.jarvis --build-snapshots data\snapshots-raw --snapshots-out state\snapshots
+# 모양은 examples\snapshots\raw\ 를 복사해서 채운다. 검증만 하려면:
 .\.venv\Scripts\python.exe -m debate.jarvis --validate-snapshots state\snapshots
-# 미리보기(파일 안 씀):
-.\.venv\Scripts\python.exe -m debate.jarvis --digest --dry-run --digest-calendar state\snapshots\calendar.json --digest-cards state\snapshots\cards.json
+# 미리보기(파일 안 씀 · 외부 호출 0):
+.\.venv\Scripts\python.exe -m debate.jarvis --digest --dry-run --digest-calendar state\snapshots\calendar.json --digest-cards state\snapshots\cards.json --digest-budget state\snapshots\budget.json
 ```
 - 출근 판정은 실시간 캘린더(`WATCH_CALENDAR=1`, gog)로만 합니다. 오래된 스냅샷 캘린더로 자동 발송하지 않습니다.
-- 스냅샷에는 **카드 별칭·금액만** 넣습니다(카드번호·명의자·계좌·거래처·메모 금지 — `--build-snapshots` 가 자동으로 버리고, 별칭에 숫자 4자리 이상·`*`·`@` 가 있으면 거부합니다).
+- 스냅샷에는 **카드 별칭·금액만** 넣습니다(카드번호·명의자·계좌·거래처·메모 금지 — `--build-snapshots` 가 자동으로 버리고, 별칭에 숫자 4자리 이상·`*`·`@`·`://` 가 있으면 거부합니다). 근무(오피스·데이·나이트) 외 일정 제목은 `일정` 으로 익명화됩니다.
 
 ## 클라우드(무료 VM · GitHub Actions)로 돌릴 때
 1. Docker: `docker compose up -d --build` (state/·logs/·archive/ 를 호스트 폴더로 마운트, `--cloud`).

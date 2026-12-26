@@ -65,18 +65,20 @@ GEMINI_API_KEY=...
 외부 요청 0회·유료 호출 0회로 돌아갑니다.
 
 ## 6단계 — 정말 한 번 실행 (⚠ 실제 게시·원장 쓰기)
+먼저 `.env` 에 운영 주체를 정합니다 — `JARVIS_ROLE=pc` 를 넣거나 `--set-owner-mode pc` 를 한 번 실행합니다(없으면 데몬이 안내하며 멈춥니다).
 ```powershell
 .\.venv\Scripts\python.exe -m debate.jarvis --once
 ```
-> ⚠ 이 명령은 **실제로 Slack 채널에 글을 쓰고, 설정돼 있으면 Google 시트(원장)에도 씁니다.**
+> ⚠ 이 명령은 **실제로 Slack 채널에 글을 쓰고, 설정돼 있으면 Google 시트(원장)에도 씁니다.** 그 틱에 처리할 알림이 여러 건이면 여러 건이 나가고, 원장 쓰기도 일어날 수 있습니다.
 > 처음에는 테스트용 Slack 채널과 `DAILY_TOKENS` 를 작게 잡고 실행하세요.
 
 ## 7단계 — 자동 시작 등록 / 끄기
 ```powershell
-.\scripts\register.ps1 -Mode Task        # 로그인할 때 자동 시작 등록
-.\scripts\register.ps1 -Mode Task -Remove   # 등록 해제 (멈추기)
+.\scripts\register.ps1 -Mode Task        # 로그인할 때 자동 시작 등록 (PM2: -Mode PM2)
+Disable-ScheduledTask -TaskName jarvis-daemon                     # 잠시 끄기
+Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false  # 자동 시작 해제
 ```
-시작·종료를 직접 하려면 Windows 작업 스케줄러에서 `jarvis` 작업을 찾아 사용/사용 안 함을 바꿉니다.
+시작·종료를 직접 하려면 Windows 작업 스케줄러에서 `jarvis-daemon` 작업을 찾아 사용/사용 안 함을 바꿉니다.
 
 ## 자주 있는 문제
 | 증상 | 해결 |

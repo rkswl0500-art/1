@@ -23,7 +23,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import archive, daily_digest
-from .watchers.calendar import KST
+from .watchers.calendar import KST, SHIFT
 
 SCHEMA = 1
 RAW_FILES = {"calendar": "raw-calendar.json", "cards": "raw-cards.json", "budget": "raw-budget.json"}
@@ -32,7 +32,9 @@ CARD_KEYS = ("name", "spend", "target", "rate", "cap", "cashback_so_far")
 FIXED_KEYS = ("name", "amount", "due", "autopay")
 BUDGET_KEYS = ("day", "tokens", "limit_tokens", "usd", "limit_usd", "paused")
 CALENDAR_ROW_KEYS = ("summary", "start", "end")
-_SENSITIVE_NAME = re.compile(r"(\d{4,}|\*|@)")
+#: 근무(오피스·데이·나이트)가 아닌 일정은 제목을 이 말로 바꾼다 — 이름·장소·회의 URL 이 제목에 섮여 오는 것을 막는다.
+ANON_TITLE = "일정"
+_SENSITIVE_NAME = re.compile(r"(\d{4,}|\*|@|://)")
 
 
 class SnapshotError(ValueError):
@@ -47,12 +49,14 @@ def _now(now: datetime | None) -> datetime:
 
 
 def _alias(value, field: str, *, limit: int = 60) -> str:
-    """카드·고정비 이름(별칭). 숫자 4자리 이상·마스킹·이메일 모양은 개인정보이므로 거부한다."""
-    name = " ".join(str(value or "").split())[:limit]
+    """카드·고정비 이름(별칭). 문자열만 받고, 숫자 4자리 이상·마스킹·이메일·URL 모양은 개인정보로 보고 거부한다."""
+    if not isinstance(value, str):
+        raise SnapshotError(f"{field}: 문자열 별칭만 허용합니다 ({type(value).__name__})")
+    name = " ".join(value.split())[:limit]
     if not name:
         raise SnapshotError(f"{field}: 비어 있습니다")
     if _SENSITIVE_NAME.search(name):
-        raise SnapshotError(f"{field}: 별칭만 쓰세요 (숫자 4자리 이상·*·@ 는 개인정보로 보고 거부)")
+        raise SnapshotError(f"{field}: 별칭만 쓰세요 (숫자 4자리 이상·*·@·:// 는 개인정보로 보고 거부)")
     return name
 
 
@@ -91,9 +95,20 @@ def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = 24,
         _dropped(row, CALENDAR_ROW_KEYS + ("status",), f"calendar[{idx}]", dropped)
         if row.get("status") == "cancelled":
             continue
-        title = row.get("summary")
-        if not isinstance(title, str) or not title.strip():
+        raw_title = row.get("summary")
+        if raw_title is None:
             continue
+        if not isinstance(raw_title, str):
+            raise SnapshotError(f"calendar[{idx}].summary: 문자열이 필요합니다 ({type(raw_title).__name__})")
+        title_clean = " ".join(raw_title.split())[:120]
+        if not title_clean:
+            continue
+        shift = SHIFT.fullmatch(title_clean)
+        if shift:
+            title = shift[1]                         # 오피스·데이·나이트 교대 이름만 남긴다
+        else:
+            title = ANON_TITLE                       # 근무 외 일정 제목은 기본 익명화(이름·회의 URL 차단)
+            dropped.append(f"calendar[{idx}].summary(익명화)")
         start, end = row.get("start"), row.get("end")
         if not isinstance(start, dict) or not isinstance(end, dict):
             raise SnapshotError(f"calendar[{idx}]: start/end 객체가 필요합니다")
@@ -121,13 +136,28 @@ def sanitize_calendar(raw, *, now: datetime | None = None, past_hours: int = 24,
             continue
         if end_dt <= now - timedelta(hours=past_hours) or start_dt >= now + timedelta(days=future_days):
             continue
-        out.append({"summary": " ".join(title.split())[:120], "start": start_val, "end": end_val})
+        out.append({"summary": title, "start": start_val, "end": end_val})
     out.sort(key=lambda r: r["start"].get("dateTime") or r["start"]["date"])
     return out, sorted(set(dropped))
 
 
+def _bound_dt(value: dict, field: str) -> datetime:
+    """calendar start/end 경계를 엄격하게 해석한다(허용 키 dateTime|date 중 정확히 하나, 올바른 형식)."""
+    if isinstance(value.get("dateTime"), str):
+        try:
+            dt = datetime.fromisoformat(value["dateTime"].replace("Z", "+00:00"))
+        except ValueError:
+            raise SnapshotError(f"{field}.dateTime: ISO 시각이 아닙니다") from None
+        return (dt if dt.tzinfo else dt.replace(tzinfo=KST)).astimezone(KST)
+    try:
+        day = date.fromisoformat(value["date"])
+    except (KeyError, TypeError, ValueError):
+        raise SnapshotError(f"{field}: dateTime 또는 date 가 필요합니다") from None
+    return datetime(day.year, day.month, day.day, tzinfo=KST)
+
+
 def validate_calendar(rows, *, now: datetime | None = None) -> dict:
-    """calendar.json 검증 — 목록 모양·허용 키만·`daily_digest.shift_plan` 통과."""
+    """calendar.json 검증 — 목록 모양·허용 키만·근무 외 제목 익명화·시간 형식/순서·`daily_digest.shift_plan` 통과."""
     now = _now(now)
     if not isinstance(rows, list):
         raise SnapshotError("calendar: 목록(list)이 필요합니다")
@@ -137,12 +167,28 @@ def validate_calendar(rows, *, now: datetime | None = None) -> dict:
         extra = [k for k in row if k not in CALENDAR_ROW_KEYS]
         if extra:
             raise SnapshotError(f"calendar[{idx}]: 화이트리스트 밖 필드 {', '.join(sorted(extra))}")
-        if not isinstance(row.get("start"), dict) or not isinstance(row.get("end"), dict):
-            raise SnapshotError(f"calendar[{idx}]: start/end 객체가 필요합니다")
+        title = row.get("summary")
+        if not isinstance(title, str) or not title.strip():
+            raise SnapshotError(f"calendar[{idx}].summary: 문자열이 필요합니다")
+        title_clean = " ".join(title.split())
+        if not SHIFT.fullmatch(title_clean) and title_clean != ANON_TITLE:
+            raise SnapshotError(f"calendar[{idx}].summary: 근무 외 일정 제목은 '{ANON_TITLE}' 으로 익명화하세요")
+        bounds = {}
         for label in ("start", "end"):
-            nested = [k for k in row[label] if k not in ("dateTime", "date")]
+            value = row.get(label)
+            if not isinstance(value, dict):
+                raise SnapshotError(f"calendar[{idx}].{label}: 객체가 필요합니다")
+            nested = [k for k in value if k not in ("dateTime", "date")]
             if nested:
                 raise SnapshotError(f"calendar[{idx}].{label}: 화이트리스트 밖 필드 {', '.join(sorted(nested))}")
+            present = [k for k in value if k in ("dateTime", "date")]
+            if len(present) != 1:
+                raise SnapshotError(f"calendar[{idx}].{label}: dateTime 또는 date 중 하나가 필요합니다")
+            if not isinstance(value[present[0]], str):
+                raise SnapshotError(f"calendar[{idx}].{label}.{present[0]}: 문자열이 필요합니다")
+            bounds[label] = _bound_dt(value, f"calendar[{idx}].{label}")
+        if bounds["end"] <= bounds["start"]:
+            raise SnapshotError(f"calendar[{idx}]: end 가 start 보다 빠르거나 같습니다")
     plan = daily_digest.shift_plan(rows, now)
     return {"rows": len(rows), "due": plan.get("due"), "next": plan["next"]["kind"] if plan.get("next") else None}
 
@@ -269,6 +315,7 @@ def _read(path: Path, label: str):
 
 
 def _write(path: Path, data) -> None:
+    """archive._atomic_text(고유 임시 파일 O_EXCL · 0600 · 원자적 교체)로 쓴다. Git 저장소 안이면 무시된 경로만."""
     out = archive.ensure_safe_out(path.parent)
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
@@ -298,7 +345,7 @@ def validate_snapshots(directory: Path | str, *, now: datetime | None = None) ->
             report["checked"].append(filename)
             report["summaries"][name] = summary
             report["warnings"] += summary.get("warnings", [])
-        except (SnapshotError, daily_digest.DigestInputError) as exc:
+        except (SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
             report["ok"] = False
             report["errors"].append(f"{filename}: {exc}")
     if not report["checked"]:
@@ -309,14 +356,16 @@ def validate_snapshots(directory: Path | str, *, now: datetime | None = None) ->
 
 def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime | None = None,
                     limit_tokens=None, limit_usd=None) -> dict:
-    """raw-*.json → 스냅샷 JSON. 만든 뒤 `validate_snapshots` 로 다시 확인한다."""
+    """raw-*.json → 스냅샷 JSON. **모든 입력을 먼저 검증**하고, 오류가 하나라도 있으면 하나도 쓰지 않는다.
+
+    기존 스냅샷 파일은 전부 통과했을 때만 원자적으로 교체된다 — 부분 저장으로 기존 파일이 바뀌지 않는다.
+    """
     now = _now(now)
     src, out = Path(src_dir), Path(out_dir)
     if not src.is_dir():
         raise SnapshotError(f"원본 폴더가 없습니다: {src}")
-    built: list[str] = []
+    pending: dict[str, object] = {}              # name -> validated snapshot data
     dropped: dict[str, list[str]] = {}
-    files: dict[str, str] = {}
     errors: list[str] = []
     for name, raw_name in RAW_FILES.items():
         raw_path = src / raw_name
@@ -333,21 +382,35 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
             else:
                 data, dropped_fields = sanitize_budget(raw, limit_tokens=limit_tokens, limit_usd=limit_usd)
                 validator = validate_budget
-            validator(data, now=now)                     # 쓰기 전에 검증 — 깨진 스냅샷을 남기지 않는다
+            validator(data, now=now)                     # 쓰기 전에 전부 검증
+            pending[name] = data
+            dropped[name] = dropped_fields
+        except (SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+            errors.append(f"{raw_name}: {exc}")
+    built: list[str] = []
+    files: dict[str, str] = {}
+    if not errors:
+        try:
+            archive.ensure_safe_out(out).mkdir(parents=True, exist_ok=True, mode=0o700)   # 경로 안전을 먼저 확인
+        except ValueError as exc:
+            errors.append(str(exc))
+    if not errors:
+        for name, data in pending.items():
             target = out / SNAPSHOT_FILES[name]
-            _write(target, data)
+            try:
+                _write(target, data)
+            except (OSError, ValueError) as exc:
+                errors.append(f"{SNAPSHOT_FILES[name]}: {type(exc).__name__}: {exc}")
+                break
             built.append(SNAPSHOT_FILES[name])
             files[name] = str(target)
-            dropped[name] = dropped_fields
-        except (SnapshotError, daily_digest.DigestInputError, ValueError) as exc:
-            errors.append(f"{raw_name}: {exc}")
     report = {"ok": not errors, "src": str(src), "out": str(out), "built": built, "files": files,
               "dropped_fields": dropped, "errors": errors, "validation": None}
     if built:
         validation = validate_snapshots(out, now=now)
         report["validation"] = validation
         report["ok"] = report["ok"] and validation["ok"]
-    if not built and not errors:
+    if not pending and not errors:
         errors.append(f"원본 파일이 없습니다: {src} 에 raw-calendar.json / raw-cards.json / raw-budget.json 중 하나 이상 필요")
         report["ok"] = False
     return report
