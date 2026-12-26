@@ -2064,6 +2064,17 @@ def replay_v22_cli(args):
         raise SystemExit(1)
 
 
+def approval_cli(args):
+    """v31 승인 대기함·결정 일지 — --proposals / --approve / --reject / --decisions (로컬 · 실행 0)."""
+    from . import approval_queue
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    code = approval_queue.cli(args, root=Path.cwd(), env=dict(os.environ))
+    if code:
+        raise SystemExit(code)
+
+
 def situational_cli(args):
     """v29 상황 인지 브리핑 — --situational-brief [--now ISO] (읽기 전용 · 외부 호출 0)."""
     from . import situational
@@ -2750,7 +2761,9 @@ _OTHER_ACTION_FLAGS = (
     ("doctor", "--doctor"), ("replay", "--replay"), ("replay_v10", "--replay-v10"),
     ("replay_v11", "--replay-v11"), ("replay_week", "--replay-week"), ("replay_v22", "--replay-v22"),
     ("replay_v26", "--replay-v26"), ("replay_v30", "--replay-v30"),
-    ("situational_brief", "--situational-brief"), ("once", "--once"),
+    ("situational_brief", "--situational-brief"),
+    ("approval_proposals", "--proposals"), ("approve", "--approve"), ("reject", "--reject"),
+    ("decisions", "--decisions"), ("once", "--once"),
 )
 
 
@@ -2834,6 +2847,15 @@ def main():
                         help="v29 상황 인지 브리핑 — 지금 생활 모드에 맞게 알림을 골라 보여 줌(읽기 전용 · 외부 호출 0)")
     parser.add_argument("--now", default=None, metavar="ISO", help="--situational-brief 기준 시각")
     parser.add_argument("--situational-json", action="store_true", help="--situational-brief 결과를 JSON 으로 출력")
+    parser.add_argument("--proposals", dest="approval_proposals", action="store_true",
+                        help="v31 승인 대기함 — 대기 중인 제안 목록(로컬 · 읽기 전용)")
+    parser.add_argument("--approve", default=None, metavar="ID",
+                        help="v31 제안 승인 기록(실행 아님 — 준비된 명령만 출력 · 결정 일지 0600 저장)")
+    parser.add_argument("--reject", default=None, metavar="ID", help="v31 제안 거절 기록(결정 일지 0600 저장)")
+    parser.add_argument("--reason", default=None, metavar="TEXT", help="--approve/--reject 사유(개인정보 검사 후 저장)")
+    parser.add_argument("--decisions", action="store_true", help="v31 결정 일지 요약(행동별 승인·거절 횟수)")
+    parser.add_argument("--decision-now", default=None, metavar="ISO", help="--approve/--reject/--decisions 기준 시각")
+    parser.add_argument("--decision-json", action="store_true", help="승인 대기함·결정 일지 결과를 JSON 으로 출력")
     parser.add_argument("--replay-v11", action="store_true",
                         help="v11 통합 E2E 리플레이 — v10 리포트 + 통합 출근 브리핑 자동 배선·blocks 폴백·중복 방지 검증(외부 요청 0)")
     parser.add_argument("--digest", action="store_true",
@@ -3001,6 +3023,27 @@ def main():
                     args.memory_path is not None, args.memory_source is not None, args.memory_json))
     _chat_cmd = args.chat is not None
     _chat_aux = any((args.chat_session is not None, args.chat_now is not None, args.chat_json))
+    # v31 — 승인 대기함 검증도 다른 작업보다 먼저
+    _dec_main = [bool(args.approval_proposals), args.approve is not None, args.reject is not None,
+                 bool(args.decisions)]
+    _dec_aux = any((args.reason is not None, args.decision_now is not None, args.decision_json))
+    if sum(_dec_main) > 1:
+        print("승인 명령은 한 번에 하나만: --proposals | --approve | --reject | --decisions")
+        raise SystemExit(2)
+    if sum(_dec_main) == 0 and _dec_aux:
+        print("--reason/--decision-now/--decision-json 은 --proposals/--approve/--reject/--decisions 와 함께만 쓰세요")
+        raise SystemExit(2)
+    if sum(_dec_main) == 1:
+        _dec_own = {"--proposals", "--approve", "--reject", "--decisions"}
+        _conflicts = [c for c in _other_action_flags(args) if c not in _dec_own]
+        if _chat_cmd or any(_mem_main) or _mem_aux or args.situational_brief or _chat_aux \
+                or args.now is not None or args.situational_json:
+            _conflicts.append("--chat/기억/상황 명령")
+        if _conflicts:
+            print(f"승인 명령 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
+            raise SystemExit(2)
+        approval_cli(args)
+        return
     # v29 — 상황 브리핑 보조 인자(--now·--situational-json)는 어떤 다른 작업보다 먼저 검증한다
     if args.now is not None or args.situational_json:
         if not args.situational_brief or _chat_cmd or sum(_mem_main) == 1:
