@@ -42,6 +42,16 @@ def _snap(items, *, now=NOW, env=None, previous=None):
     return signals.build_snapshot([("fixture", items)], now=now, env=env or {}, previous=previous)
 
 
+def _public_dns(_host):
+    return ["93.184.216.34"]
+
+
+def _fetcher(**kwargs):
+    kwargs.setdefault("resolver", _public_dns)
+    kwargs.setdefault("sleep", lambda _s: None)
+    return signals.PublicFetcher(**kwargs)
+
+
 # ── FX 단계 구간 · 델타 ────────────────────────────────────────────────────────
 def test_fx_jpy_default_staging_zones_and_severity():
     cases = [
@@ -79,6 +89,26 @@ def test_fx_unknown_pair_and_ambiguous_jpy_pair_quarantined():
     # per=100 을 명시하면 JPY/KRW 는 100엔 기준으로 받아들인다
     snap2 = _snap([_fx("JPY/KRW", 880, per=100)])
     assert snap2["signals"][0]["id"] == "fx:jpy_100krw"
+    assert snap2["signals"][0]["unit"] == "원/100엔"
+
+
+def test_fx_unit_conflicts_and_implausible_range_rejected():
+    # 100엔 기준에 1엔 단위(per=1) 값 8.8 — 통과하면 안 된다(리뷰 P1)
+    bad = [
+        _fx("JPY/100KRW", 8.8, per=1),
+        _fx("JPY/KRW", 8.8, per=1),
+        _fx("JPY/100KRW", 880, unit="원"),             # 100 표시 없는 단위
+        _fx("USD/KRW", 1450, unit="원/100엔"),
+        _fx("USD/KRW", 1450, per=100),
+        _fx("JPY/100KRW", 8.8),                        # 단위가 틀린 모양의 값 — 범위 밖
+        _fx("USD/KRW", 99999),                          # 범위 밖
+    ]
+    reasons = [q["reason"] for q in _snap(bad)["quarantined"]]
+    assert reasons == ["unit_conflict", "unit_conflict", "unit_conflict", "unit_conflict",
+                       "unit_conflict", "out_of_range", "out_of_range"]
+    # 올바른 단위 표기는 받는다
+    ok = _snap([_fx("JPY/100KRW", 880, unit="원/100엔", per=100), _fx("USD/KRW", 1450, unit="원", per=1)])
+    assert [r["id"] for r in ok["signals"]] == ["fx:jpy_100krw", "fx:usd_krw"]
 
 
 def test_fx_delta_from_previous_snapshot_and_same_batch():
@@ -156,7 +186,12 @@ def test_news_explicit_severity_cannot_lower_keyword_severity():
     ({"type": "fx", "pair": "USD/KRW", "value": 1450, "observed_at": NOW.isoformat(), "source": "x", "url": "https://user:pw@example.com/a"}, "unsafe_url"),
     ({"type": "fx", "pair": "USD/KRW", "value": 1450, "observed_at": NOW.isoformat(), "source": "x", "url": "https://example.com:8443/a"}, "unsafe_url"),
     ({"type": "fx", "pair": "USD/KRW", "value": 1450, "observed_at": NOW.isoformat(), "source": "x", "url": "https://intranet/a"}, "unsafe_url"),
-    ({"type": "news", "title": "   ", "url": "https://example.com/a", "observed_at": NOW.isoformat(), "source": "x"}, "missing_title"),
+    ({"type": "news", "title": "ASML EUV 소식", "url": "https://example.com/a", "observed_at": NOW.isoformat(),
+      "source": "x"}, "missing_published"),
+    ({"type": "fx", "pair": "USD/KRW", "value": 1450, "observed_at": NOW.isoformat(), "source": "x",
+      "url": "https://example.com/a?token=abc123"}, "unsafe_url"),
+    ({"type": "news", "title": "   ", "url": "https://example.com/a", "observed_at": NOW.isoformat(),
+      "published_at": NOW.isoformat(), "source": "x"}, "missing_title"),
     ({"type": "asset", "symbol": "DOGE", "value": 1, "observed_at": NOW.isoformat(), "source": "x", "url": "https://example.com/a"}, "unknown_symbol"),
     ("not-a-dict", "malformed"),
     ({"type": "unknown", "foo": 1}, "malformed"),
@@ -179,6 +214,23 @@ def test_stale_and_future_items_quarantined():
     assert reasons == ["future_timestamp", "stale", "stale"]
 
 
+def test_news_with_wrong_or_missing_publish_date_is_not_fresh():
+    # RSS 발행일이 없거나 깨져도 수집 시각으로 신선한 척하면 안 된다(리뷰 P1)
+    rss = ("<rss version='2.0'><channel>"
+           "<item><title>ASML EUV 소식</title><link>https://example.com/n1</link></item>"
+           "<item><title>SK하이닉스 HBM</title><link>https://example.com/n2</link><pubDate>not-a-date</pubDate></item>"
+           "</channel></rss>")
+    items = signals.parse_feed(rss, now=NOW, source_name="example.com")
+    assert all(item["published_at"] is None for item in items)
+    snap = _snap(items)
+    assert snap["signals"] == []
+    assert [q["reason"] for q in snap["quarantined"]] == ["missing_published", "missing_published"]
+    # 신선도 계산도 수집 시각이 아니라 발행 시각으로만 — 오래된 발행일은 usable 에서 빠진다
+    snap2 = _snap([_news("ASML 기사", published=NOW - timedelta(hours=2),
+                         url="https://example.com/fresh")])
+    assert signals.usable_signals(snap2, now=NOW + timedelta(hours=80), env={}) == []
+
+
 def test_asset_signal_optional_thresholds_and_value():
     snap = _snap([{"type": "asset", "symbol": "SOX", "value": 5120.5,
                    "observed_at": _iso(NOW - timedelta(hours=1)), "source": "idx",
@@ -186,11 +238,20 @@ def test_asset_signal_optional_thresholds_and_value():
     rec = snap["signals"][0]
     assert rec["id"] == "asset:sox" and rec["label"] == "SOX" and rec["value"] == 5120.5
     assert rec["severity"] == "info" and rec["threshold"] is None and rec["level"] is None
+    assert rec["unit"] == "pt"                               # SOX 단위 고정
     env = {"SIGNALS_ASSET_RULES": json.dumps({"SOX": {"levels": [5000, 5500]}})}
     snap2 = _snap([{"type": "asset", "symbol": "SOX", "value": 5120.5,
                     "observed_at": _iso(NOW - timedelta(hours=1)), "source": "idx",
                     "url": "https://example.com/sox"}], env=env)
     assert snap2["signals"][0]["severity"] == "watch" and snap2["signals"][0]["threshold"] == 5000
+    # GOLD 는 USD/oz 단위 고정 — 다른 단위는 거부
+    gold = {"type": "asset", "symbol": "GOLD", "value": 2650.0, "unit": "USD/oz",
+            "observed_at": _iso(NOW - timedelta(hours=1)), "source": "idx", "url": "https://example.com/gold"}
+    assert _snap([gold])["signals"][0]["unit"] == "USD/oz"
+    wrong_unit = dict(gold, unit="KRW/g")
+    assert _snap([wrong_unit])["quarantined"][0]["reason"] == "unit_conflict"
+    no_unit = {k: v for k, v in gold.items() if k != "unit"}
+    assert _snap([no_unit])["signals"][0]["unit"] == "USD/oz"
 
 
 def test_invalid_env_config_fails_closed():
@@ -363,20 +424,86 @@ def _resp(body=b"{}", status=200, ctype="application/json", headers=None):
 
 def test_fetcher_rejects_unsafe_urls_before_any_request():
     http = StubHTTP([])
-    fetcher = signals.PublicFetcher(http_get=http, sleep=lambda s: None)
+    fetcher = _fetcher(http_get=http)
     for url in ["http://example.com/f", "https://localhost/f", "https://127.0.0.1/f", "https://10.1.2.3/f",
                 "https://169.254.169.254/latest", "https://u:p@example.com/f", "https://example.com:8443/f",
-                "https://[::1]/f", "https://foo.local/f", "ftp://example.com/f", "not a url"]:
+                "https://[::1]/f", "https://foo.local/f", "ftp://example.com/f", "not a url",
+                "https://example.com/f?token=abc"]:
         with pytest.raises(signals.FetchError) as exc:
             fetcher.fetch(url, now=NOW)
         assert exc.value.kind == "unsafe_url"
     assert http.calls == []
 
 
+def test_fetcher_ssrf_dns_resolution_and_rebinding_blocked():
+    # 호스트 이름은 정상이지만 DNS 가 사설/루프백/링크로컬 IP 를 주면 거부한다(리뷰 P0)
+    http = StubHTTP([])
+    for bad_ips in (["10.0.0.5"], ["127.0.0.1"], ["169.254.169.254"], ["93.184.216.34", "192.168.0.1"],
+                    ["::1"], ["fe80::1"], ["not-an-ip"]):
+        fetcher = _fetcher(http_get=http, resolver=lambda _h, ips=bad_ips: list(ips))
+        with pytest.raises(signals.FetchError) as exc:
+            fetcher.fetch("https://feeds.example.com/rss.xml", now=NOW)
+        assert exc.value.kind == "unsafe_ip"
+    assert http.calls == []
+    # DNS 실패는 dns_failed 로 닫힌다
+    def broken(_host):
+        raise OSError("dns down")
+    with pytest.raises(signals.FetchError) as exc:
+        _fetcher(http_get=StubHTTP([]), resolver=broken).fetch("https://feeds.example.com/rss.xml", now=NOW)
+    assert exc.value.kind == "dns_failed"
+    # 리다이렉트 대상 호스트도 다시 확인한다 — 공개 IP → 사설 IP 로 튀면 거부
+    replies = {"feeds.example.com": ["93.184.216.34"], "internal.example.com": ["10.0.0.9"]}
+    f = _fetcher(http_get=StubHTTP([_resp(status=302, headers={"location": "https://internal.example.com/x"})]),
+                 resolver=lambda h: list(replies[h]))
+    with pytest.raises(signals.FetchError) as exc2:
+        f.fetch("https://feeds.example.com/rss.xml", now=NOW)
+    assert exc2.value.kind == "unsafe_ip"
+
+
+def test_default_http_get_connects_to_pinned_ip_with_host_sni(monkeypatch):
+    seen = {}
+
+    class FakeResp:
+        status = 200
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+        def read(self, _n=0):
+            return b"" if seen.get("done") else seen.setdefault("done", True) and b'{"signals": []}'
+
+    class FakeConn:
+        def __init__(self, host, connect_ip, *, timeout_s, context):
+            seen["host"], seen["ip"] = host, connect_ip
+        def request(self, method, target, headers=None):
+            seen["target"] = target
+        def getresponse(self):
+            return FakeResp()
+        def close(self):
+            seen["closed"] = True
+
+    monkeypatch.setattr(signals, "_PinnedHTTPSConnection", FakeConn)
+    status, _headers, body = signals._default_http_get("https://feeds.example.com/rss.xml?x=1", 5.0, 1000,
+                                                        "93.184.216.34")
+    assert status == 200 and body.startswith(b"{")
+    assert seen["host"] == "feeds.example.com" and seen["ip"] == "93.184.216.34"
+    assert seen["target"] == "/rss.xml?x=1" and seen["closed"] is True
+
+
+def test_fetcher_uses_resolved_ip_through_injected_transport():
+    order = []
+
+    def resolver(host):
+        order.append(host)
+        return ["93.184.216.34"]
+
+    fetcher = _fetcher(http_get=StubHTTP([_resp()]), resolver=resolver)
+    assert fetcher.fetch("https://feeds.example.com/rss.xml", now=NOW)["status"] == 200
+    assert order == ["feeds.example.com"]
+
+
 def test_fetcher_429_backoff_then_success():
     sleeps = []
     http = StubHTTP([_resp(status=429, headers={"retry-after": "2"}), _resp(status=503), _resp(body=b'{"signals": []}')])
-    fetcher = signals.PublicFetcher(http_get=http, sleep=sleeps.append, backoff_s=1.0)
+    fetcher = _fetcher(http_get=http, sleep=sleeps.append, backoff_s=1.0)
     result = fetcher.fetch("https://example.com/feed.json", now=NOW)
     assert result["status"] == 200 and result["attempts"] == 3
     assert sleeps == [2.0, 2.0]          # Retry-After 2초 → 503 백오프 1.0*2 = 2
@@ -384,8 +511,7 @@ def test_fetcher_429_backoff_then_success():
 
 def test_fetcher_429_exhausted_then_breaker_opens_after_threshold(tmp_path):
     http = StubHTTP([_resp(status=429)] * 3 * 3)
-    fetcher = signals.PublicFetcher(http_get=http, sleep=lambda s: None,
-                                   breaker_path=tmp_path / "breaker.json")
+    fetcher = _fetcher(http_get=http, breaker_path=tmp_path / "breaker.json")
     for _ in range(2):
         with pytest.raises(signals.FetchError) as exc:
             fetcher.fetch("https://example.com/feed.json", now=NOW)
@@ -402,38 +528,37 @@ def test_fetcher_429_exhausted_then_breaker_opens_after_threshold(tmp_path):
 def test_fetcher_timeout_server_error_redirect_content_type_size():
     # 타임아웃 → 재시도 후 네트워크 오류
     http = StubHTTP([TimeoutError("t"), TimeoutError("t"), TimeoutError("t")])
-    fetcher = signals.PublicFetcher(http_get=http, sleep=lambda s: None)
+    fetcher = _fetcher(http_get=http)
     with pytest.raises(signals.FetchError) as exc:
         fetcher.fetch("https://example.com/f", now=NOW)
     assert exc.value.kind == "timeout" and len(http.calls) == 3
     # 5xx → 재시도 후 실패
     http2 = StubHTTP([_resp(status=502), _resp(status=500), _resp(status=503)])
-    fetcher2 = signals.PublicFetcher(http_get=http2, sleep=lambda s: None)
+    fetcher2 = _fetcher(http_get=http2)
     with pytest.raises(signals.FetchError) as exc2:
         fetcher2.fetch("https://example.com/f", now=NOW)
     assert exc2.value.kind == "server_error" and exc2.value.status == 503
     # 리다이렉트 → 공개 https 면 따라가고, 사설/비 https 면 거부
     loc = _resp(status=302, headers={"location": "https://cdn.example.com/feed.json"})
-    ok = signals.PublicFetcher(http_get=StubHTTP([loc, _resp()]), sleep=lambda s: None)
+    ok = _fetcher(http_get=StubHTTP([loc, _resp()]))
     res = ok.fetch("https://example.com/f", now=NOW)
     assert res["final_url"] == "https://cdn.example.com/feed.json" and res["redirects"] == 1
     for bad_loc in ("http://cdn.example.com/f", "https://127.0.0.1/f", "https://user@example.com/f"):
-        f = signals.PublicFetcher(http_get=StubHTTP([_resp(status=302, headers={"location": bad_loc})]),
-                                  sleep=lambda s: None)
+        f = _fetcher(http_get=StubHTTP([_resp(status=302, headers={"location": bad_loc})]))
         with pytest.raises(signals.FetchError) as e:
             f.fetch("https://example.com/f", now=NOW)
         assert e.value.kind == "unsafe_redirect"
     too_many = [_resp(status=301, headers={"location": "https://example.com/loop"})] * 4
-    f2 = signals.PublicFetcher(http_get=StubHTTP(too_many), sleep=lambda s: None, max_redirects=3)
+    f2 = _fetcher(http_get=StubHTTP(too_many), max_redirects=3)
     with pytest.raises(signals.FetchError) as e2:
         f2.fetch("https://example.com/f", now=NOW)
     assert e2.value.kind == "redirect"
     # 내용 유형 · 크기 상한
-    f3 = signals.PublicFetcher(http_get=StubHTTP([_resp(body=b"<html>", ctype="text/html")]), sleep=lambda s: None)
+    f3 = _fetcher(http_get=StubHTTP([_resp(body=b"<html>", ctype="text/html")]))
     with pytest.raises(signals.FetchError) as e3:
         f3.fetch("https://example.com/f", now=NOW)
     assert e3.value.kind == "content_type"
-    f4 = signals.PublicFetcher(http_get=StubHTTP([_resp(body=b"x" * 200)]), sleep=lambda s: None, max_bytes=100)
+    f4 = _fetcher(http_get=StubHTTP([_resp(body=b"x" * 200)]), max_bytes=100)
     with pytest.raises(signals.FetchError) as e4:
         f4.fetch("https://example.com/f", now=NOW)
     assert e4.value.kind == "size"
@@ -442,8 +567,8 @@ def test_fetcher_timeout_server_error_redirect_content_type_size():
 def test_fetcher_throttles_same_host():
     sleeps = []
     times = iter([0.0, 0.0, 0.2, 1.0])
-    fetcher = signals.PublicFetcher(http_get=StubHTTP([_resp(), _resp()]), sleep=sleeps.append,
-                                   monotonic=lambda: next(times, 10.0), min_interval_s=1.0)
+    fetcher = _fetcher(http_get=StubHTTP([_resp(), _resp()]), sleep=sleeps.append,
+                       monotonic=lambda: next(times, 10.0), min_interval_s=1.0)
     fetcher.fetch("https://example.com/a", now=NOW)
     fetcher.fetch("https://example.com/b", now=NOW)
     assert len(sleeps) == 1 and pytest.approx(sleeps[0], abs=1e-6) == 0.8
@@ -464,7 +589,7 @@ def test_collect_live_with_stub_fetcher_logs_sources_and_continues_on_failure():
         _resp(body=RSS.encode(), ctype="application/rss+xml"),
         _resp(status=503), _resp(status=503), _resp(status=503),
     ])
-    fetcher = signals.PublicFetcher(http_get=http, sleep=lambda s: None)
+    fetcher = _fetcher(http_get=http)
     snap = signals.collect_live(
         ["https://example.com/fx.json", "https://example.com/rss.xml", "https://example.com/broken.xml"],
         now=NOW, env={"SIGNALS_ENABLED": "1"}, fetcher=fetcher,
@@ -474,19 +599,48 @@ def test_collect_live_with_stub_fetcher_logs_sources_and_continues_on_failure():
     log = snap["fetch_log"]
     assert [entry["ok"] for entry in log] == [True, True, False]
     assert log[2]["error"] == "server_error"
-    assert snap["stats"]["accepted"] == len(snap["signals"]) >= 2
+    assert snap["_all_failed"] is False
     # 저장 가능한 모양이고 안전한 스냅샷으로 검증된다
     clean = {k: v for k, v in snap.items() if not k.startswith("_")}
     assert signals.validate_signals(clean, now=NOW, env={"SIGNALS_ENABLED": "1"})["fresh"] == len(snap["signals"])
 
 
-def test_collect_live_refuses_unsafe_url_without_request():
+def test_collect_live_all_failed_flagged_and_does_not_leave_bad_log():
+    http = StubHTTP([_resp(status=503)] * 3)
+    snap = signals.collect_live(["https://example.com/feed.xml"], now=NOW, env={"SIGNALS_ENABLED": "1"},
+                                fetcher=_fetcher(http_get=http))
+    assert snap["_all_failed"] is True and snap["signals"] == []
+
+
+def test_collect_live_refuses_unsafe_url_and_redacts_fetch_log():
     http = StubHTTP([])
-    fetcher = signals.PublicFetcher(http_get=http, sleep=lambda s: None)
-    snap = signals.collect_live(["http://example.com/feed.xml"], now=NOW,
+    fetcher = _fetcher(http_get=http)
+    secret_url = "https://user:s3cr3t@example.com/feed.xml?api_key=SUPERSECRET"
+    snap = signals.collect_live([secret_url, "http://example.com/plain.xml"], now=NOW,
                                 env={"SIGNALS_ENABLED": "1"}, fetcher=fetcher)
-    assert snap["signals"] == [] and snap["fetch_log"][0]["error"] == "unsafe_url"
-    assert http.calls == []
+    assert snap["signals"] == [] and http.calls == []
+    assert [e["error"] for e in snap["fetch_log"]] == ["unsafe_url", "unsafe_url"]
+    assert snap["fetch_log"][0]["url"] == "https://example.com/feed.xml"      # userinfo·쿼리 제거
+    assert snap["fetch_log"][1]["url"] == ""
+    dumped = json.dumps(snap)
+    assert "s3cr3t" not in dumped and "SUPERSECRET" not in dumped and "api_key" not in dumped
+    clean = {k: v for k, v in snap.items() if not k.startswith("_")}
+    assert signals.validate_signals(clean, now=NOW, env={})["quarantined"] == 0
+
+
+def test_fetch_log_validation_rejects_unredacted_urls():
+    snap = _snap([_fx()])
+    snap["fetch_log"] = [{"url": "https://user:pw@example.com/feed.xml", "ok": False, "error": "unsafe_url",
+                          "items": 0, "attempts": 0}]
+    with pytest.raises(signals.SignalError, match="인증정보"):
+        signals.validate_signals(snap, now=NOW, env={})
+    snap["fetch_log"] = [{"url": "https://example.com/feed.xml?token=x", "ok": True, "error": None,
+                          "items": 0, "attempts": 1}]
+    with pytest.raises(signals.SignalError):
+        signals.validate_signals(snap, now=NOW, env={})
+    snap["fetch_log"] = [{"url": "https://example.com/feed.xml", "ok": True, "error": None,
+                          "items": 0, "attempts": 1}]
+    assert signals.validate_signals(snap, now=NOW, env={})["signals"] == 1
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -503,6 +657,7 @@ def test_cli_collect_signals_dry_run_and_write_and_validate(tmp_path):
                  "--signals-out", str(out), "--signals-now", NOW.isoformat())
     assert p.returncode == 0, p.stderr
     assert "검증된 시그널" in p.stdout and "드라이런" in p.stdout
+    assert "외부 호출 0회" in p.stdout and "형식·신선도" in p.stdout
     assert not out.exists()
 
     p = _run_cli("--collect-signals", "--signals-fixture", str(fixture),
@@ -533,3 +688,51 @@ def test_cli_collect_signals_live_gate_and_input_errors(tmp_path):
     assert p3.returncode == 2
     p4 = _run_cli("--collect-signals", "--signals-fixture", str(tmp_path / "missing.json"))
     assert p4.returncode == 2
+    p5 = _run_cli("--collect-signals", "--signals-url", "https://example.com/feed.xml", "--signals-live",
+                  "--signals-dry-run")
+    assert p5.returncode == 2 and "픽스처" in p5.stderr
+
+
+def test_cli_all_feeds_failed_keeps_existing_snapshot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import debate.jarvis as jarvis
+    from debate import signals as sigs
+
+    out = tmp_path / "snap"
+    fixture = tmp_path / "raw-signals.json"
+    fixture.write_text(json.dumps([_fx()]), encoding="utf8")
+    good = _run_cli("--collect-signals", "--signals-fixture", str(fixture),
+                    "--signals-out", str(out), "--signals-now", NOW.isoformat())
+    assert good.returncode == 0, good.stderr
+    before = (out / "signals.json").read_text(encoding="utf8")
+
+    monkeypatch.setenv("SIGNALS_ENABLED", "1")
+    fake = {"schema": 1, "generated_at": NOW.isoformat(), "signals": [], "quarantined": [],
+            "stats": {"received": 0, "accepted": 0, "quarantined": 0, "deduped": 0, "filtered": 0, "superseded": 0},
+            "sources": [], "fetch_log": [{"url": "https://example.com/f.xml", "ok": False, "error": "server_error",
+                                          "items": 0, "attempts": 3}], "_all_failed": True, "_warnings": []}
+    monkeypatch.setattr(sigs, "collect_live", lambda *a, **k: dict(fake))
+    args = SimpleNamespace(validate_signals=None, collect_signals=True, signals_fixture=None,
+                           signals_url=["https://example.com/f.xml"], signals_live=True,
+                           signals_dry_run=False, signals_out=str(out), signals_now=NOW.isoformat())
+    with pytest.raises(SystemExit) as exc:
+        jarvis.signals_cli(args)
+    assert exc.value.code == 2
+    assert (out / "signals.json").read_text(encoding="utf8") == before
+
+
+def test_build_snapshots_keeps_existing_signals_when_only_budget_updates(tmp_path):
+    # 리뷰 P1 — 기존 signals.json 이 있는 상태에서 예산만 갱신해도 빌드가 통과해야 한다
+    src = _raw_bundle(tmp_path)
+    out = tmp_path / "snap"
+    assert snapshots.build_snapshots(src, out, now=NOW, env={})["ok"] is True
+    signals_before = (out / "signals.json").read_text(encoding="utf8")
+    (src / "raw-signals.json").unlink()
+    budget = json.loads((src / "raw-budget.json").read_text(encoding="utf8"))
+    budget["tokens"] = 10
+    (src / "raw-budget.json").write_text(json.dumps(budget), encoding="utf8")
+    report = snapshots.build_snapshots(src, out, now=NOW, env={})
+    assert report["ok"] is True, report["errors"]
+    assert (out / "signals.json").read_text(encoding="utf8") == signals_before
+    assert "signals.json" in snapshots.validate_snapshots(out, now=NOW, env={})["checked"]

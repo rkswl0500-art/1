@@ -470,7 +470,8 @@ def build_snapshots(src_dir: Path | str, out_dir: Path | str, *, now: datetime |
             errors.append(f"{raw_name}: {exc}")
     built: list[str] = []
     files: dict[str, str] = {}
-    validators = {"calendar": validate_calendar, "cards": validate_cards, "budget": validate_budget}
+    validators = {"calendar": validate_calendar, "cards": validate_cards, "budget": validate_budget,
+                  "signals": validate_signals_snapshot}
     # 쓰기 전에 바뀌지 않을 **기존** 스냅샷까지 포함해 최종 상태를 검증한다 —
     # 기존 파일이 깨져 있으면 하나도 쓰지 않고 기존 파일을 그대로 둔다.
     if not errors:
