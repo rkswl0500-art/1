@@ -348,13 +348,43 @@ def collect_status(now: datetime | None = None, root: Path | str | None = None, 
             "commands": list(bot_commands.COMMANDS),
         }
 
+    # v29 — 상황 인지 모드 · 기억 하이라이트 · 자연어 프롬프트 힌트 (외부 호출 0)
+    sit = None
+    try:
+        from . import situational as situational_mod
+        memory_items: list[dict] = []
+        mem_summary = "기억 — 저장된 기억 없음"
+        try:
+            mem_store = situational_mod.memory_store.MemoryStore(root, env)
+            active_mem = mem_store.active(now)
+            if show_texts:
+                memory_items = active_mem
+                mem_summary = mem_store.summary(now=now, max_chars=240)
+            else:
+                # 기본(show_texts=False): 기억 **원문은 HTML에 넣지 않는다** — 건수·분류만.
+                # 일시중지 판정에 쓰려고 정확한 제어 문구('알림 일시중지 N분') 항목만 넘긴다(개인 메모 아님).
+                memory_items = [dict(r) for r in active_mem if situational_mod.is_snooze(r, now)]
+                mem_summary = situational_mod.memory_counts_summary(active_mem)
+        except situational_mod.memory_store.MemoryStoreError:
+            mem_summary = "기억 저장소를 읽지 못했어요 — 원본 보존 중"
+        sig_line = None
+        fresh_sig = signal_model.get("fresh") or []
+        if fresh_sig and not signal_model.get("error"):
+            sig_line = fresh_sig[0].get("line")
+        sit = situational_mod.build(now, plan=plan, cards_summary=cards, free_plan=free_plan,
+                                    signal_line=sig_line,
+                                    signal_warning=(signal_model["error"][:80] if signal_model.get("error") else None),
+                                    memory_items=memory_items, memory_summary=mem_summary)
+    except Exception as exc:  # noqa: BLE001 - 상황 인지 실패가 대시보드를 막지 않게
+        notes.append(f"상황 인지 계산 실패: {type(exc).__name__}")
+
     return {
         "generated_at": now.isoformat(), "now": now, "root_name": root.name,
         "engine": engine, "plan": plan, "cards": cards, "cards_age_hours": cards_age_hours,
         "show_texts": bool(show_texts),
         "budget": budget, "proactive": {"records": proactive_records[:8], "jobs": proactive_jobs},
         "fallback": fallback, "free_plan": free_plan,
-        "signals": signal_model, "bot": bot_checks,
+        "signals": signal_model, "bot": bot_checks, "situational": sit,
         "doctor": checks, "doctor_note": doctor_note, "notes": notes,
     }
 
@@ -464,6 +494,30 @@ def render_html(model: dict) -> str:
         f"<div class='d'>대기 작업 {eng['jobs']} · 보류 {eng['deferred']} · 완료 이력 {eng['done']}</div></div>"
         "</div></section>"
     )
+
+    # v29 — 자비스 모드 배지 + 기억 하이라이트 + 자연어 힌트 (모든 값 _esc 로 이스케이프)
+    sit = model.get("situational")
+    if sit:
+        sit_items = "".join(
+            f"<li><b>{_esc(it.get('priority'))}</b> · {_esc(it.get('title'))}</li>"
+            for it in (sit.get("passed") or [])[:6])
+        mem = sit.get("memory_summary") or ""
+        mem_html = (f"<p class='note'>기억: {_esc(mem.replace(chr(10), ' · '))}</p>"
+                    if mem and "저장된 기억 없음" not in mem else "")
+        parts.append(
+            "<section><h2>자비스 모드</h2><div class='grid'>"
+            f"<div class='card'><div class='k'>지금 모드</div><div class='v'>{_esc(sit.get('mode_label'))}</div>"
+            f"<div class='d'>{_esc(sit.get('headline'))}</div></div>"
+            f"<div class='card'><div class='k'>보류 알림</div><div class='v'>{int(sit.get('deferred_count') or 0)}건</div>"
+            f"<div class='d'>모아 드릴 창: {_esc(sit.get('next_window'))}</div></div>"
+            "</div>"
+            + (f"<ul class='list'>{sit_items}</ul>" if sit_items else "<p class='empty'>지금 급한 항목 없음</p>")
+            + mem_html
+            + ("<p class='note warn-t'>캘린더 조회 범위 미확인 — 임박 근무·휴무를 단정하지 않았어요</p>"
+               if sit.get("coverage_unknown") else "")
+            + "<p class='note'>미리보기 — 알림 발송을 제어하지 않아요(외부 호출 0)</p>"
+            + f"<p class='note'>{_esc(sit.get('prompt_hint'))}</p></section>"
+        )
 
     # 3교대
     if plan and plan.get("provided"):
