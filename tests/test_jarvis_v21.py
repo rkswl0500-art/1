@@ -92,6 +92,13 @@ def _ctx(root, *, now=NOW, env=None):
     return bot.load_context(root, env or {}, now)
 
 
+def _allow_env(**extra):
+    env = {"BOT_COMMANDS_ENABLED": "1", "BOT_ALLOWED_TEAMS": "T1",
+           "BOT_ALLOWED_USERS": "U1,U2", "BOT_ALLOWED_CHANNELS": "C1"}
+    env.update(extra)
+    return env
+
+
 # ── 명령 정규화 ──────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("text,expected", [
     ("상태", "상태"), ("[상태]", "상태"), ("<@U123> 상태 알려줘", "상태"), ("상태요", "상태"),
@@ -124,7 +131,7 @@ def test_status_command_summary(tmp_path):
     assert "대기 작업 0 · 보류 0 · 완료 이력 1" in reply
     assert "회로 차단기: 열림 — groq" in reply
     assert "예산: 오늘 · 토큰 1,200/100,000 (1%)" in reply
-    assert "아카이브: manifest 1개" in reply and "CDEMO" in reply and "완전" in reply
+    assert "아카이브: manifest 1개" in reply and "CDEMO" in reply and "미검증" in reply
     assert "Slack 무료 플랜: D-7 · 전환 2027-01-02" in reply
     assert "시그널: 신선·검증 2건" in reply
 
@@ -150,7 +157,7 @@ def test_shift_command_normalizes_night_and_caps_12h(tmp_path):
     assert "근무 (3교대) — 기준 2026-12-26 17:00 KST" in reply
     assert "다음 근무: 나이트 12/26 20:00~12/27 08:00 KST (12.0시간)" in reply
     assert "로깅 12/26 08:00 → 실제 12/26 20:00 보정" in reply
-    assert "앞으로 7일: 2교대" in reply and "합계 24.0시간 (겹침 합집합)" in reply
+    assert "앞으로 7일: 2교대" in reply and "부분 합계(조회 범위 미확인) 24.0시간 (겹침 합집합)" in reply
     # 캘린더 없음 → 정직하게 계산 불가
     root2 = make_root(tmp_path / "b", calendar=None, signals_snap=None, cards=None)
     reply2 = bot.answer("근무", _ctx(root2))["reply"]
@@ -218,7 +225,7 @@ def test_free_plan_command(tmp_path):
     (root / "archive" / "slack" / "free-plan-checklist.md").write_text("# 점검표", encoding="utf8")
     reply = bot.answer("무료전환", _ctx(root, env={"SLACK_FREE_PLAN_DATE": "2027-01-02"}))["reply"]
     assert "D-7" in reply and "전환일 2027-01-02" in reply and "90일 경계 2026-10-04" in reply
-    assert "아카이브 manifest 1개" in reply and "CDEMO" in reply and "완전" in reply
+    assert "아카이브 manifest 1개" in reply and "CDEMO" in reply and "미검증" in reply
     assert "점검표: 있음" in reply
     reply2 = bot.answer("무료전환", _ctx(make_root(tmp_path / "b"), env={"SLACK_FREE_PLAN_DATE": "2027-01-02"}))["reply"]
     assert "아카이브 manifest 0개" in reply2 and "점검표: 없음" in reply2
@@ -287,13 +294,13 @@ def test_slack_event_requires_enabled_flag_and_filters_bots(tmp_path):
     off = bot.BotRouter(root, {}, now_fn=lambda: NOW)
     res = off.handle_event(_event(), event_id="Ev1", now=NOW)
     assert res["status"] == "ignored" and res["reason"] == "disabled" and res["reply"] is None
-    on = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW)
-    assert on.handle_event(_event(), event_id="Ev1", now=NOW)["status"] == "replied"
-    assert on.handle_event(_event(bot_id="B1"), event_id="Ev2", now=NOW)["reason"] == "bot_message"
-    assert on.handle_event(_event(subtype="message_changed"), event_id="Ev3", now=NOW)["reason"] == "bot_message"
-    assert on.handle_event(_event(user="USLACKBOT"), event_id="Ev4", now=NOW)["reason"] == "missing_user_or_channel"
-    assert on.handle_event(_event(etype="reaction_added"), event_id="Ev5", now=NOW)["reason"] == "unsupported_type"
-    assert on.handle_event(_event(), event_id=None, now=NOW)["reason"] == "missing_event_id"
+    on = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW)
+    assert on.handle_event(_event(), event_id="Ev1", team_id="T1", now=NOW)["status"] == "replied"
+    assert on.handle_event(_event(bot_id="B1"), event_id="Ev2", team_id="T1", now=NOW)["reason"] == "bot_message"
+    assert on.handle_event(_event(subtype="message_changed"), event_id="Ev3", team_id="T1", now=NOW)["reason"] == "bot_message"
+    assert on.handle_event(_event(user="USLACKBOT"), event_id="Ev4", team_id="T1", now=NOW)["reason"] == "missing_user_or_channel"
+    assert on.handle_event(_event(etype="reaction_added"), event_id="Ev5", team_id="T1", now=NOW)["reason"] == "unsupported_type"
+    assert on.handle_event(_event(ts=None), event_id=None, team_id="T1", now=NOW)["reason"] == "missing_event_id"
     # team_id + ts 로도 이벤트 ID 를 만든다
     derived = on.handle_event(_event(ts="200.002"), event_id=None, team_id="T1", now=NOW + timedelta(seconds=10))
     assert derived["status"] == "replied" and derived["event_id"] == "T1:C1:200.002"
@@ -301,9 +308,9 @@ def test_slack_event_requires_enabled_flag_and_filters_bots(tmp_path):
 
 def test_duplicate_event_is_handled_once(tmp_path):
     root = make_root(tmp_path, calendar=_night_rows())
-    on = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW, cooldown_s=0)
-    first = on.handle_event(_event(), event_id="Ev-dup", now=NOW)
-    second = on.handle_event(_event(), event_id="Ev-dup", now=NOW + timedelta(seconds=1))
+    on = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW, cooldown_s=0)
+    first = on.handle_event(_event(), event_id="Ev-dup", team_id="T1", now=NOW)
+    second = on.handle_event(_event(), event_id="Ev-dup", team_id="T1", now=NOW + timedelta(seconds=1))
     assert first["status"] == "replied" and second["status"] == "ignored"
     assert second["reason"] == "duplicate_event" and second["reply"] is None
     assert on.stats["duplicate"] == 1 and on.stats["handled"] == 1
@@ -315,19 +322,19 @@ def test_duplicate_event_is_handled_once(tmp_path):
 
 def test_cooldown_and_rate_limit(tmp_path):
     root = make_root(tmp_path, calendar=_night_rows())
-    router = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW, cooldown_s=3, rate_max=2,
+    router = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW, cooldown_s=3, rate_max=2,
                            rate_window_s=60)
-    e1 = router.handle_event(_event(), event_id="E1", now=NOW)
-    e2 = router.handle_event(_event(), event_id="E2", now=NOW + timedelta(seconds=1))
+    e1 = router.handle_event(_event(ts="1.001"), event_id="E1", team_id="T1", now=NOW)
+    e2 = router.handle_event(_event(ts="1.002"), event_id="E2", team_id="T1", now=NOW + timedelta(seconds=1))
     assert e1["status"] == "replied" and e2["reason"] == "cooldown"
-    e3 = router.handle_event(_event(), event_id="E3", now=NOW + timedelta(seconds=4))
+    e3 = router.handle_event(_event(ts="1.003"), event_id="E3", team_id="T1", now=NOW + timedelta(seconds=4))
     assert e3["status"] == "replied"
-    e4 = router.handle_event(_event(), event_id="E4", now=NOW + timedelta(seconds=8))
+    e4 = router.handle_event(_event(ts="1.004"), event_id="E4", team_id="T1", now=NOW + timedelta(seconds=8))
     assert e4["reason"] == "rate_limited"            # 60초 창 안에 2회 사용
-    e5 = router.handle_event(_event(), event_id="E5", now=NOW + timedelta(seconds=70))
+    e5 = router.handle_event(_event(ts="1.005"), event_id="E5", team_id="T1", now=NOW + timedelta(seconds=70))
     assert e5["status"] == "replied"                 # 창이 지나면 다시 허용
     # 다른 사용자는 따로 센다
-    e6 = router.handle_event(_event(user="U2"), event_id="E6", now=NOW + timedelta(seconds=2))
+    e6 = router.handle_event(_event(user="U2", ts="1.006"), event_id="E6", team_id="T1", now=NOW + timedelta(seconds=2))
     assert e6["status"] == "replied"
 
 
@@ -375,7 +382,7 @@ def test_router_blocks_reply_when_pii_found(tmp_path, monkeypatch):
 # ── dry-run 어댑터 ───────────────────────────────────────────────────────────
 def test_dry_run_event_payloads(tmp_path):
     root = make_root(tmp_path, calendar=_night_rows())
-    on = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW)
+    on = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW)
     payload = {"team_id": "T1", "event_id": "Ev-1", "event": _event("상태")}
     res = bot.dry_run_event(payload, router=on, now=NOW)
     assert res["dry_run"] is True and res["would_reply"] is True and res["command"] == "상태"
@@ -437,9 +444,124 @@ def test_cli_ask_and_json_and_bot_dry_run(tmp_path):
     dry_off = _run_cli("--bot-dry-run", str(payload), "--ask-now", NOW.isoformat(), cwd=work)
     assert dry_off.returncode == 0 and "응답 없음" in dry_off.stdout and "disabled" in dry_off.stdout
     dry_on = _run_cli("--bot-dry-run", str(payload), "--ask-now", NOW.isoformat(), "--ask-json",
-                      cwd=work, env={"BOT_COMMANDS_ENABLED": "1"})
+                      cwd=work, env=_allow_env())
     assert dry_on.returncode == 0, dry_on.stderr
     r = json.loads(dry_on.stdout)
     assert r["dry_run"] is True and r["would_reply"] is True and r["command"] == "상태"
     missing = _run_cli("--bot-dry-run", str(tmp_path / "nope.json"), cwd=work)
     assert missing.returncode == 2
+
+
+# ── 리뷰 보강 (아스트라 v21 재검토 5건) ──────────────────────────────────────────
+def test_slack_events_require_all_three_allowlists(tmp_path):
+    """P0 — 워크스페이스·사용자·채널 허용 목록이 모두 설정돼 있을 때만 Slack 이벤트에 응답한다."""
+    root = make_root(tmp_path, calendar=_night_rows())
+    only_flag = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1"}, now_fn=lambda: NOW)
+    res = only_flag.handle_event(_event(), event_id="Ev-a", team_id="T1", now=NOW)
+    assert res["status"] == "blocked" and res["reason"] == "allowlist_unset" and res["reply"] is None
+    no_team_list = bot.BotRouter(root, {"BOT_COMMANDS_ENABLED": "1", "BOT_ALLOWED_USERS": "U1",
+                                         "BOT_ALLOWED_CHANNELS": "C1"}, now_fn=lambda: NOW)
+    assert no_team_list.handle_event(_event(), event_id="Ev-b", team_id="T1", now=NOW)["reason"] == "allowlist_unset"
+    empty_list = bot.BotRouter(root, _allow_env(BOT_ALLOWED_TEAMS=""), now_fn=lambda: NOW)
+    assert empty_list.handle_event(_event(), event_id="Ev-c", team_id="T1", now=NOW)["reason"] == "allowlist_unset"
+    r = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW)
+    assert r.handle_event(_event(), event_id="Ev-d", now=NOW)["reason"] == "missing_team"
+    assert r.handle_event(_event(), event_id="Ev-e", team_id="T9", now=NOW)["reason"] == "unauthorized_team"
+    assert r.handle_event(_event(), event_id="Ev-f", team_id="T1", now=NOW)["status"] == "replied"
+    # 로컬 --ask 는 허용 목록 미설정이어도 동작(명시 실행) — 기존 동작 유지
+    local = bot.BotRouter(root, {}, now_fn=lambda: NOW)
+    assert local.ask("도움말", now=NOW)["status"] == "replied"
+
+
+def test_same_message_app_mention_and_message_is_deduped_by_ts(tmp_path):
+    """P1 — 같은 메시지가 app_mention·message 로 따로 와도 team:channel:ts 로 한 번만."""
+    root = make_root(tmp_path, calendar=_night_rows())
+    r = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW, cooldown_s=0)
+    first = r.handle_event(_event(ts="500.001", etype="app_mention"), event_id="Ev-x1", team_id="T1", now=NOW)
+    second = r.handle_event(_event(ts="500.001", etype="message"), event_id="Ev-x2", team_id="T1",
+                            now=NOW + timedelta(seconds=1))
+    assert first["status"] == "replied" and second["reason"] == "duplicate_event" and second["reply"] is None
+    assert r.stats["duplicate"] == 1 and r.stats["handled"] == 1
+
+
+def test_general_chatter_gets_no_reply_but_unknown_cli_still_helps(tmp_path):
+    """P1 — 명시적 명령이 아닌 일반 대화는 Slack 이벤트에서 무응답."""
+    root = make_root(tmp_path, calendar=_night_rows())
+    r = bot.BotRouter(root, _allow_env(), now_fn=lambda: NOW, cooldown_s=0)
+    chit = r.handle_event(_event("오늘 점심 뭐 먹지", ts="600.001"), event_id="Ev-chat", team_id="T1", now=NOW)
+    assert chit["status"] == "ignored" and chit["reason"] == "not_a_command" and chit["reply"] is None
+    ok = r.handle_event(_event("상태", ts="600.002"), event_id="Ev-ok", team_id="T1", now=NOW + timedelta(seconds=1))
+    assert ok["status"] == "replied"
+    # CLI --ask 의 모르는 명령 응답(도움말 안내)은 그대로
+    assert bot.answer("그거 뭐야", _ctx(root))["ok"] is False
+
+
+def test_stale_cards_not_leaked_into_briefing_or_weekly(tmp_path):
+    """P1 — 72시간 지난 카드 스냅샷은 브리핑·주간에서도 금액을 빼고 경고한다."""
+    root = make_root(tmp_path, calendar=_night_rows(), cards="stale")
+    ctx = _ctx(root)
+    assert ctx["cards_check"] == {"fresh": False, "reason": "stale"}
+    brief = bot.answer("브리핑", ctx)["reply"]
+    weekly = bot.answer("주간", ctx)["reply"]
+    for reply in (brief, weekly):
+        assert "예시카드A" not in reply and "120,000" not in reply and "120000" not in reply
+        assert "카드 스냅샷이 오래됐어요" in reply and "카드 금액을 빼고 보여요" in reply
+    # 카드 명령은 이유를 정직하게 말한다
+    assert "카드 스냅샷이 오래됐어요" in bot.answer("카드", ctx)["reply"]
+    # 48시간 안의 신선한 스냅샷은 그대로 보인다
+    fresh = _ctx(make_root(tmp_path / "f", calendar=_night_rows()))
+    assert "예시카드A" in bot.answer("브리핑", fresh)["reply"]
+
+
+def test_paid_api_flag_warning_reaches_replies(tmp_path):
+    """P1 — ALLOW_PAID_API=1 이면 봇 응답에서도 경고를 전달한다."""
+    root = make_root(tmp_path, calendar=_night_rows())
+    env = {"ALLOW_PAID_API": "1"}
+    ctx = _ctx(root, env=env)
+    for cmd in ("상태", "브리핑", "주간"):
+        assert "ALLOW_PAID_API=1" in bot.answer(cmd, ctx)["reply"], cmd
+    plain = _ctx(root, env={"ALLOW_PAID_API": "0"})
+    for cmd in ("상태", "브리핑", "주간"):
+        assert "ALLOW_PAID_API=1" not in bot.answer(cmd, plain)["reply"], cmd
+
+
+def test_outbound_sanitize_order_checks_pii_before_and_after_clip(tmp_path, monkeypatch):
+    """P1 — 원문 검사 → 이스케이프 → 길이 제한 → 최종 검사. 이스케이프로 길이가 늘어도 제한을 넘지 않는다."""
+    root = make_root(tmp_path, calendar=_night_rows())
+    phone = "010-" + "1234-" + "5678"
+    # 2800자 뒤에 숨은 PII 도 원문 검사에서 걸린다
+    late = ("가" * (bot.REPLY_MAX_CHARS + 50)) + f" 연락 {phone}"
+    blocked, found = bot.sanitize_outbound(late, {})
+    assert found and phone not in blocked
+    # & 가 이스케이프돼 늘어나도 최종 길이는 제한 이하
+    text = "&" * 3000
+    monkeypatch.setitem(bot.HANDLERS, "상태", lambda ctx: [text])
+    router = bot.BotRouter(root, {}, now_fn=lambda: NOW)
+    res = router.ask("상태", now=NOW)
+    assert res["truncated"] is True and len(res["reply"]) <= bot.REPLY_MAX_CHARS
+    assert res["reply"].endswith(bot.TRUNCATE_SUFFIX)
+    # 잘린 조각에서 다시 나타날 수 있는 조각도 최종 검사에서 막힌다
+    tail = ("a" * (bot.REPLY_MAX_CHARS - 5)) + phone
+    blocked2, found2 = bot.sanitize_outbound(tail, {})
+    assert found2 and phone not in blocked2
+
+
+async def test_archive_complete_uses_verify_archive(tmp_path):
+    """P1 — 변조된 manifest 의 complete="false" 문자열을 '완전'으로 표시하지 않는다."""
+    from debate import archive
+    root = tmp_path / "root"
+    root.mkdir()
+    m = await archive.export(archive.DemoWeb(), "CDEMO", out_root=root, team="T1", now=NOW - timedelta(hours=2))
+    aenv = {"ARCHIVE_DIR": str(root)}
+    reply = bot.answer("무료전환", _ctx(root, env=aenv))["reply"]
+    assert "CDEMO" in reply and "완전" in reply and "미검증" not in reply
+    # complete 를 문자열 "false" 로 바꿔치면 검증 결과상 불완전/미검증이어야 한다
+    manifest_path = Path(m["dir"]) / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf8"))
+    data["complete"] = "false"
+    manifest_path.write_text(json.dumps(data), encoding="utf8")
+    reply2 = bot.answer("무료전환", _ctx(root, env=aenv))["reply"]
+    line = next(x for x in reply2.splitlines() if "아카이브 manifest" in x)
+    assert "완전" not in line.replace("불완전", "")
+    state = bot.answer("상태", _ctx(root, env=aenv))["reply"]
+    assert "미검증" in state or "불완전" in state

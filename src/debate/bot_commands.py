@@ -13,15 +13,22 @@
 
 안전 규칙
   - **읽기 전용**: 셸 실행 · 파일 쓰기 · 유료 LLM 호출 · 외부 HTTP 를 하지 않는다.
-  - **발신자/채널 허용 목록은 fail-closed**: `BOT_ALLOWED_USERS` / `BOT_ALLOWED_CHANNELS` 가
-    설정돼 있으면 그 목록에 없는 발신자는 차단하고, 값이 비어 있으면(설정했는데 빈 값) 전부 차단한다.
-  - **이벤트 중복 제거**: 같은 event_id 는 한 번만 답한다(최근 512개 기억).
+  - **Slack 이벤트는 워크스페이스·사용자·채널 허용 목록이 모두 있어야 응답한다(fail-closed)**:
+    `BOT_ALLOWED_TEAMS` · `BOT_ALLOWED_USERS` · `BOT_ALLOWED_CHANNELS` 중 하나라도 미설정·빈 값이면
+    `allowlist_unset` 으로 차단하고, 워크스페이스 ID 가 다르면 `unauthorized_team`. 로컬 `--ask` 는
+    목록이 설정된 경우에만 대조한다.
+  - **이벤트 중복 제거**: 같은 event_id 뿐 아니라 같은 `team:channel:ts`(같은 메시지가 `app_mention`·
+    `message` 두 갈래로 와도)도 한 번만 답한다(최근 512개 기억). 명시적 명령이 아닌 일반 대화는 무응답.
   - **사용자별 쿨다운·속도 제한**: 기본 쿨다운 3초 · 60초에 5회 (`BOT_COOLDOWN_SECONDS` · `BOT_RATE_MAX` ·
     `BOT_RATE_WINDOW_SECONDS`).
-  - **응답 길이 절단**(2800자) 과 **개인정보 검사**: 내보내기 전 HTML 이스케이프 + 멘션 무력화 +
-    `pii_guard.scan_text` 검사에서 걸리면 그 응답을 보내지 않고 안전 문구로 바꾼다.
+  - **응답 길이 제한과 개인정보 검사(순서 고정)**: 원문 개인정보 검사 → HTML 이스케이프+멘션 무력화
+    → 이스케이프 후 기준 2800자 절단 → 최종 검사. 걸리면 응답을 보내지 않고 안전 문구로 바꾼다.
+  - **최신성 공통 검증**: 오래된(48시간 초과)·미래 시각·as_of 없는 카드 스냅샷은 `카드` 뿐 아니라
+    `브리핑`·`주간`에서도 금액을 빼고 경고한다. 조회 범위(coverage)가 없는 7일 합계는 '부분 합계'로 표시하고,
+    `ALLOW_PAID_API=1` 이면 봇 응답에도 경고를 붙인다. 아카이브 manifest 는 v19 `archive.verify_archive()`
+    로 재검증해 변조된 `complete` 문자열을 '완전'으로 표시하지 않는다(미검증/불완전).
   - **기본 OFF**: `.env` `BOT_COMMANDS_ENABLED=1` 이어야 Slack 이벤트(`--bot-dry-run`)에 답한다.
-    로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작한다(허용 목록은 똑같이 적용).
+    로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작한다(허용 목록이 설정돼 있으면 대조).
 
 CLI
   python -m debate.jarvis --ask "상태" [--ask-user ID] [--ask-channel ID] [--ask-now ISO] [--ask-json]
@@ -212,9 +219,44 @@ def _archive_summary(root: Path, env: dict) -> dict:
             if isinstance(created, str) and _parse_iso(created) is not None:
                 if newest is None or created > newest["created_at"]:
                     newest = {"created_at": created, "channel": data.get("channel"),
-                              "complete": bool(data.get("complete"))}
+                              "complete": data.get("complete") is True, "manifest_dir": str(mp.parent)}
+        # 최신 manifest 는 v19 verify_archive 로 무결성·완전성 재검증 — 문자열 "false" 같은 변조는 '완전'이 아니다
+        if newest is not None:
+            try:
+                check = archive.verify_archive(newest.pop("manifest_dir"))
+                newest["verified"] = bool(check.get("ok"))
+                newest["complete"] = bool(newest["complete"] and check.get("complete") is True and check.get("ok"))
+            except Exception:  # noqa: BLE001 - 검증 실패는 미검증으로만 남긴다
+                newest["verified"] = False
+                newest["complete"] = False
     return {"count": count, "newest": newest,
             "checklist": (base / archive.CHECKLIST_NAME).is_file()}
+
+
+def _cards_freshness(cards, now: datetime) -> str | None:
+    """카드 스냅샷 최신성 공통 검증 — 문제 사유 코드 또는 None(신선).
+
+    카드·브리핑·주간 모두 이 결과를 따른다(오래된 스냅샷 금액이 브리핑으로 새지 않게).
+    """
+    if not isinstance(cards, dict):
+        return "missing"
+    as_of = _parse_iso(cards.get("as_of"))
+    if as_of is None:
+        return "no_as_of"
+    if as_of > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+        return "future"
+    if (now - as_of).total_seconds() / 3600 > CARD_STALE_HOURS:
+        return "stale"
+    return None
+
+
+def _cards_rejected_line(reason: str | None) -> str:
+    return {
+        "missing": "카드 스냅샷이 없어요",
+        "no_as_of": "카드 스냅샷에 as_of 가 없어 최신성을 확인할 수 없어요",
+        "future": "카드 스냅샷 as_of 가 미래 시각이에요",
+        "stale": f"카드 스냅샷이 오래됐어요 (기준 {CARD_STALE_HOURS}시간 초과)",
+    }.get(reason or "", "카드 스냅샷을 쓸 수 없어요")
 
 
 def load_context(root: Path | str, env: dict | None = None, now: datetime | None = None) -> dict:
@@ -259,6 +301,9 @@ def load_context(root: Path | str, env: dict | None = None, now: datetime | None
             except (snapshots.SnapshotError, daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
                 notes.append(f"카드 스냅샷 거부: {exc}")
     ctx["cards"] = cards
+    ctx["cards_check"] = {"fresh": _cards_freshness(cards, now) is None, "reason": _cards_freshness(cards, now)}
+    ctx["paid_allowed"] = str(env.get("ALLOW_PAID_API") or "0").strip().lower() in {"1", "true", "yes", "on"}
+    ctx["calendar_coverage"] = None          # 봇은 스냅샷만 읽는다 — 조회 범위가 없으므로 7일 합계는 부분 합계로 표시
 
     # 예산 (state/budget.json — v13 엄격 검증)
     budget = None
@@ -307,6 +352,8 @@ def load_context(root: Path | str, env: dict | None = None, now: datetime | None
 def _status_lines(ctx: dict) -> list[str]:
     now, env = ctx["now"], ctx["env"]
     lines = [f"자비스 상태 — {now:%Y-%m-%d %H:%M} KST"]
+    if ctx.get("paid_allowed"):
+        lines.append("- ⚠ ALLOW_PAID_API=1 — 유료 호출이 허용된 상태예요 (봇 자체는 외부 호출 0)")
     lines.append(f"- 운영 주체: {lease.read_mode(ctx['root']) or '미설정 (pc 기본)'}")
     lines.append(f"- 임대: {ctx['lease']['label']}")
     st = ctx.get("state")
@@ -343,7 +390,7 @@ def _status_lines(ctx: dict) -> list[str]:
     tail = ""
     if newest:
         tail = (f" · 최근 {newest['created_at'][:16].replace('T', ' ')} ({newest.get('channel') or '-'}) "
-                f"{'완전' if newest.get('complete') else '불완전'}")
+                f"{'완전' if newest.get('complete') else ('불완전' if newest.get('verified') else '미검증')}")
     lines.append(f"- 아카이브: manifest {arch['count']}개{tail}")
     fp = ctx.get("free_plan")
     if fp:
@@ -387,7 +434,10 @@ def _shift_lines(ctx: dict) -> list[str]:
     else:
         intervals = shifts.merge_intervals(week, now=now)
         total = shifts.hours_in(intervals, now, now + timedelta(hours=SHIFT_HORIZON_HOURS))
-        lines.append(f"- 앞으로 {SHIFT_HORIZON_HOURS // 24}일: {len(week)}교대 · 합계 {total:.1f}시간 (겹침 합집합)")
+        cov = ctx.get("calendar_coverage")
+        covered = bool(cov and cov[0] <= now and cov[1] >= now + timedelta(hours=SHIFT_HORIZON_HOURS))
+        label = "합계" if covered else "부분 합계(조회 범위 미확인)"
+        lines.append(f"- 앞으로 {SHIFT_HORIZON_HOURS // 24}일: {len(week)}교대 · {label} {total:.1f}시간 (겹침 합집합)")
         for item in week[:12]:
             lines.append(f"  · {shifts._shift_line(item)}")
         if len(week) > 12:
@@ -405,21 +455,25 @@ def _shift_lines(ctx: dict) -> list[str]:
 def _card_lines(ctx: dict) -> list[str]:
     now, cards = ctx["now"], ctx.get("cards")
     lines = [f"카드·고정비 — 기준 {now:%Y-%m-%d %H:%M} KST"]
-    if cards is None:
+    reason = _cards_freshness(cards, now)
+    if reason == "missing":
         lines.append("- 카드 스냅샷이 없어요 — 아직 받지 못했어요.")
         return lines
-    as_of = _parse_iso(cards.get("as_of"))
-    if as_of is None:
+    if reason == "no_as_of":
         lines.append("- 카드 스냅샷에 as_of 가 없어 최신성을 확인할 수 없어요 — 숫자를 보여 주지 않을게요.")
         return lines
-    if as_of > now + timedelta(minutes=FUTURE_SKEW_MINUTES):
+    if reason == "future":
+        as_of = _parse_iso(cards.get("as_of"))
         lines.append(f"- 카드 스냅샷 as_of({as_of:%m/%d %H:%M})가 미래 시각이에요 — 쓰지 않을게요.")
         return lines
-    age_h = (now - as_of).total_seconds() / 3600
-    if age_h > CARD_STALE_HOURS:
+    if reason == "stale":
+        as_of = _parse_iso(cards.get("as_of"))
+        age_h = (now - as_of).total_seconds() / 3600
         lines.append(f"- 카드 스냅샷이 오래됐어요 (as_of {as_of:%m/%d %H:%M} · {age_h:.0f}시간 전, 기준 {CARD_STALE_HOURS}시간 초과) — "
                      "새 스냅샷이 필요해요.")
         return lines
+    as_of = _parse_iso(cards.get("as_of"))
+    age_h = (now - as_of).total_seconds() / 3600
     summary = daily_digest.card_summary(cards, now)
     lines.append(f"- 현재 스냅샷 기준 · as_of {as_of:%m/%d %H:%M} ({age_h:.0f}시간 전)")
     lines += daily_digest._card_lines(summary)[:14]
@@ -457,11 +511,17 @@ def _signal_lines(ctx: dict) -> list[str]:
 
 def _briefing_lines(ctx: dict) -> list[str]:
     now = ctx["now"]
+    cards_ok = bool((ctx.get("cards_check") or {}).get("fresh"))
     digest = daily_digest.build_digest(
-        now, calendar_rows=ctx.get("calendar_rows"), cards_snapshot=ctx.get("cards"),
-        budget=ctx.get("budget"), signals=ctx.get("signals"),
+        now, calendar_rows=ctx.get("calendar_rows"),
+        cards_snapshot=ctx.get("cards") if cards_ok else None,
+        budget=ctx.get("budget"), signals=ctx.get("signals"), paid_allowed=bool(ctx.get("paid_allowed")),
     )
     lines = [digest["title"]]
+    if ctx.get("paid_allowed"):
+        lines.append("⚠ ALLOW_PAID_API=1 — 유료 호출이 허용된 상태예요 (봇 자체는 외부 호출 0)")
+    if ctx.get("cards") is not None and not cards_ok:
+        lines.append(f"⚠ {_cards_rejected_line((ctx.get('cards_check') or {}).get('reason'))} — 카드 금액을 빼고 보여요")
     for warning in (digest.get("warnings") or [])[:3]:
         lines.append(f"⚠ {warning}")
     for sec in digest["sections"]:
@@ -475,12 +535,18 @@ def _briefing_lines(ctx: dict) -> list[str]:
 
 def _weekly_lines(ctx: dict) -> list[str]:
     now = ctx["now"]
+    cards_ok = bool((ctx.get("cards_check") or {}).get("fresh"))
     weekly = weekly_brief.build_weekly(
-        now, calendar_rows=ctx.get("calendar_rows"), cards_snapshot=ctx.get("cards"),
+        now, calendar_rows=ctx.get("calendar_rows"),
+        cards_snapshot=ctx.get("cards") if cards_ok else None,
         budget=ctx.get("budget"), usage_rows=None, signals=ctx.get("signals"),
-        free_plan=ctx.get("free_plan"),
+        free_plan=ctx.get("free_plan"), paid_allowed=bool(ctx.get("paid_allowed")),
     )
     lines = [weekly["title"] + " (미리보기)"]
+    if ctx.get("paid_allowed"):
+        lines.append("⚠ ALLOW_PAID_API=1 — 유료 호출이 허용된 상태예요 (봇 자체는 외부 호출 0)")
+    if ctx.get("cards") is not None and not cards_ok:
+        lines.append(f"⚠ {_cards_rejected_line((ctx.get('cards_check') or {}).get('reason'))} — 카드 금액을 빼고 보여요")
     for warning in (weekly.get("warnings") or [])[:3]:
         lines.append(f"⚠ {warning}")
     for sec in weekly["sections"]:
@@ -510,7 +576,7 @@ def _free_plan_lines(ctx: dict) -> list[str]:
     arch_line = f"- 아카이브 manifest {arch['count']}개"
     if newest:
         arch_line += (f" · 최근 {newest['created_at'][:16].replace('T', ' ')} ({newest.get('channel') or '-'}) · "
-                      f"{'완전' if newest.get('complete') else '불완전'}")
+                      f"{'완전' if newest.get('complete') else ('불완전' if newest.get('verified') else '미검증')}")
     lines.append(arch_line)
     lines.append(f"- 점검표: {'있음' if arch['checklist'] else '없음'} ({archive.CHECKLIST_NAME})")
     return lines
@@ -552,19 +618,38 @@ def truncate_reply(text: str, limit: int = REPLY_MAX_CHARS) -> tuple[str, bool]:
     return text[:cut] + TRUNCATE_SUFFIX, True
 
 
-def sanitize_outbound(reply: str, env: dict | None = None) -> tuple[str, list[dict]]:
-    """응답을 내보내기 전에 이스케이프·멘션 무력화 + 개인정보 검사. 걸리면 응답을 보내지 않는다(fail-closed)."""
+SAFE_PII_TEXT = ("⚠ 응답에 개인정보로 보일 수 있는 값이 있어 보내지 않았어요. "
+                 "(걸림 {n}건 — 값은 표시하지 않아요)")
+
+
+def _sanitize_and_clip(reply: str, env: dict | None, limit: int = REPLY_MAX_CHARS):
+    """원문 PII 검사 → 이스케이프 → 길이 제한(이스케이프 후 기준) → 최종 PII 검사.
+
+    순서를 지킨다: 잘린 조각에서 PII 가 숨어 나오거나, 이스케이프(& → &amp;)로 길이가 다시 늘어나
+    제한을 넘는 일을 막는다. -> (text, findings, truncated)
+    """
     raw = str(reply or "")
-    escaped = html.escape(raw, quote=False)
-    escaped = re.sub(r"!\[", lambda _m: "\\![\u200b", escaped)
     denylist = pii_guard.load_denylist(env)
     findings = pii_guard.scan_text(raw, denylist=denylist, source="bot-reply")
-    if not findings:
-        findings = pii_guard.scan_text(escaped, denylist=denylist, source="bot-reply")
     if findings:
-        return ("⚠ 응답에 개인정보로 보일 수 있는 값이 있어 보내지 않았어요. "
-                f"(걸림 {len(findings)}건 — 값은 표시하지 않아요)"), findings
-    return escaped, []
+        return SAFE_PII_TEXT.format(n=len(findings)), findings, False
+    escaped = html.escape(raw, quote=False)
+    escaped = re.sub(r"!\[", lambda _m: "\\![\u200b", escaped)
+    truncated = False
+    max_len = max(len(TRUNCATE_SUFFIX) + 1, int(limit))
+    if len(escaped) > max_len:
+        escaped = escaped[:max_len - len(TRUNCATE_SUFFIX)] + TRUNCATE_SUFFIX
+        truncated = True
+    findings = pii_guard.scan_text(escaped, denylist=denylist, source="bot-reply")
+    if findings:
+        return SAFE_PII_TEXT.format(n=len(findings)), findings, False
+    return escaped, [], truncated
+
+
+def sanitize_outbound(reply: str, env: dict | None = None) -> tuple[str, list[dict]]:
+    """응답을 내보내기 전에 이스케이프·멘션 무력화 + 개인정보 검사. 걸리면 응답을 보내지 않는다(fail-closed)."""
+    text, findings, _truncated = _sanitize_and_clip(reply, env)
+    return text, findings
 
 
 def parse_allowlist(raw) -> set[str] | None:
@@ -585,6 +670,7 @@ class BotRouter:
         self.enabled = _flag(self.env.get(BOT_COMMANDS_ENABLED_ENV, "0"), BOT_COMMANDS_ENABLED_ENV)
         self.allowed_users = parse_allowlist(self.env.get("BOT_ALLOWED_USERS"))
         self.allowed_channels = parse_allowlist(self.env.get("BOT_ALLOWED_CHANNELS"))
+        self.allowed_teams = parse_allowlist(self.env.get("BOT_ALLOWED_TEAMS"))
         self.cooldown_s = (DEFAULT_COOLDOWN_SECONDS if cooldown_s is None else float(cooldown_s))
         if self.cooldown_s < 0 or self.cooldown_s > MAX_COOLDOWN_SECONDS:
             raise ValueError("cooldown_s")
@@ -607,7 +693,13 @@ class BotRouter:
         while len(self._seen) > DEDUPE_CAP:
             self._seen.popitem(last=False)
 
-    def _gate(self, user: str, channel: str, event_id: str | None, now: datetime) -> str | None:
+    def _slack_allowlists_ready(self) -> bool:
+        """Slack 이벤트는 워크스페이스·사용자·채널 허용 목록이 **모두** 설정돼 있을 때만 실행한다(fail-closed)."""
+        return all(item is not None and len(item) > 0
+                   for item in (self.allowed_teams, self.allowed_users, self.allowed_channels))
+
+    def _gate(self, user: str, channel: str, event_id: str | None, now: datetime, *,
+              extra_keys=()) -> str | None:
         """차단 사유 코드 또는 None(통과). 허용 목록은 설정돼 있으면 fail-closed."""
         if self.allowed_users is not None and user not in self.allowed_users:
             return "unauthorized_user"
@@ -615,9 +707,11 @@ class BotRouter:
             return "unauthorized_channel"
         if not event_id:
             return None
-        if event_id in self._seen:
+        keys = [event_id] + [k for k in extra_keys if k]
+        if any(k in self._seen for k in keys):
             return "duplicate_event"
-        self._remember(event_id, now)
+        for k in keys:
+            self._remember(k, now)
         last = self._last_user.get(user)
         if last is not None and (now - last).total_seconds() < self.cooldown_s:
             return "cooldown"
@@ -632,8 +726,8 @@ class BotRouter:
         return None
 
     def _reply(self, result: dict) -> dict:
-        reply, truncated = truncate_reply(result.get("reply") or "")
-        safe, findings = sanitize_outbound(reply, self.env)
+        # 원문 PII 검사 → 이스케이프 → 길이 제한 → 최종 검사(_sanitize_and_clip) — 절단 후 검사 순서를 없앴다
+        safe, findings, truncated = _sanitize_and_clip(result.get("reply") or "", self.env, REPLY_MAX_CHARS)
         out = dict(result)
         out["reply"] = safe
         out["truncated"] = truncated
@@ -681,16 +775,31 @@ class BotRouter:
         if not user or user == "USLACKBOT" or not channel:
             self.stats["ignored"] += 1
             return {"status": "ignored", "reason": "missing_user_or_channel", "reply": None, "command": None}
+        team = str(team_id or "").strip()
+        # P0 — Slack 이벤트는 워크스페이스·사용자·채널 허용 목록이 모두 설정돼 있을 때만 응답한다
+        if not self._slack_allowlists_ready():
+            self.stats["blocked"] += 1
+            return {"status": "blocked", "reason": "allowlist_unset", "reply": None, "command": None,
+                    "user": user, "channel": channel}
+        if not team:
+            self.stats["blocked"] += 1
+            return {"status": "blocked", "reason": "missing_team", "reply": None, "command": None,
+                    "user": user, "channel": channel}
+        if team not in self.allowed_teams:
+            self.stats["blocked"] += 1
+            return {"status": "blocked", "reason": "unauthorized_team", "reply": None, "command": None,
+                    "user": user, "channel": channel}
         eid = event_id
-        if not eid:
-            ts = event.get("ts")
-            if team_id and channel and ts:
-                eid = f"{team_id}:{channel}:{ts}"
+        ts = event.get("ts")
+        if not eid and team and channel and ts:
+            eid = f"{team}:{channel}:{ts}"
         if not eid:
             self.stats["blocked"] += 1
             return {"status": "blocked", "reason": "missing_event_id", "reply": None, "command": None,
                     "user": user, "channel": channel}
-        reason = self._gate(user, channel, eid, now)
+        # 같은 메시지가 message 와 app_mention 으로 따로 와도 team:channel:ts 로 한 번만
+        ts_key = f"{team}:{channel}:{ts}" if ts else None
+        reason = self._gate(user, channel, eid, now, extra_keys=(ts_key,) if ts_key != eid else ())
         if reason:
             if reason == "duplicate_event":
                 self.stats["duplicate"] += 1
@@ -701,8 +810,14 @@ class BotRouter:
             return {"status": "blocked" if reason.startswith("unauthorized") else "ignored",
                     "reason": reason, "command": None, "reply": None, "event_id": eid,
                     "user": user, "channel": channel}
+        # 명시적 명령이 아닌 일반 대화에는 응답하지 않는다
+        text = str(event.get("text") or "")
+        if normalize_command(text) is None:
+            self.stats["ignored"] += 1
+            return {"status": "ignored", "reason": "not_a_command", "reply": None, "command": None,
+                    "event_id": eid, "user": user, "channel": channel}
         ctx = ctx if ctx is not None else self.context_loader(self.root, self.env, now)
-        res = answer(str(event.get("text") or ""), ctx)
+        res = answer(text, ctx)
         res.update({"status": "replied" if res["ok"] else "unknown_command",
                     "event_id": eid, "user": user, "channel": channel})
         out = self._reply(res)
