@@ -107,13 +107,23 @@ DEFAULT_WATCH_KEYWORDS = (
 )
 DEFAULT_ASSET_SYMBOLS = ("SOX", "GOLD")
 
+PARTIAL_KEYS = ("sources", "fallback_items", "dropped_sources")
 RECORD_KEYS = (
     "id", "category", "label", "value", "unit", "direction", "threshold", "level", "severity",
     "delta", "delta_pct", "title", "url", "source", "published_at", "observed_at",
     "freshness", "stale", "verified", "verification", "dedupe_key",
 )
+#: v23 — 있으면 검증하는 **선택** 필드(없어도 기존 스냅샷처럼 유효). 지금은 출처 간 값 범위(`spread`)뿐이다.
+OPTIONAL_RECORD_KEYS = ("spread",)
+#: v23 다중 출처 값 범위 — 같은 지표를 여러 출처가 줄 때 최저·최고·차이(%)를 숨기지 않고 기록한다.
+#: min/max/spread_pct 는 **신선한 출처의 최신값만**으로 계산하고, 오래된 출처는 stale_sources 로 따로 적는다.
+SPREAD_KEYS = ("min", "max", "spread_pct", "sources", "min_source", "max_source", "threshold_pct",
+               "conflict", "stale_sources")
+SPREAD_WARN_PCT_DEFAULT = 0.3
+SPREAD_WARN_PCT_MAX = 50.0
 QUARANTINE_KEYS = ("index", "id", "reason")
-TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log")
+TOP_KEYS = ("schema", "generated_at", "signals", "quarantined", "stats", "sources", "fetch_log",
+            "partial", "adapters")
 STAT_KEYS = ("received", "accepted", "quarantined", "deduped", "filtered", "superseded")
 FETCH_LOG_KEYS = ("url", "ok", "error", "items", "attempts")
 ALLOWED_CONTENT_TYPES = (
@@ -360,6 +370,15 @@ def load_config(env=None) -> dict:
             raise SignalError(f"{name}: 1~{int(MAX_AGE_LIMITS_HOURS)} 시간 숫자가 필요합니다")
         return number
 
+    # v23 — 다중 출처 값 차이 경고 기준(%). 넘으면 conflict=true 와 경고를 남긴다.
+    spread_raw = env.get("SIGNALS_FX_SPREAD_WARN_PCT")
+    spread_warn_pct = SPREAD_WARN_PCT_DEFAULT
+    if spread_raw is not None and str(spread_raw).strip() != "":
+        number = _finite(spread_raw)
+        if number is None or not 0 < number <= SPREAD_WARN_PCT_MAX:
+            raise SignalError(f"SIGNALS_FX_SPREAD_WARN_PCT: 0 보다 크고 {SPREAD_WARN_PCT_MAX:g} 이하인 숫자가 필요합니다")
+        spread_warn_pct = number
+
     return {
         "fx_rules": rules,
         "alert_keywords": alert_kw,
@@ -367,6 +386,7 @@ def load_config(env=None) -> dict:
         "asset_symbols": symbols,
         "asset_rules": asset_rules,
         "denylist": pii_guard.load_denylist(env),          # JARVIS_PII_DENYLIST — 수집 단계 PII 검사에 같이 쓴다
+        "spread_warn_pct": spread_warn_pct,
         "max_age": {
             "fx": max_age("SIGNALS_FX_MAX_AGE_HOURS", FX_MAX_AGE_HOURS),
             "news": max_age("SIGNALS_NEWS_MAX_AGE_HOURS", NEWS_MAX_AGE_HOURS),
@@ -726,6 +746,97 @@ def _previous_value(previous, sid: str, category: str) -> tuple[float, datetime]
     return None
 
 
+def _spread_summary(group: list[dict], cfg: dict, now: datetime) -> dict | None:
+    """v23 — 같은 지표를 서로 다른 출처가 2곳 이상 줬을 때 최저·최고·차이(%)를 계산한다.
+
+    - 출처별로 **최신 관측 하나**만 쓰고, 그 중에서도 지금 신선한(관신도 기준 이내) 값만 비교한다.
+      오래된 출처(예: 100일 전 관측)는 범위 계산에서 빼고 `stale_sources` 로 따로 적는다.
+    - 출처가 하나뿐이면 None. 차이는 **최저값 대비** %(소수점 3자리)이고,
+      기준(`SIGNALS_FX_SPREAD_WARN_PCT`, 기본 0.3%)을 넘으면 conflict=true 로 정직하게 경고한다.
+    """
+    latest_by_source: dict[str, tuple[dict, datetime]] = {}
+    for rec in group:
+        value = _finite(rec.get("value"))
+        observed = _parse_iso(rec.get("observed_at"))
+        if value is None or value <= 0 or observed is None:
+            continue
+        current = latest_by_source.get(rec["source"])
+        if current is None or observed >= current[1]:
+            latest_by_source[rec["source"]] = (rec, observed)
+    if len(latest_by_source) < 2:
+        return None
+    category = group[-1]["category"]
+    max_age = timedelta(hours=cfg["max_age"][category])
+    fresh: list[dict] = []
+    stale_sources: list[str] = []
+    for source, (rec, observed) in sorted(latest_by_source.items()):
+        if (now - observed) > max_age:
+            stale_sources.append(source)
+        else:
+            fresh.append(rec)
+    if not fresh:
+        return None
+    low_rec = min(fresh, key=lambda r: r["value"])
+    high_rec = max(fresh, key=lambda r: r["value"])
+    low, high = float(low_rec["value"]), float(high_rec["value"])
+    spread_pct = round((high - low) / low * 100, 3)
+    threshold = cfg["spread_warn_pct"]
+    return {
+        "min": low, "max": high, "spread_pct": spread_pct, "sources": len(fresh),
+        "min_source": low_rec["source"], "max_source": high_rec["source"],
+        "threshold_pct": threshold, "conflict": spread_pct > threshold,
+        "stale_sources": sorted(stale_sources),
+    }
+
+
+def _safe_source_names(names: list, denylist=()) -> list[str]:
+    """출처 이름 중 개인정보(PII·금지어) 검사를 통과한 것만 — 걸리면 이름을 숨긴다(개수만 알린다)."""
+    safe = []
+    for name in names:
+        text = str(name)
+        if pii_guard.scan_text(text, denylist=denylist, source="spread-source"):
+            continue
+        safe.append(text)
+    return safe
+
+
+def spread_warning(rec: dict, *, env=None, denylist=None) -> str | None:
+    """v23 — 출처 간 차이·오래된 출처 제외를 알리는 한 줄(아니면 None). 출처 이름은 PII 검사를 통과한 것만 보여 준다."""
+    spread = rec.get("spread")
+    if not isinstance(spread, dict):
+        return None
+    stale = spread.get("stale_sources") or []
+    if spread.get("conflict") is True:
+        line = (f"⚠ {rec.get('label')} 출처 {spread.get('sources')}곳 값 차이가 {spread.get('spread_pct'):g}% "
+                f"({spread.get('min'):g}~{spread.get('max'):g}) — 기준 {spread.get('threshold_pct'):g}% 초과, "
+                "한 숫자만 믿지 말고 범위로 보세요")
+        if stale:
+            line += f" · 오래된 출처 {len(stale)}곳은 범위에서 제외"
+        return line
+    if stale:
+        if denylist is None:
+            denylist = pii_guard.load_denylist(env)
+        safe = _safe_source_names(stale, denylist)
+        shown = f"({', '.join(safe[:2])})" if len(safe) == len(stale) else "(이름 숨김)"
+        return (f"ℹ {rec.get('label')} 오래된 출처 {len(stale)}곳{shown}은 값 비교에서 제외 — "
+                f"신선한 출처 {spread.get('sources')}곳만 범위 계산")
+    return None
+
+
+def partial_warning(partial: dict) -> str:
+    """v23 — 부분 갱신 한 줄(복구 못 한 출처도 정직하게)."""
+    sources = partial.get("sources") or []
+    fb = int(partial.get("fallback_items") or 0)
+    dropped = partial.get("dropped_sources") or []
+    if fb and not dropped:
+        return f"시그널 부분 갱신 — 실패한 출처 {len(sources)}곳은 직전 신선 데이터 {fb}건으로 유지 (값이 다소 오래될 수 있음)"
+    if fb and dropped:
+        return (f"시그널 부분 갱신 — 실패한 출처 {len(sources)}곳 중 {fb}건은 직전 신선 데이터로 유지, "
+                f"복구 불가 {len(dropped)}곳은 이번 브리핑에서 빠졌습니다")
+    return (f"시그널 부분 갱신 — 실패한 출처 {len(dropped)}곳은 신선한 직전 데이터가 없어 "
+            "이번 브리핑에서 빠졌습니다")
+
+
 def collect_payloads(payloads, *, now: datetime | None = None, env=None, previous=None,
                      fetch_log=None) -> dict:
     """원본 항목 묶음 → 신선·검증 레코드와 격리 목록. 네트워크를 쓰지 않는다(순수 함수).
@@ -813,6 +924,9 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
     accepted: list[dict] = []
     for sid, group in sorted(by_id.items()):
         group.sort(key=lambda r: r["observed_at"])
+        # v23 — 같은 시각(5분 창)에 0.5% 넘게 다른 값은 기존대로 모순으로 격리한다(한 순간의 상반된 값).
+        #    반면 시각이 다른 여러 출처의 값 차이(주말·갱신 시차)는 버리지 않고 아래에서
+        #    최저·최고·차이(spread)로 기록하고 기준(기본 0.3%)을 넘을 때만 경고한다.
         contradiction = False
         for i in range(len(group)):
             for j in range(i + 1, len(group)):
@@ -833,6 +947,9 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
                 index += 1
             continue
         latest = dict(group[-1])
+        spread = _spread_summary(group, cfg, now)
+        if spread is not None:
+            latest["spread"] = spread
         if len(group) > 1:
             deduped += len(group) - 1
         latest_time = _parse_iso(latest["observed_at"])
@@ -877,6 +994,10 @@ def collect_payloads(payloads, *, now: datetime | None = None, env=None, previou
     if quarantined:
         detail = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
         warnings.append(f"시그널 {len(quarantined)}건을 검증에서 제외했어요 ({detail})")
+    for rec in accepted:
+        warning = spread_warning(rec, denylist=cfg.get("denylist") or ())
+        if warning:
+            warnings.append(warning)
     if prev_invalid:
         warnings.append("이전 시그널 스냅샷이 검증을 통과하지 못해 델타를 쓰지 않았습니다")
     if not accepted:
@@ -1060,18 +1181,30 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _default_http_get(url: str, timeout_s: float, max_bytes: int, connect_ip: str):
-    """공인 IP 핀 고정 HTTPS GET — 리다이렉트 자동 추적 없음, 응답 크기 상한, 프록시 환경변수 무시."""
+CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since")
+
+
+def _default_http_get(url: str, timeout_s: float, max_bytes: int, connect_ip: str, extra_headers=None):
+    """공인 IP 핀 고정 HTTPS GET — 리다이렉트 자동 추적 없음, 응답 크기 상한, 프록시 환경변수 무시.
+
+    v23 — `extra_headers` 로 If-None-Match·If-Modified-Since (ETag/Last-Modified 조건부 요청)만 허용한다.
+    """
     parts = urlsplit(url)
     host = parts.hostname or ""
     target = parts.path or "/"
     if parts.query:
         target += "?" + parts.query
     headers = {
-        "User-Agent": "jarvis-daemon-signals/20 (read-only)",
+        "User-Agent": "jarvis-daemon-signals/23 (read-only)",
         "Accept": "application/json, application/xml, application/rss+xml, application/atom+xml, text/xml;q=0.9",
         "Connection": "close",
     }
+    for raw_name, raw_value in (extra_headers or {}).items():
+        name = str(raw_name).strip().lower()
+        value = str(raw_value)
+        if name not in CONDITIONAL_HEADERS or not value or len(value) > 512 or re.search(r"[\r\n]", value):
+            continue
+        headers[{"if-none-match": "If-None-Match", "if-modified-since": "If-Modified-Since"}[name]] = value
     conn = _PinnedHTTPSConnection(host, connect_ip, timeout_s=timeout_s, context=ssl.create_default_context())
     try:
         conn.request("GET", target, headers=headers)
@@ -1122,7 +1255,7 @@ class PublicFetcher:
                  max_bytes: int = MAX_FEED_BYTES, max_attempts: int = MAX_ATTEMPTS,
                  backoff_s: float = 1.0, max_backoff_s: float = 30.0, min_interval_s: float = 1.0,
                  max_redirects: int = MAX_REDIRECTS, http_get=None, resolver=None, sleep=time.sleep,
-                 monotonic=time.monotonic):
+                 monotonic=time.monotonic, url_guard=None):
         if not 1 <= max_attempts <= 5 or max_redirects < 0 or max_redirects > 5:
             raise ValueError("fetcher config")
         if min_interval_s < 0 or backoff_s < 0:
@@ -1134,13 +1267,33 @@ class PublicFetcher:
         self._custom_get = http_get                     # 테스트·리플레이용 주입(실운영은 None → 핀 고정 IP 연결)
         self.resolver = resolver                        # 호스트 → IP 목록(기본 socket.getaddrinfo)
         self.sleep, self.monotonic = sleep, monotonic
+        self.url_guard = url_guard                      # v23 — 어댑터 레지스트리 허용 도메인 검사(모든 리다이렉트 홉에 적용)
         self._last: dict[str, float] = {}
         self.calls = 0
+        self._custom_get_headers = False
+        if http_get is not None:
+            try:
+                import inspect
 
-    def _do_get(self, url: str, connect_ip: str):
+                self._custom_get_headers = len(inspect.signature(http_get).parameters) >= 4
+            except (TypeError, ValueError):
+                self._custom_get_headers = False
+
+    def _do_get(self, url: str, connect_ip: str, extra_headers=None):
         if self._custom_get is not None:
+            if self._custom_get_headers:
+                return self._custom_get(url, self.timeout_s, self.max_bytes, dict(extra_headers or {}))
             return self._custom_get(url, self.timeout_s, self.max_bytes)
-        return _default_http_get(url, self.timeout_s, self.max_bytes, connect_ip)
+        return _default_http_get(url, self.timeout_s, self.max_bytes, connect_ip, extra_headers)
+
+    def _check_guard(self, url: str, provider: str, host: str, now: datetime) -> None:
+        """v23 — 허용 도메인 가드. 거부하면 회로 실패로 세지 않고 FetchError('domain_not_allowed') 로 멈짓는다."""
+        if self.url_guard is None:
+            return
+        try:
+            self.url_guard(url)
+        except SignalError:
+            raise self._fail(provider, host, now, "domain_not_allowed", count=False) from None
 
     def _resolve_host(self, host: str, provider: str, now: datetime) -> str:
         """호스트 → 검증된 공인 IP. DNS 가 사설·루프백·링크로컬 IP 를 주면 거부(SSRF·재바인딩 방지)."""
@@ -1171,7 +1324,8 @@ class PublicFetcher:
             self.breaker.record_failure(provider, now, error=kind)
         return FetchError(kind, status=status)
 
-    def fetch(self, url: str, *, now: datetime | None = None) -> dict:
+    def fetch(self, url: str, *, now: datetime | None = None, etag: str | None = None,
+              last_modified: str | None = None) -> dict:
         now = _kst(now)
         try:
             current = validate_public_url(url)
@@ -1179,17 +1333,23 @@ class PublicFetcher:
             raise FetchError("unsafe_url") from None
         host = (urlsplit(current).hostname or "").lower()
         provider = self._provider(host)
+        self._check_guard(current, provider, host, now)
         if self.breaker is not None and self.breaker.is_open(provider, now):
             raise FetchError("circuit_open")
         self._throttle(host)
         connect_ip = self._resolve_host(host, provider, now)
         attempts = redirects = 0
         last_error = "network"
+        extra_headers = {}
+        if isinstance(etag, str) and etag.strip():
+            extra_headers["if-none-match"] = etag.strip()[:512]
+        if isinstance(last_modified, str) and last_modified.strip():
+            extra_headers["if-modified-since"] = last_modified.strip()[:128]
         while attempts < self.max_attempts:
             attempts += 1
             self.calls += 1
             try:
-                status, headers, body = self._do_get(current, connect_ip)
+                status, headers, body = self._do_get(current, connect_ip, extra_headers)
             except FetchError as exc:
                 last_error = exc.kind
                 if exc.kind == "size":
@@ -1224,9 +1384,18 @@ class PublicFetcher:
                     host = new_host
                     provider = self._provider(host)
                     self._throttle(host)
+                self._check_guard(current, provider, host, now)        # 리다이렉트 목적지도 허용 도메인이어야 한다
                 connect_ip = self._resolve_host(host, provider, now)   # 매 홉 DNS 새로 확인·공인 IP 만
                 continue
 
+            if status == 304 and extra_headers:
+                # v23 — 조건부 요청 결과 바뀐 내용 없음. 본문 없음 · 회로는 성공으로 닫는다.
+                if self.breaker is not None:
+                    self.breaker.record_success(provider)
+                return {"url": url, "final_url": current, "status": 304, "not_modified": True,
+                        "content_type": "", "body": b"", "attempts": attempts, "redirects": redirects,
+                        "etag": headers.get("etag") or headers.get("ETag"),
+                        "last_modified": headers.get("last-modified") or headers.get("Last-Modified")}
             if status == 429:
                 if attempts < self.max_attempts:
                     wait = _retry_after_seconds(headers.get("retry-after") or headers.get("Retry-After"),
@@ -1250,7 +1419,9 @@ class PublicFetcher:
             if self.breaker is not None:
                 self.breaker.record_success(provider)
             return {"url": url, "final_url": current, "status": 200, "content_type": media, "body": body,
-                    "attempts": attempts, "redirects": redirects}
+                    "attempts": attempts, "redirects": redirects,
+                    "etag": headers.get("etag") or headers.get("ETag"),
+                    "last_modified": headers.get("last-modified") or headers.get("Last-Modified")}
         raise self._fail(provider, host, now, last_error)
 
 
@@ -1333,7 +1504,7 @@ def _collection_warnings(snapshot: dict, fetch_log: list[dict]) -> list[str]:
 def _check_record(rec, idx: int, cfg: dict) -> None:
     if not isinstance(rec, dict):
         raise SignalError(f"signals[{idx}]: 객체가 필요합니다")
-    extra = sorted(k for k in rec if k not in RECORD_KEYS)
+    extra = sorted(k for k in rec if k not in RECORD_KEYS and k not in OPTIONAL_RECORD_KEYS)
     missing = [k for k in RECORD_KEYS if k not in rec]
     if extra:
         raise SignalError(f"signals[{idx}]: 화이트리스트 밖 필드 {', '.join(extra)}")
@@ -1390,7 +1561,10 @@ def _check_record(rec, idx: int, cfg: dict) -> None:
         if level is not None and (isinstance(level, bool) or not isinstance(level, int) or level < 0 or level > 10):
             raise SignalError(f"signals[{idx}].level: 0~10 정수 또는 null")
         _check_market_rules(rec, idx, category, value, level, cfg)
+        _check_spread(rec, idx, category, value, cfg)
     else:  # news
+        if "spread" in rec:
+            raise SignalError(f"signals[{idx}].spread: 뉴스 레코드는 spread 를 가질 수 없습니다")
         if rec.get("published_at") is None:
             raise SignalError(f"signals[{idx}].published_at: 뉴스 레코드는 발행 시각이 필수입니다")
         title = rec.get("title")
@@ -1456,6 +1630,53 @@ def _check_market_rules(rec: dict, idx: int, category: str, value: float, level,
             raise SignalError(f"signals[{idx}]: 기준이 없는 지표는 threshold/direction/level 이 null 이어야 합니다")
         if rec.get("severity") != "info":
             raise SignalError(f"signals[{idx}].severity: 기준이 없는 지표는 info 여야 합니다")
+
+
+def _check_spread(rec: dict, idx: int, category: str, value: float, cfg: dict) -> None:
+    """v23 — 선택 필드 `spread` 검증: 키·범위·차이 계산·기준/conflict 일치를 수집 때와 같은 규칙으로 다시 본다."""
+    if "spread" not in rec or rec.get("spread") is None:
+        return
+    spread = rec["spread"]
+    if not isinstance(spread, dict):
+        raise SignalError(f"signals[{idx}].spread: 객체가 필요합니다")
+    keys = set(spread)
+    if keys != set(SPREAD_KEYS):
+        raise SignalError(f"signals[{idx}].spread: 키가 {', '.join(SPREAD_KEYS)} 와 정확히 같아야 합니다")
+    low, high = _finite(spread.get("min")), _finite(spread.get("max"))
+    if low is None or high is None or low <= 0 or high <= 0 or low > high:
+        raise SignalError(f"signals[{idx}].spread: min/max 는 0 보다 큰 숫자이고 min <= max 여야 합니다")
+    if not (low <= value <= high):
+        raise SignalError(f"signals[{idx}].spread: value 가 min~max 범위 밖입니다")
+    pct = _finite(spread.get("spread_pct"))
+    expected_pct = round((high - low) / low * 100, 3)
+    if pct is None or pct < 0 or abs(pct - expected_pct) > 1e-9:
+        raise SignalError(f"signals[{idx}].spread.spread_pct: min/max 로 계산한 {expected_pct} 와 다릅니다")
+    sources = spread.get("sources")
+    if isinstance(sources, bool) or not isinstance(sources, int) or sources < 1 or sources > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread.sources: 1 이상의 정수(신선한 출처 수)가 필요합니다")
+    if sources == 1 and not (low == high == value and pct == 0):
+        raise SignalError(f"signals[{idx}].spread: 신선한 출처가 1곳이면 min=max=value 이고 차이 0 이어야 합니다")
+    if sources >= 2 and low == high and (pct != 0 or not (low == value)):
+        raise SignalError(f"signals[{idx}].spread: 출처 여러 곳의 값이 같으면 차이 0·value=그 값이어야 합니다")
+    stale = spread.get("stale_sources")
+    if not isinstance(stale, list) or len(stale) > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread.stale_sources: 출처 이름 목록이 필요합니다")
+    seen_stale: set[str] = set()
+    for name in stale:
+        if not isinstance(name, str) or not name.strip() or len(name) > MAX_SOURCE or name in seen_stale:
+            raise SignalError(f"signals[{idx}].spread.stale_sources: 비어 있지 않은 짧은 출처 이름만(중복 금지)")
+        seen_stale.add(name)
+    if sources + len(seen_stale) > MAX_ITEMS:
+        raise SignalError(f"signals[{idx}].spread: 출처 수가 너무 많습니다")
+    for key in ("min_source", "max_source"):
+        src = spread.get(key)
+        if not isinstance(src, str) or not src.strip() or len(src) > MAX_SOURCE:
+            raise SignalError(f"signals[{idx}].spread.{key}: 출처 이름(짧은 문자열)이 필요합니다")
+    threshold = _finite(spread.get("threshold_pct"))
+    if threshold is None or threshold != cfg["spread_warn_pct"]:
+        raise SignalError(f"signals[{idx}].spread.threshold_pct: 현재 기준({cfg['spread_warn_pct']:g})과 다릅니다")
+    if spread.get("conflict") is not bool(pct > threshold):
+        raise SignalError(f"signals[{idx}].spread.conflict: 차이 {pct}% > 기준 {threshold:g}% 판정과 다릅니다")
 
 
 def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
@@ -1548,11 +1769,46 @@ def validate_signals(data, *, now: datetime | None = None, env=None) -> dict:
             stale += 1
         else:
             fresh += 1
+    adapters_map = data.get("adapters")
+    if adapters_map is not None:
+        if not isinstance(adapters_map, dict) or not 1 <= len(adapters_map) <= MAX_ITEMS:
+            raise SignalError("signals.adapters: 어댑터 id → 설정 지문 객체가 필요합니다")
+        for key, value in adapters_map.items():
+            if (not isinstance(key, str) or not 1 <= len(key) <= 40
+                    or not all(ch.isalnum() or ch in "_-." for ch in key)):
+                raise SignalError("signals.adapters: 어댑터 id 가 올바르지 않습니다")
+            if not isinstance(value, str) or not 8 <= len(value) <= 64 or any(c not in "0123456789abcdef" for c in value):
+                raise SignalError("signals.adapters: 설정 지문(소문자 hex)이 필요합니다")
     warnings: list[str] = []
+    partial = data.get("partial")
+    if partial is not None:
+        if (not isinstance(partial, dict) or not {"sources", "fallback_items"} <= set(partial)
+                or not set(partial) <= set(PARTIAL_KEYS)):
+            raise SignalError("signals.partial: sources·fallback_items·dropped_sources 만 있어야 합니다")
+        p_sources = partial["sources"]
+        if (not isinstance(p_sources, list) or not 1 <= len(p_sources) <= MAX_ITEMS
+                or any(not isinstance(x, str) or not x.strip() or len(x) > MAX_SOURCE for x in p_sources)
+                or len(set(p_sources)) != len(p_sources)):
+            raise SignalError("signals.partial.sources: 출처 이름 목록(중복 없음)이 필요합니다")
+        fb = partial["fallback_items"]
+        if isinstance(fb, bool) or not isinstance(fb, int) or not 0 <= fb <= MAX_ITEMS * 4:
+            raise SignalError("signals.partial.fallback_items: 0 이상의 정수가 필요합니다")
+        dropped = partial.get("dropped_sources", [])
+        if (not isinstance(dropped, list) or len(dropped) > MAX_ITEMS
+                or any(not isinstance(x, str) or not x.strip() or len(x) > MAX_SOURCE for x in dropped)
+                or len(set(dropped)) != len(dropped) or not set(dropped) <= set(p_sources)):
+            raise SignalError("signals.partial.dropped_sources: sources 의 부분집합(중복 없음)이어야 합니다")
+        if fb == 0 and not dropped:
+            raise SignalError("signals.partial: 복구 건수 0 이면 dropped_sources 가 있어야 합니다")
+        warnings.append(partial_warning(partial))
     if stale:
         warnings.append(f"시그널 스냅샷에 오래된 항목 {stale}건이 있습니다 — 쓰지 마세요(다시 수집)")
     if future:
         warnings.append(f"시그널 스냅샷에 미래 시각 항목 {future}건이 있습니다 — 검증할 수 없어 제외합니다")
+    for rec in records:
+        warning = spread_warning(rec, denylist=cfg.get("denylist") or ())
+        if warning:
+            warnings.append(warning)
     return {"signals": len(records), "fresh": fresh, "stale": stale, "future": future,
             "quarantined": len(quarantined), "warnings": warnings}
 
@@ -1686,6 +1942,13 @@ def render_signal_line(rec: dict) -> str:
         if rec.get("delta") is not None:
             sign = "+" if rec["delta"] >= 0 else ""
             head += f" · 변동 {sign}{rec['delta']:g} ({sign}{rec['delta_pct']:g}%)"
+        spread = rec.get("spread")
+        if isinstance(spread, dict):
+            if spread.get("conflict"):
+                head += (f" · ⚠ 출처 {spread.get('sources')}곳 차이 {spread.get('spread_pct'):g}% "
+                         f"({spread.get('min'):g}~{spread.get('max'):g})")
+            if spread.get("stale_sources"):
+                head += f" · 오래된 출처 {len(spread['stale_sources'])}곳 제외"
     else:
         head = f"[{sev} {rec['severity']}] {rec.get('title') or '(제목 없음)'}"
     head += f" · 출처 {rec['source']} · {str(when)[:16].replace('T', ' ')} · {rec['url']}"

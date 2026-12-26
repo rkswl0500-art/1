@@ -1,0 +1,68 @@
+# v23 — 실전 라이브 시그널 어댑터 레지스트리 (예시 템플릿)
+#
+#   · 여기 적힌 allowed_domains(와 어댑터별 allowed_domains)의 공개 https 주소만 읽습니다.
+#     리다이렉트도 매 홉 같은 허용 목록으로 다시 검사합니다.
+#   · url 을 실제로 쓰고 싶은 공개 피드 주소로 바꾸세요. example.com 주소는 자리표시자라
+#     실제로 돌리면 dns_failed 로 실패하며, 그때는 기존 스냅샷을 그대로 둡니다.
+#   · 실네트워크 수집은 .env 에 SIGNALS_ENABLED=1 이 있을 때만. 오프라인 픽스처로 시험하려면
+#     `--refresh-before-brief --signals-fixture-dir <폴더>` (파일 이름: <adapter id>.json 또는 .xml).
+#   · 비밀값(API 키·토큰)이 필요한 주소는 넣지 마세요. 민감한 쿼리 파라미터가 있는 URL 은 거부됩니다.
+schema: 1
+
+# 전역 허용 도메인 — 이 도메인과 그 하위 도메인(*.example.com)만 허용
+allowed_domains:
+  - example.com
+
+# 가져오기 상한 (기본값과 같음 · 생략 가능)
+limits:
+  timeout_s: 10
+  max_bytes: 262144
+  max_attempts: 3
+  backoff_s: 1.0
+  max_backoff_s: 30.0
+  min_interval_s: 1.0
+  max_redirects: 3
+
+adapters:
+  # ① 단일 환율 JSON — {"rate": 1332.78, "updated_at": "2026-12-26T06:47:00+09:00"}
+  - id: fx-usd-krw-a
+    template: fx_json
+    url: https://fx.example.com/usd-krw.json
+    source: 공개 환율 A
+    pair: USD/KRW
+    rate_field: rate
+    time_field: updated_at
+    time_format: iso
+    unit: 원
+
+  # ② 다른 출처의 환율 JSON — 시간이 unix 초, 값이 중첩 경로(rates.KRW)인 경우.
+  #    같은 지표를 두 출처가 주면 최저·최고·차이(%)를 함께 기록하고 0.3% 넘으면 경고합니다.
+  - id: fx-usd-krw-b
+    template: fx_json
+    url: https://fx-rates.example.org/latest.json
+    source: 공개 환율 B
+    allowed_domains:
+      - example.org
+    pair: USD/KRW
+    rate_field: rates.KRW
+    time_field: time_last_update_unix
+    time_format: unix
+    unit: 원
+
+  # ③ RSS 2.0 / Atom 뉴스 피드 — 제목·링크·발행 시각만 꺼내 키워드로 거릅니다
+  - id: news-semis-rss
+    template: rss
+    url: https://news.example.com/semiconductors/rss.xml
+    source: 공개 반도체 뉴스 RSS
+
+  # ④ 공개 정책·법안 상태 JSON — 항목마다 {title, status, status_date, url}
+  #    "제목 — 상태" 뉴스 시그널로 바꿉니다(상태 날짜가 발행 시각).
+  - id: bill-export-controls
+    template: bill_status
+    url: https://policy.example.com/bills/export-controls.json
+    source: 공개 법안 상태
+    items_path: items
+    title_field: title
+    status_field: status
+    date_field: status_date
+    url_field: url
