@@ -47,6 +47,7 @@ RECORD_KEYS = frozenset({"id", "tag", "note", "source", "created_at", "updated_a
 REQUIRED_KEYS = ("id", "tag", "note", "created_at", "updated_at")
 ID_RE = re.compile(r"^mem-[0-9a-f]{8}$")
 SOURCE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
 
 #: 토큰·비밀번호 모양 — 종류 이름만 돌려주고 값은 절대 남기지 않는다.
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
@@ -73,14 +74,14 @@ def _iso(when: datetime) -> str:
 
 
 def _parse_iso(value) -> datetime | None:
-    if not value:
+    if not value or not isinstance(value, str) or not ISO_RE.fullmatch(value):
         return None
     try:
-        dt = datetime.fromisoformat(str(value))
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=KST)
+        return None
     return dt.astimezone(KST)
 
 
@@ -110,11 +111,12 @@ def _norm(note: str) -> str:
     return re.sub(r"\s+", " ", str(note or "").strip()).casefold()
 
 
-def check_source(source: str) -> dict:
+def check_source(source: str, env: dict | None = None) -> dict:
+    """source 검증 — 형식(영문·숫자·_.-)과 같은 개인정보·금지 문자열 정책(env DENYLIST 포함)을 쓴다."""
     text = str(source if source is not None else "cli").strip()
     if not SOURCE_RE.fullmatch(text):
         return {"ok": False, "reason": "source 는 영문·숫자·_.- 1~40자만 허용합니다", "kinds": []}
-    return validate_note(text, {})
+    return validate_note(text, env)
 
 
 def validate_note(note: str, env: dict | None = None) -> dict:
@@ -155,9 +157,11 @@ def _check_record(rec, lineno: int, env: dict | None) -> None:
     source = rec.get("source", "cli")
     if not isinstance(source, str) or not SOURCE_RE.fullmatch(source):
         raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: source 형식 오류 — 원본을 보존하고 중단합니다")
-    if check_source(source)["ok"] is False or validate_note(rec["note"], env)["ok"] is False:
+    if check_source(source, env)["ok"] is False or validate_note(rec["note"], env)["ok"] is False:
         raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: 개인정보·비밀값 검사를 통과하지 못함 — 원본을 보존하고 중단합니다")
-    if "count" in rec and (not isinstance(rec["count"], int) or rec["count"] < 1):
+    if _parse_iso(rec["created_at"]) is None or _parse_iso(rec["updated_at"]) is None:
+        raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: created_at·updated_at 은 엄격한 ISO 날짜여야 합니다 — 원본을 보존하고 중단합니다")
+    if "count" in rec and (not isinstance(rec["count"], int) or isinstance(rec["count"], bool) or rec["count"] < 1):
         raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: count 형식 오류 — 원본을 보존하고 중단합니다")
     if rec.get("expires_at") is not None and _parse_iso(rec["expires_at"]) is None:
         raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: expires_at 형식 오류 — 원본을 보존하고 중단합니다")
@@ -175,6 +179,18 @@ def _check_path(path: Path) -> None:
         raise MemoryStoreError(str(exc)) from None
 
 
+def _check_lock_path(lock_path: Path) -> None:
+    """잠금 파일 경로도 똑같이 보호한다 — 심볼릭 링크·디렉터리 거부, Git 비무시 경로 거부."""
+    if lock_path.is_symlink():
+        raise MemoryStoreError("기억 저장소 잠금 경로가 심볼릭 링크입니다 — 거부합니다")
+    if lock_path.exists() and not lock_path.is_file():
+        raise MemoryStoreError("기억 저장소 잠금 경로가 일반 파일이 아닙니다 — 거부합니다")
+    try:
+        archive.ensure_safe_out(lock_path.parent)
+    except ValueError as exc:
+        raise MemoryStoreError(str(exc)) from None
+
+
 class MemoryStore:
     """0600 JSONL 개인 기억 저장소 — 파일 하나 · LLM 0 · 네트워크 0."""
 
@@ -186,6 +202,11 @@ class MemoryStore:
     @property
     def lock_path(self) -> Path:
         return self.path.with_name(self.path.name + ".lock")
+
+    def _check_paths(self) -> None:
+        """ 잠금 파일·폴더를 만들기 **전에** 저장소와 잠금 경로를 모두 검사한다."""
+        _check_path(self.path)
+        _check_lock_path(self.lock_path)
 
     def _lock(self) -> FileLock:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -206,6 +227,7 @@ class MemoryStore:
         if raw and not raw.endswith("\n"):
             raise MemoryStoreError("기억 저장소가 완전한 JSONL 형식이 아닙니다 — 원본을 보존하고 중단합니다")
         out: list[dict] = []
+        seen: set[str] = set()
         for lineno, line in enumerate(raw.splitlines(), 1):
             if not line.strip():
                 continue
@@ -214,6 +236,9 @@ class MemoryStore:
             except ValueError:
                 raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: JSON 손상 — 원본을 보존하고 중단합니다") from None
             _check_record(rec, lineno, self.env)
+            if rec["id"] in seen:
+                raise MemoryStoreError(f"기억 저장소 {lineno}번째 줄: 중복 id — 원본을 보존하고 중단합니다")
+            seen.add(rec["id"])
             out.append(rec)
         return out
 
@@ -247,7 +272,7 @@ class MemoryStore:
         now = _kst(now)
         if tag not in TAGS:
             return {"ok": False, "error": f"알 수 없는 태그 — {'|'.join(TAGS)} 중 하나", "kinds": []}
-        src_check = check_source(source)
+        src_check = check_source(source, self.env)
         if not src_check["ok"]:
             return {"ok": False, "error": src_check["reason"], "kinds": src_check["kinds"]}
         text = re.sub(r"\s+", " ", str(note or "").strip())
@@ -265,29 +290,39 @@ class MemoryStore:
             if not (0 < ttl <= MAX_TTL_HOURS):
                 return {"ok": False, "error": f"ttl-hours 는 0 초과 {MAX_TTL_HOURS} 이하", "kinds": []}
             expires_at = _iso(now + timedelta(hours=ttl))
+        self._check_paths()            # 잠금 파일·폴더를 만들기 전에 저장소·잠금 경로를 먼저 검사
+        if dry_run:                    # 드라이런은 락·폴더·파일을 만들지 않는다
+            return self._remember_apply(self._read_all(), text=text, tag=tag, source=source, now=now,
+                                        expires_at=expires_at, dry_run=True)
         with self._lock():
-            all_records = self._read_all()
-            live = [r for r in all_records if not _expired(r, now)]
-            norm = _norm(text)
-            for rec in live:
-                if rec.get("tag") == tag and _norm(rec.get("note", "")) == norm:
-                    rec["updated_at"] = _iso(now)
-                    rec["count"] = int(rec.get("count") or 1) + 1
-                    if expires_at:
-                        rec["expires_at"] = expires_at
-                    if not dry_run:
-                        self._save(all_records, now)
-                    return {"ok": True, "record": rec, "deduped": True, "kinds": [], "dry_run": dry_run}
-            existing_ids = {str(r.get("id")) for r in all_records}
+            return self._remember_apply(self._read_all(), text=text, tag=tag, source=source, now=now,
+                                        expires_at=expires_at, dry_run=False)
+
+    def _remember_apply(self, all_records: list[dict], *, text: str, tag: str, source: str, now: datetime,
+                        expires_at: str | None, dry_run: bool) -> dict:
+        live = [r for r in all_records if not _expired(r, now)]
+        norm = _norm(text)
+        for rec in live:
+            if rec.get("tag") == tag and _norm(rec.get("note", "")) == norm:
+                updated = dict(rec)
+                updated["updated_at"] = _iso(now)
+                updated["count"] = int(rec.get("count") or 1) + 1
+                if expires_at:
+                    updated["expires_at"] = expires_at
+                if not dry_run:
+                    rec.update(updated)
+                    self._save(all_records, now)
+                return {"ok": True, "record": updated, "deduped": True, "kinds": [], "dry_run": dry_run}
+        existing_ids = {str(r.get("id")) for r in all_records}
+        mem_id = "mem-" + secrets.token_hex(4)
+        while mem_id in existing_ids:
             mem_id = "mem-" + secrets.token_hex(4)
-            while mem_id in existing_ids:
-                mem_id = "mem-" + secrets.token_hex(4)
-            rec = {"id": mem_id, "tag": tag, "note": text, "source": str(source).strip(),
-                   "created_at": _iso(now), "updated_at": _iso(now), "count": 1, "expires_at": expires_at}
+        rec = {"id": mem_id, "tag": tag, "note": text, "source": str(source).strip(),
+               "created_at": _iso(now), "updated_at": _iso(now), "count": 1, "expires_at": expires_at}
+        if not dry_run:
             all_records.append(rec)
-            if not dry_run:
-                self._save(all_records, now)
-            return {"ok": True, "record": rec, "deduped": False, "kinds": [], "dry_run": dry_run}
+            self._save(all_records, now)
+        return {"ok": True, "record": rec, "deduped": False, "kinds": [], "dry_run": dry_run}
 
     def recall(self, query: str = "", *, now: datetime | None = None, limit: int = 5) -> list[dict]:
         now = _kst(now)
@@ -310,16 +345,22 @@ class MemoryStore:
 
     def forget(self, memory_id: str, *, now: datetime | None = None, dry_run: bool = False) -> dict:
         now = _kst(now)
+        if not isinstance(memory_id, str) or not ID_RE.fullmatch(memory_id):
+            return {"ok": False, "error": "기억 ID 형식이 올바르지 않습니다 (mem-xxxxxxxx)", "removed": None}
+        self._check_paths()
+        if dry_run:
+            return self._forget_apply(self._read_all(), memory_id, now=now, dry_run=True)
         with self._lock():
-            all_records = self._read_all()
-            hit = next((r for r in all_records if r.get("id") == memory_id), None)
-            if hit is None:
-                return {"ok": False, "error": f"기억 {memory_id[:30]} 을(를) 찾지 못했습니다", "removed": None}
-            remaining = [r for r in all_records if r.get("id") != memory_id]
-            if not dry_run:
-                _check_path(self.path)
-                self._save(remaining, now)
-            return {"ok": True, "removed": {"id": hit["id"], "tag": hit["tag"]}, "dry_run": dry_run}
+            return self._forget_apply(self._read_all(), memory_id, now=now, dry_run=False)
+
+    def _forget_apply(self, all_records: list[dict], memory_id: str, *, now: datetime, dry_run: bool) -> dict:
+        hit = next((r for r in all_records if r.get("id") == memory_id), None)
+        if hit is None:
+            return {"ok": False, "error": f"기억 {memory_id} 을(를) 찾지 못했습니다", "removed": None}
+        remaining = [r for r in all_records if r.get("id") != memory_id]
+        if not dry_run:
+            self._save(remaining, now)
+        return {"ok": True, "removed": {"id": hit["id"], "tag": hit["tag"]}, "dry_run": dry_run}
 
     def summary(self, now: datetime | None = None, max_chars: int = SUMMARY_MAX_CHARS) -> str:
         now = _kst(now)

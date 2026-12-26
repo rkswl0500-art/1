@@ -2701,6 +2701,35 @@ def digest_cli(args):
     print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 외부 호출 0회")
 
 
+#: v27 — 기억 명령과 동시에 지정하면 안 되는 다른 작업 플래그(attr, flag)
+_OTHER_ACTION_FLAGS = (
+    ("pii_scan", "--pii-scan"), ("write_env_template", "--write-env-template"),
+    ("init_env_check", "--init-env-check"), ("update_card", "--update-card"), ("update_budget", "--update-budget"),
+    ("render_status", "--render-status"), ("connectors", "--connectors"), ("shift_plan", "--shift-plan"),
+    ("proactive", "--proactive"), ("weekly", "--weekly"), ("pipeline_dry_run", "--pipeline-dry-run"),
+    ("validate_signals", "--validate-signals"), ("collect_signals", "--collect-signals"),
+    ("refresh_before_brief", "--refresh-before-brief"), ("ask", "--ask"), ("bot_dry_run", "--bot-dry-run"),
+    ("build_snapshots", "--build-snapshots"), ("validate_snapshots", "--validate-snapshots"),
+    ("digest", "--digest"), ("fallback_approve", "--fallback-approve"), ("set_owner_mode", "--set-owner-mode"),
+    ("check_deploy", "--check-deploy"), ("verify_archive", "--verify-archive"),
+    ("free_plan_checklist", "--free-plan-checklist"), ("free_plan_prep", "--free-plan-prep"),
+    ("rollback_switches", "--rollback-switches"), ("archive_all", "--archive-all"), ("archive", "--archive"),
+    ("doctor", "--doctor"), ("replay", "--replay"), ("replay_v10", "--replay-v10"),
+    ("replay_v11", "--replay-v11"), ("replay_week", "--replay-week"), ("replay_v22", "--replay-v22"),
+    ("replay_v26", "--replay-v26"), ("once", "--once"),
+)
+
+
+def _other_action_flags(args) -> list[str]:
+    """v27 — 기억 명령과 함께 쓰면 안 되는 다른 작업 플래그 이름만 돌려준다."""
+    out: list[str] = []
+    for attr, flag in _OTHER_ACTION_FLAGS:
+        val = getattr(args, attr, None)
+        if val not in (None, False):
+            out.append(flag)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
@@ -2919,6 +2948,13 @@ def main():
     parser.add_argument("--pipeline-export", action="store_true",
                         help="--pipeline-dry-run 첫 단계로 gog --readonly 캘린더 export 실행(읽기 전용)")
     args = parser.parse_args()
+    _mem_main = [args.remember is not None, args.recall is not None, args.forget is not None,
+                 bool(args.context_summary)]
+    if sum(_mem_main) == 1:
+        _conflicts = _other_action_flags(args)
+        if _conflicts:
+            print(f"기억 명령 은(는) 다른 작업 명령과 함께 쓸 수 없습니다: {', '.join(_conflicts)}")
+            raise SystemExit(2)
     if args.pii_scan is not None:
         pii_cli(args)
         return

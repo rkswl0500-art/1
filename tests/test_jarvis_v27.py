@@ -140,11 +140,36 @@ def test_corrupt_existing_file_blocks_save_and_preserves_original(tmp_path):
     with pytest.raises(memory_store.MemoryStoreError):
         other.remember("새 메모", "fact", now=NOW)
     assert foreign_file.read_text(encoding="utf8") == "내 소중한 다른 파일 내용\n"
-    # 5) 심볼릭 링크 거부
+    # 5) 심볼릭 링크 거부 (드라이런 포함 · 잠금 파일도 만들지 않는다)
     link = tmp_path / "link.jsonl"
     link.symlink_to(foreign_file)
     with pytest.raises(memory_store.MemoryStoreError):
-        memory_store.MemoryStore(tmp_path, {}, path=link).remember("새 메모", "fact", now=NOW)
+        memory_store.MemoryStore(tmp_path, {}, path=link).remember("새 메모", "fact", now=NOW, dry_run=True)
+    assert not (tmp_path / (link.name + ".lock")).exists()
+    # 6) 잠금 경로가 심볼릭 링크면 잠금·저장 전에 거부
+    lock_target = tmp_path / "lock-target"
+    lock_target.write_text("x", encoding="utf8")
+    (tmp_path / "mem.jsonl.lock").symlink_to(lock_target)
+    with pytest.raises(memory_store.MemoryStoreError):
+        memory_store.MemoryStore(tmp_path, {}, path=tmp_path / "mem.jsonl").remember("메모", "fact", now=NOW)
+    assert not (tmp_path / "mem.jsonl").exists() and lock_target.read_text(encoding="utf8") == "x"
+    (tmp_path / "mem.jsonl.lock").unlink()
+    # 7) created_at·updated_at 엄격 ISO + 중복 ID 거부
+    base = {"id": "mem-12345678", "tag": "fact", "note": "정상", "created_at": "2026-12-26T22:00:00+09:00",
+            "updated_at": "2026-12-26T22:00:00+09:00"}
+    bad_date = json.dumps({**base, "created_at": "어제 밤 카드 4111"}) + "\n"
+    store.path.write_text(bad_date, encoding="utf8")
+    with pytest.raises(memory_store.MemoryStoreError):
+        store.remember("새 메모", "fact", now=NOW)
+    assert store.path.read_text(encoding="utf8") == bad_date
+    dup_id = json.dumps(base) + "\n" + json.dumps({**base, "note": "다른 메모"}) + "\n"
+    store.path.write_text(dup_id, encoding="utf8")
+    with pytest.raises(memory_store.MemoryStoreError):
+        store.active(now=NOW)
+    # 8) source 도 같은 DENYLIST 정책(env 포함)
+    denied = memory_store.MemoryStore(tmp_path, {"JARVIS_PII_DENYLIST": "badword"})
+    denied.path = tmp_path / "denied.jsonl"
+    assert denied.remember("메모", "fact", now=NOW, source="badword")["ok"] is False
 
 
 def test_concurrent_saves_do_not_lose_records(tmp_path):
@@ -191,7 +216,7 @@ def test_memory_cli_end_to_end_and_guards(tmp_path):
     p = run("--remember", "외출 전 충전기 챙기기", "--tag", "pref", "--memory-now", "2026-12-26T22:30:00+09:00",
             "--dry-run")
     assert p.returncode == 0 and "미리보기" in p.stdout
-    assert not (tmp_path / "state" / "memory.jsonl").exists()       # 드라이런은 저장하지 않는다
+    assert not (tmp_path / "state").exists()                         # 드라이런은 폴더·잠금 파일도 만들지 않는다
     p = run("--remember", "외출 전 충전기 챙기기", "--tag", "pref", "--memory-now", "2026-12-26T22:30:00+09:00")
     assert p.returncode == 0, p.stderr
     assert "기억 저장" in p.stdout and "mem-" in p.stdout
@@ -204,11 +229,18 @@ def test_memory_cli_end_to_end_and_guards(tmp_path):
     # 검색어 원문(PII 모양)을 출력으로 되풀이하지 않는다
     p = run("--recall", CARD)
     assert p.returncode == 0 and "4111" not in p.stdout
-    # 잘못된 ISO · 보조 인자 단독 · 상호 배타 · 태그 누락
+    # 잘못된 ISO · 보조 인자 단독 · 상호 배타 · 태그 누락 · 다른 작업 명령과의 동시 지정 거부
     assert run("--recall", "x", "--memory-now", "not-a-date").returncode == 2
     assert run("--memory-path", "state/mem.jsonl").returncode == 2
     assert run("--remember", "a", "--tag", "pref", "--recall", "a").returncode == 2
     assert run("--remember", "태그 없음").returncode == 2
+    assert run("--remember", "a", "--tag", "pref", "--rollback-switches").returncode == 2
+    assert run("--remember", "a", "--tag", "pref", "--archive").returncode == 2
+    # 잘못된 --forget 인자는 형식부터 검증하고 입력값을 출력하지 않는다
+    p = run("--forget", "카드 " + CARD)
+    assert p.returncode == 2 and "4111" not in p.stdout and "형식" in p.stdout
+    p = run("--forget", "mem-deadbeef")
+    assert p.returncode == 2 and "찾지 못했" in p.stdout
     # --memory-path 로 기존 일반 파일을 덮어쓰지 않는다 (Git 저장소 밖 파일도 형식 검증)
     foreign = tmp_path / "foreign.txt"
     foreign.write_text("원본\n", encoding="utf8")
