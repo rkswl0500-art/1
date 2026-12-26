@@ -1568,6 +1568,12 @@ def rollback_switches_cli(args):
         print(f"롤백 미확인 — 아직 활성: {', '.join(result['active']) or '없음'} · 세 스위치 모두 0 아님")
         raise SystemExit(1)
     print(f"롤백 완료: {path} — DIGEST_BRIEFING=0 · PROACTIVE=0 · WEEKLY_BRIEF=0 (dotenv 파싱 확인)")
+    # v19 보강 — 시스템 환경변수는 load_dotenv 가 덮어쓰지 않는다: 켜짐으로 남아 있으면 경고(자동 재시작은 하지 않는다)
+    overridden = [key for key in switches.SWITCH_KEYS
+                  if str(os.environ.get(key) or "").strip().lower() in switches.TRUTHY]
+    if overridden:
+        print(f"주의: 지금 환경변수에 {', '.join(overridden)} 이(가) 켜짐으로 설정돼 있습니다 — "
+              f"load_dotenv 는 기존 환경변수를 덮어쓰지 않으므로 데몬을 켜기 전에 시스템 환경변수에서 지우세요")
 
 
 def free_plan_prep_cli(args):

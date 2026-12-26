@@ -112,17 +112,19 @@ Stop-ScheduledTask -TaskName jarvis-daemon; Start-ScheduledTask -TaskName jarvis
 - [ ] '지난 7일 근무시간(조회 범위 검증)' · '다음 주 3교대 합계' · `⚠ 근무 충돌` 줄 — 일반 일정 제목은 `일정` 으로 익명화돼 나오는지
 - [ ] 카드·예산 스냅샷이 오래됐으면 '없음 — 건너뜀'으로 솔직하게 나오는지(지어내지 않음)
 
-## 롤백 — 한 줄 (데몬 중지 → `--rollback-switches` → 0 확인 시에만 재시작)
+## 롤백 — 한 줄 (데몬 중지 → `--rollback-switches` → **자동 재시작 없음**: 직접 확인 후 재시작)
 
 > Windows PowerShell 5.1 의 `Get-Content`/`Set-Content` 는 UTF-8 `.env` 를 깨뜨릴 수 있고 문자열 검색은 `PROACTIVE = "true"` 같은 줄을 놓칩니다.
-> 그래서 롤백은 jarvis 자신(`--rollback-switches`)이 합니다: ① 데몬을 멈추고 ② `.env` 에서 세 스위치(`DIGEST_BRIEFING`·`PROACTIVE`·`WEEKLY_BRIEF`)의 **모든 줄**(공백·따옴표·중복 포함)을 지우고 각각 `KEY=0` 한 줄로 다시 써 UTF-8(무BOM) 로 원자적 저장 ③ **dotenv 파싱 결과**로 세 키가 각각 정확히 `0` 인지 확인(활성으로 읽히는 값 1·true·yes·on 이 하나라도 남으면 종료 코드 1) ④ **0 이 확인된 경우에만** 데몬을 다시 켭니다. 오류·미확인이면 **재시작하지 않고** 중지 상태로 둡니다.
+> 그래서 롤백은 jarvis 자신(`--rollback-switches`)이 합니다: `.env` 에서 세 스위치(`DIGEST_BRIEFING`·`PROACTIVE`·`WEEKLY_BRIEF`)의 **모든 줄**(공백·따옴표·중복 포함)을 지우고 각각 `KEY=0` 한 줄로 다시 써 UTF-8(무BOM) 로 원자적 저장한 뒤 **dotenv 파싱 결과**로 세 키가 각각 정확히 `0` 인지 확인합니다.
+> **데몬은 자동으로 다시 켜지 않습니다** — `load_dotenv()` 는 이미 있는 **시스템(사용자/컴퓨터) 환경변수**를 덮어쓰지 않기 때문에, 시스템 환경변수에 `PROACTIVE=true` 등이 남아 있으면 `.env` 가 0 이어도 데몬은 켜진 상태로 돌아갑니다. 운영자가 아래를 확인한 뒤 직접 재시작하세요.
 
 ```powershell
-Stop-ScheduledTask -TaskName jarvis-daemon; &\.\.venv\Scripts\python.exe -m debate.jarvis --rollback-switches; if ($LASTEXITCODE -eq 0) { Start-ScheduledTask -TaskName jarvis-daemon; Write-Host '[롤백 완료] 세 스위치 0 확인 · 데몬 재시작' } else { Write-Host '[중지 상태 유지] 롤백 미확인 — .env 를 직접 확인하세요' -ForegroundColor Red; exit 1 }
+Stop-ScheduledTask -TaskName jarvis-daemon; & .\.venv\Scripts\python.exe -m debate.jarvis --rollback-switches; [Environment]::GetEnvironmentVariable('DIGEST_BRIEFING','User'), [Environment]::GetEnvironmentVariable('PROACTIVE','User'), [Environment]::GetEnvironmentVariable('WEEKLY_BRIEF','User'), [Environment]::GetEnvironmentVariable('DIGEST_BRIEFING','Machine'), [Environment]::GetEnvironmentVariable('PROACTIVE','Machine'), [Environment]::GetEnvironmentVariable('WEEKLY_BRIEF','Machine')
 ```
 
-- 실패했을 때: `Start-ScheduledTask` 가 오류면 `.env` 를 열어(UTF-8) 위 세 줄을 손으로 `=0` 으로 바꾸고 다시 시작합니다.
-- 한 단계만 되돌리려면 같은 한 줄에서 그 스위치만 `=0` 으로 바꿉니다(이미 0 인 줄은 그대로).
+- 위 출력(User·Machine 각 세 줄)이 모두 비어 있거나 `0` 이면 안전합니다 → 운영자가 직접 `.\scripts\register.ps1 -Mode Task` 또는 `Start-ScheduledTask -TaskName jarvis-daemon` 로 다시 켭니다.
+- 시스템 환경변수에 `1`·`true` 등이 남아 있으면 지웁니다(예: `[Environment]::SetEnvironmentVariable('PROACTIVE',$null,'User')` · 관리자 PowerShell 에서 `'Machine'`) → 새 PowerShell 창에서 다시 확인한 뒤 재시작합니다.
+- 한 단계만 되돌리려면 같은 `--rollback-switches` 가 세 스위치를 모두 0 으로 만듭니다 — 일부만 켜고 싶으면 재시작 전에 `.env` 에서 그 줄만 `=1` 로 바꿉니다.
 - 자동 시작을 끄려면: `Disable-ScheduledTask -TaskName jarvis-daemon` · 완전히 빼려면 `Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false`.
 - 롤백해도 이미 쌓인 스냅샷·아카이브·원장은 그대로 남습니다(지우지 않습니다).
 

@@ -302,12 +302,15 @@ def test_go_live_checklist_has_three_stages_execution_scope_and_safe_rollback():
     assert "원장" in text and "승인" in text
     assert "## 1단계" in text and "## 2단계" in text and "## 3단계" in text
     assert text.index("## 1단계") < text.index("## 2단계") < text.index("## 3단계") < text.index("## 롤백")
-    # 롤백 한 줄: 데몬 중지 → jarvis --rollback-switches(dotenv 파싱으로 세 스위치=0 확인) → 0 일 때만 재시작
+    # 롤백 한 줄: 데몬 중지 → jarvis --rollback-switches(dotenv 파싱으로 세 스위치=0 확인) → 자동 재시작 없음(운영자가 환경변수 확인 후 직접)
     rb = text[text.index("## 롤백"):]
     rb_line = next(line for line in rb.splitlines() if line.startswith("Stop-ScheduledTask -TaskName jarvis-daemon;"))
     assert rb_line.index("Stop-ScheduledTask") < rb_line.index("--rollback-switches")
-    assert rb_line.index("--rollback-switches") < rb_line.index("if ($LASTEXITCODE -eq 0) { Start-ScheduledTask")
-    assert "exit 1" in rb and "재시작하지 않고" in rb and "롤백 미확인" in rb       # 오류·미확인 → 재시작 차단
+    assert "& .\\.venv\\Scripts\\python.exe -m debate.jarvis --rollback-switches" in rb_line   # 경로 정확히 & .\.venv\Scripts\python.exe
+    assert "Start-ScheduledTask" not in rb_line                                  # 자동 재시작을 하지 않는다
+    assert "if ($LASTEXITCODE" not in rb_line and "exit 1" not in rb_line      # 자동 재시작·실패 분기 없음
+    assert "자동으로 다시 켜지 않습니다" in rb and "load_dotenv" in rb and "환경변수" in rb
+    assert "GetEnvironmentVariable" in rb_line                                  # 운영자가 시스템 환경변수를 확인
     assert "Set-Content .env" not in rb and "Get-Content .env" not in rb      # 인코딩 깨질 수 있는 방식 금지
     assert "Where-Object" not in rb and "-replace" not in rb      # 문자열 검색/치환으로 판정하지 않는다
     assert "dotenv 파싱" in rb
@@ -446,3 +449,12 @@ def test_rollback_switches_cli_exit_codes(tmp_path):
                             str(other)], cwd=str(tmp_path), capture_output=True, text=True, encoding="utf8",
                            timeout=120)
     assert proc2.returncode == 0 and switches.all_zero(other.read_text(encoding="utf8")) is True
+    # 시스템 환경변수에 PROACTIVE=true 가 있으면(.env 는 0 이어도) 경고를 출력한다 — load_dotenv 가 덮어쓰지 않음
+    third = tmp_path / "third.env"
+    third.write_text("PROACTIVE=1\n", encoding="utf8")
+    env = dict(os.environ, PROACTIVE="true")
+    proc3 = subprocess.run([sys.executable, "-m", "debate.jarvis", "--rollback-switches", "--rollback-env",
+                            str(third)], cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf8",
+                           timeout=120)
+    assert proc3.returncode == 0 and "환경변수에 PROACTIVE" in proc3.stdout and "덮어쓰지 않으므로" in proc3.stdout
+    assert switches.all_zero(third.read_text(encoding="utf8")) is True
