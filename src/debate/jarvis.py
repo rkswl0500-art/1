@@ -1690,6 +1690,81 @@ def weekly_cli(args):
     print(f"Slack Block 호환: blocks {len(blocks['blocks'])}개 · 일요일 21:00 창 {window} · 외부 호출 0회")
 
 
+def pii_cli(args):
+    """--pii-scan: 개인정보 유출 방지 스캔(파일·디렉토리 + 선택적 git 이력). 값은 출력하지 않는다."""
+    from . import pii_guard
+
+    root = Path.cwd()
+    if (root / ".env").exists():
+        load_dotenv(root / ".env", encoding="utf-8-sig")     # 먼저 .env 를 환경에 올린 뒤 복사 — JARVIS_PII_DENYLIST 가 빠지지 않게
+    env = dict(os.environ)
+    paths = [Path(p) for p in (args.pii_scan or [])] or [root]
+    result = pii_guard.scan_paths(paths, root=root, env=env, denylist=args.pii_deny,
+                                  explicit=bool(args.pii_scan))
+    history = pii_guard.scan_git_history(root, env=env, denylist=args.pii_deny) if args.pii_history else None
+    print(pii_guard.render_report(result, history=history))
+    ok = result["ok"] and (history is None or history.get("ok", True))
+    raise SystemExit(0 if ok else 1)
+
+
+def status_cli(args):
+    """--render-status: 제로 의존성 로컬 상태 대시보드 HTML 한 장(외부 CDN/JS 0 · 외부 호출 0)."""
+    from . import daily_digest, status_page
+
+    root = Path.cwd()
+    if (root / ".env").exists():
+        load_dotenv(root / ".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    now = datetime.now(calendar.KST)
+    if args.status_now:
+        try:
+            now = datetime.fromisoformat(args.status_now.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail2("--status-now: ISO 시각이 아닙니다")
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=calendar.KST)
+        now = now.astimezone(calendar.KST)
+
+    def _load(path, label):
+        try:
+            return daily_digest.load_json(path)
+        except daily_digest.DigestInputError as exc:
+            _fail2(f"{label}: {exc}")
+
+    cal = _load(args.status_calendar, "--status-calendar") if args.status_calendar else status_page.AUTO
+    cards = _load(args.status_cards, "--status-cards") if args.status_cards else status_page.AUTO
+    budget = status_page.AUTO
+    if args.status_budget:
+        try:
+            budget = status_page.load_budget_snapshot(args.status_budget, env, now)
+        except snapshots.SnapshotError as exc:
+            _fail2(f"--status-budget: {exc}")
+        if budget is None:
+            _fail2("--status-budget: 파일이 없습니다")
+    model = status_page.collect_status(
+        now, root, env, calendar_rows=cal, cards_snapshot=cards, budget_snapshot=budget,
+        do_doctor=not args.status_no_doctor,
+    )
+    html_text = status_page.render_html(model)
+    pii = status_page.pii_check_html(html_text, env)
+    out = Path(args.status_out or f"reports/status-{now:%Y-%m-%d}.html")
+    if not out.is_absolute():
+        out = root / out
+    if pii:
+        # 개인정보 의심이 있으면 파일을 쓰지 않는다 — 값은 출력하지 않고 줄·종류만
+        print("  ⚠ 개인정보 의심(값 미출력): " + ", ".join(f"{f['line']} ({f['kind']})" for f in pii[:5]))
+        print("  대시보드를 저장하지 않았습니다 — JARVIS_PII_DENYLIST·스냅샷을 확인하세요 (종료 코드 2)")
+        raise SystemExit(2)
+    try:
+        status_page.write_status(out, html_text)
+    except (ValueError, OSError) as exc:
+        _fail2(f"대시보드 저장 오류: {exc}")
+    doctor_n = len(model.get("doctor") or [])
+    print(f"자비스 상태 대시보드: {out} ({len(html_text):,} bytes · 인라인 CSS+SVG · 외부 CDN/JS 0 · 외부 호출 0회)")
+    print(f"  섹션: 엔진 상태 · 3교대 타임라인 · 카드 실적 · 예산 게이지 · 능동 알림/폴백 큐 · Slack 무료 플랜 · doctor {doctor_n}항목")
+    print("  개인정보(HTML) 검사: 0건")
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
@@ -1821,7 +1896,25 @@ def main():
                         help="--weekly 캘린더를 조회한 범위의 시작(주간 근무시간·다음 주 합계 판정용 — 끝과 함께)")
     parser.add_argument("--weekly-coverage-end", default=None, metavar="ISO",
                         help="--weekly 캘린더를 조회한 범위의 끝(시작과 함께)")
+    parser.add_argument("--pii-scan", nargs="*", metavar="PATH", default=None,
+                        help="개인정보(PII) 스캔: 전화·이메일·카드(Luhn)·주민번호 모양·금지 문자열 (기본: 현재 폴더, 외부 호출 0)")
+    parser.add_argument("--pii-history", action="store_true", help="--pii-scan 에서 과거 git 커밋의 추가 줄도 검사(보고만)")
+    parser.add_argument("--pii-deny", default=None, metavar="단어,단어", help="--pii-scan 금지 문자열(쉼표 구분) — JARVIS_PII_DENYLIST 에 더함")
+    parser.add_argument("--render-status", action="store_true",
+                        help="로컬 상태 대시보드 HTML 한 장 생성(인라인 CSS+SVG · 외부 CDN/JS 0 · 외부 호출 0)")
+    parser.add_argument("--status-out", default=None, metavar="PATH", help="--render-status 출력 HTML 경로 (기본 reports/status-날짜.html)")
+    parser.add_argument("--status-now", default=None, metavar="ISO", help="--render-status 기준 시각")
+    parser.add_argument("--status-calendar", default=None, metavar="FILE", help="--render-status 캘린더 행 JSON")
+    parser.add_argument("--status-cards", default=None, metavar="FILE", help="--render-status 카드 스냅샷 JSON")
+    parser.add_argument("--status-budget", default=None, metavar="FILE", help="--render-status 예산 스냅샷 JSON")
+    parser.add_argument("--status-no-doctor", action="store_true", help="--render-status 에서 doctor 진단 생략")
     args = parser.parse_args()
+    if args.pii_scan is not None:
+        pii_cli(args)
+        return
+    if args.render_status:
+        status_cli(args)
+        return
     if args.connectors:
         connectors_cli(args)
         return

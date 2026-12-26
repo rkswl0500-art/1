@@ -234,7 +234,7 @@ def test_api_warning_rules():
     assert monitor.api_warning(mail("promo@random.example", "OpenAI quota sale")) is None
     assert monitor.api_warning(mail("noreply@openai.com", "Welcome to ChatGPT")) is None
     # 표시 이름 위조·비슷한 도메인은 통과시키지 않는다 (실제 주소의 도메인을 정확히 비교)
-    assert monitor.api_warning(mail("OpenAI Billing <attacker@evil-openai.com>", "usage limit")) is None
+    assert monitor.api_warning(mail("OpenAI Billing <attacker@evil-openai.example>", "usage limit")) is None
     assert monitor.api_warning(mail("billing@openai.com.evil.example", "usage limit")) is None
     assert monitor.api_warning(mail("billing@groq.com.attacker.example", "usage limit")) is None
     # 진짜 서브도메인은 허용

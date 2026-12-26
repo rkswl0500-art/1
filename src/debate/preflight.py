@@ -18,7 +18,7 @@ import subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import archive, notify
+from . import archive, notify, pii_guard
 from .config import FREE_TIER_PRESETS, execution_mode
 
 STATUS_MARK = {"ok": "✓", "warn": "!", "fail": "✗"}
@@ -425,6 +425,24 @@ def run_preflight(root: Path | str, env, mode: str | None = None) -> list[dict]:
                              "git rm --cached <파일> 로 추적을 끊고 .gitignore 를 확인하세요 — 노출된 토큰은 폐기·재발급하세요"))
     else:
         checks.append(_check("민감 파일 Git 추적", "ok", "추적 중인 .env·.env.*·state·logs·archive·.eml 없음"))
+    # v15: 개인정보(PII) 스캔 — 전화·이메일·카드(Luhn)·주민번호 모양·금지 문자열. 값은 쓰지 않는다.
+    pii = pii_guard.scan_repository(root, env=env)
+    if pii["ok"]:
+        checks.append(_check("개인정보(PII) 스캔", "ok",
+                             f"파일 {pii['scanned_files']}개에서 전화·이메일·카드·주민번호·금지 문자열 없음"))
+    else:
+        parts = []
+        if pii["findings"]:
+            where = ", ".join(f"{f['file']}:{f['line']} ({f['kind']})" for f in pii["findings"][:8])
+            more = f" 외 {len(pii['findings']) - 8}건" if len(pii["findings"]) > 8 else ""
+            parts.append(f"발견 {len(pii['findings'])}건: {where}{more}")
+        if pii["errors"]:
+            where = ", ".join(f"{e['file']} ({e['error']})" for e in pii["errors"][:5])
+            parts.append(f"읽지 못한 파일 {pii['errors_total']}개: {where}")
+        if pii["limit_hit"]:
+            parts.append(f"파일 수 한도 {pii['max_files']}개 초과 — 전부 검사하지 못함")
+        checks.append(_check("개인정보(PII) 스캔", "fail", " ; ".join(parts),
+                             "실제 개인정보는 .env·로컬 전용 파일로 옮기고 공개 레포에 남기지 마세요 (값은 출력하지 않음)"))
     return checks
 
 
