@@ -1,0 +1,532 @@
+"""v15 — 제로 의존성 로컬 상태 대시보드(한 장짜리 HTML) — 외부 CDN/JS 라이브러리 0 · 인라인 CSS + 인라인 SVG.
+
+  python -m debate.jarvis --render-status [--status-out PATH] [--status-now ISO]
+      [--status-calendar FILE] [--status-cards FILE] [--status-budget FILE] [--status-no-doctor]
+
+한 장에: 엔진 상태·임대 주체 · 오늘/이번 주 3교대 타임라인(SVG) · 카드 실적 프로그레스 바 ·
+API 토큰/USD 게이지 · 능동 알림·폴백 큐 · Slack 무료 플랜 D-day · doctor 체크 배지.
+
+원칙
+  - 외부 요청 0: `<link>`·`<script src>`·`@import`·외부 이미지 없음. CSP meta
+    `default-src 'none'; style-src 'unsafe-inline'; img-src data:` 를 넣는다.
+  - 데이터에서 온 모든 문자열은 html.escape 로 이스케이프한다.
+  - 데이터가 없으면 "데이터 없음"으로 표시한다 — Mock·임의 값으로 채우지 않는다.
+  - 출력물은 로컬 전용(실데이터 포함 가능). Git 저장소 안이면 무시된(ignored) 경로에만 쓴다
+    (archive.ensure_safe_out). 렌더 결과는 pii_guard.scan_text 로 한 번 더 확인한다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import os
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from . import archive, daily_digest, doctor, lease, pii_guard, shifts
+from .watchers.calendar import KST
+
+CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+AUTO = object()
+DEFAULT_FREE_PLAN_DATE = "2027-01-02"          # dobi 워크스페이스 Slack 무료 플랜 전환일 (env SLACK_FREE_PLAN_DATE 로 바꿈)
+DEFAULT_DAILY_TOKENS = 100000
+DEFAULT_DAILY_USD = "1"
+SHIFT_COLORS = {"오피스": "#3b82f6", "데이": "#16a34a", "나이트": "#7c3aed"}
+TIMELINE_DAYS = 7
+SVG_W = 980
+SVG_LABEL_W = 52
+SVG_DAY_H = 30
+SVG_PAD = 14
+
+
+def _esc(value) -> str:
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _kst(now: datetime | None) -> datetime:
+    now = now or datetime.now(KST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=KST)
+    return now.astimezone(KST)
+
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    out = []
+    try:
+        text = path.read_text(encoding="utf8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            out.append(item)
+    return out
+
+
+def _clip(text, limit: int) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+# ── 데이터 모으기 ─────────────────────────────────────────────────────────────
+def collect_status(now: datetime | None = None, root: Path | str | None = None, env: dict | None = None, *,
+                   calendar_rows=AUTO, cards_snapshot=AUTO, budget_snapshot=AUTO,
+                   doctor_checks=AUTO, free_plan_date: str | None = None, do_doctor: bool = True) -> dict:
+    """대시보드에 그릴 값 묶음. 입력이 없으면 "없음"으로 둔다(지어내지 않는다)."""
+    now = _kst(now)
+    root = Path(root) if root is not None else Path.cwd()
+    env = dict(os.environ) if env is None else env
+    snapshot_dir = Path((env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots").strip())
+    if not snapshot_dir.is_absolute():
+        snapshot_dir = root / snapshot_dir
+    notes: list[str] = []
+
+    # 엔진 상태·임대 주체
+    mode = lease.read_mode(root)
+    lease_raw = _read_json(root / "state" / "lease.json", None)
+    lease_info = None
+    if isinstance(lease_raw, dict):
+        lease_info = {"owner": lease_raw.get("owner"), "heartbeat_at": lease_raw.get("heartbeat_at"),
+                      "ttl_s": lease_raw.get("ttl_s")}
+    processed = _read_json(root / "state" / "processed.json", None)
+    if not isinstance(processed, dict):
+        processed = {}
+    jobs = processed.get("jobs") if isinstance(processed.get("jobs"), dict) else {}
+    done = processed.get("done") if isinstance(processed.get("done"), list) else []
+    engine = {
+        "mode": mode or "미설정 (pc 기본)",
+        "lease": lease_info,
+        "hold": bool(processed.get("hold")),
+        "jobs": len(jobs),
+        "deferred": sum(1 for j in jobs.values() if isinstance(j, dict) and j.get("deferred")),
+        "done": len(done),
+        "processed_present": bool(processed),
+    }
+
+    # 3교대 (캘린더 스냅샷)
+    rows = calendar_rows
+    if rows is AUTO:
+        cal = _read_json(snapshot_dir / "calendar.json", None)
+        rows = cal if isinstance(cal, list) else None
+        if rows is None:
+            notes.append(f"캘린더 스냅샷 없음 ({snapshot_dir.name}/calendar.json)")
+    plan = None
+    try:
+        plan = shifts.plan(rows if rows is not None else None, now)
+    except (ValueError, KeyError, TypeError) as exc:
+        notes.append(f"캘린더 스냅샷을 읽지 못함: {type(exc).__name__}")
+
+    # 카드·고정비 (스냅샷)
+    cards_raw = cards_snapshot
+    if cards_raw is AUTO:
+        snap = _read_json(snapshot_dir / "cards.json", None)
+        cards_raw = snap if isinstance(snap, dict) else None
+        if cards_raw is None:
+            notes.append(f"카드 스냅샷 없음 ({snapshot_dir.name}/cards.json)")
+    cards = None
+    try:
+        cards = daily_digest.card_summary(cards_raw, now) if cards_raw is not None else None
+    except (daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+        notes.append(f"카드 스냅샷을 읽지 못함: {type(exc).__name__}")
+    cards_age_hours = None
+    if cards and cards.get("provided") and cards.get("as_of") is not None:
+        cards_age_hours = round((now - _kst(cards["as_of"])).total_seconds() / 3600, 1)
+
+    # 예산 (살아 있는 state/budget.json)
+    if budget_snapshot is AUTO:
+        live = _read_json(root / "state" / "budget.json", None)
+        budget_raw = live if isinstance(live, dict) else None
+        if budget_raw is None:
+            notes.append("예산 상태 없음 (state/budget.json)")
+    else:
+        budget_raw = budget_snapshot
+    budget = None
+    if isinstance(budget_raw, dict):
+        try:
+            tokens = float(budget_raw.get("tokens") or 0)
+            usd = float(str(budget_raw.get("usd") or "0"))
+            limit_tokens = float(env.get("DAILY_TOKENS") or budget_raw.get("limit_tokens") or DEFAULT_DAILY_TOKENS)
+            limit_usd = float(str(env.get("DAILY_USD") or budget_raw.get("limit_usd") or DEFAULT_DAILY_USD))
+            budget = {
+                "day": budget_raw.get("day"), "today_ok": budget_raw.get("day") == now.date().isoformat(),
+                "tokens": int(tokens), "limit_tokens": int(limit_tokens),
+                "usd": str(budget_raw.get("usd") or "0"), "limit_usd": str(env.get("DAILY_USD")
+                                                                           or budget_raw.get("limit_usd")
+                                                                           or DEFAULT_DAILY_USD),
+                "pct_tokens": round(tokens / limit_tokens * 100, 1) if limit_tokens > 0 else None,
+                "pct_usd": round(usd / limit_usd * 100, 1) if limit_usd > 0 else None,
+                "paused": bool(budget_raw.get("paused")), "warned": bool(budget_raw.get("warned")),
+            }
+        except (TypeError, ValueError):
+            notes.append("예산 상태를 읽지 못함")
+
+    # 능동 알림·폴백 큐
+    proactive_records = []
+    pro = processed.get("proactive") if isinstance(processed.get("proactive"), dict) else {}
+    recs = pro.get("records") if isinstance(pro.get("records"), dict) else {}
+    for tid, rec in recs.items():
+        if not isinstance(rec, dict):
+            continue
+        proactive_records.append({
+            "id": tid, "type": rec.get("type"), "score": rec.get("score"),
+            "last_attempt": rec.get("last_attempt"), "last_delivered": rec.get("last_delivered"),
+            "cancelled_at": rec.get("cancelled_at"),
+        })
+    proactive_records.sort(key=lambda r: str(r.get("last_attempt") or ""), reverse=True)
+    proactive_jobs = []
+    for key, job in jobs.items():
+        if isinstance(job, dict) and job.get("notice") == "proactive":
+            proactive_jobs.append({"key": key, "body": _clip(job.get("body"), 120),
+                                   "deferred": bool(job.get("deferred"))})
+    fb_state = _read_json(root / "state" / "fallback.json", None)
+    fb_entries = _read_jsonl(root / "logs" / "fallback" / "queue.jsonl")
+    fb_counts: dict[str, int] = {}
+    for e in fb_entries:
+        st = str(e.get("status") or "?")
+        fb_counts[st] = fb_counts.get(st, 0) + 1
+    fb_pending = [{"id": e.get("id"), "key": e.get("key"), "status": e.get("status"),
+                   "priority": e.get("priority"), "attempts": e.get("attempts"),
+                   "text": _clip(e.get("text"), 120)}
+                  for e in fb_entries if e.get("status") in {"queued", "ambiguous"}]
+    fallback = {
+        "active": bool(isinstance(fb_state, dict) and fb_state.get("fallback_active")),
+        "next_probe_at": fb_state.get("next_probe_at") if isinstance(fb_state, dict) else None,
+        "counts": fb_counts, "pending": fb_pending[-8:], "pending_total": len(fb_pending),
+        "entries_total": len(fb_entries),
+    }
+
+    # Slack 무료 플랜 D-day
+    transition = free_plan_date or (env.get("SLACK_FREE_PLAN_DATE") or "").strip() or DEFAULT_FREE_PLAN_DATE
+    free_plan = None
+    try:
+        report = archive.free_plan_report(now, transition=transition)
+        free_plan = {"transition": report.get("transition"), "boundary": report.get("boundary"),
+                     "days_left": report.get("days_left"), "transitioned": report.get("transitioned"),
+                     "warnings": report.get("warnings") or []}
+    except ValueError:
+        notes.append("무료 플랜 전환일 형식 오류")
+
+    # doctor 체크 배지 (오프라인 — 외부 호출 없음)
+    checks = doctor_checks
+    doctor_note = None
+    if checks is AUTO:
+        if do_doctor:
+            try:
+                checks = asyncio.run(doctor.diagnose(root, env, online=False, web=None))
+            except Exception as exc:  # noqa: BLE001 - 진단 실패가 대시보드를 막지 않게
+                checks = None
+                doctor_note = f"doctor 실행 실패: {type(exc).__name__}"
+        else:
+            checks = None
+            doctor_note = "doctor 생략(--status-no-doctor)"
+
+    return {
+        "generated_at": now.isoformat(), "now": now, "root_name": root.name,
+        "engine": engine, "plan": plan, "cards": cards, "cards_age_hours": cards_age_hours,
+        "budget": budget, "proactive": {"records": proactive_records[:8], "jobs": proactive_jobs},
+        "fallback": fallback, "free_plan": free_plan,
+        "doctor": checks, "doctor_note": doctor_note, "notes": notes,
+    }
+
+
+# ── HTML 조각 ────────────────────────────────────────────────────────────────
+def _svg_timeline(plan: dict | None, now: datetime) -> str:
+    """이번 주 7일 × 24시간 타임라인(인라인 SVG). 외부 리소스 0."""
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    span_h = TIMELINE_DAYS * 24
+    plot_w = SVG_W - SVG_LABEL_W - SVG_PAD
+    height = SVG_PAD + TIMELINE_DAYS * SVG_DAY_H + 24
+    out = [f'<svg viewBox="0 0 {SVG_W} {height}" width="100%" role="img" aria-label="이번 주 3교대 타임라인" '
+           f'xmlns="http://www.w3.org/2000/svg">']
+    out.append(f'<rect x="0" y="0" width="{SVG_W}" height="{height}" rx="10" fill="#0f172a"/>')
+    for d in range(TIMELINE_DAYS + 1):
+        x = SVG_LABEL_W + plot_w * d / TIMELINE_DAYS
+        out.append(f'<line x1="{x:.1f}" y1="{SVG_PAD}" x2="{x:.1f}" y2="{SVG_PAD + TIMELINE_DAYS * SVG_DAY_H}" '
+                   f'stroke="#1e293b" stroke-width="1"/>')
+        if d < TIMELINE_DAYS:
+            day = day0 + timedelta(days=d)
+            label = f"{day.month}/{day.day}"
+            out.append(f'<text x="4" y="{SVG_PAD + d * SVG_DAY_H + 20}" fill="#cbd5e1" font-size="12">{_esc(label)}</text>')
+    for h in (0, 6, 12, 18, 24):
+        x = SVG_LABEL_W + plot_w * h / 24
+        out.append(f'<text x="{x:.1f}" y="{height - 8}" fill="#94a3b8" font-size="11" text-anchor="middle">{h}시</text>')
+    if plan and plan.get("provided"):
+        for s in plan.get("shifts") or []:
+            a = max(s["start"], day0)
+            b = min(s["end"], day0 + timedelta(days=TIMELINE_DAYS))
+            if b <= a:
+                continue
+            x = SVG_LABEL_W + plot_w * (a - day0).total_seconds() / (span_h * 3600)
+            w = plot_w * (b - a).total_seconds() / (span_h * 3600)
+            y = SVG_PAD + int((a - day0).total_seconds() // 86400) * SVG_DAY_H + 3
+            hh = SVG_DAY_H - 6
+            color = SHIFT_COLORS.get(s["kind"], "#64748b")
+            label = _esc(s["kind"])
+            out.append(f'<rect x="{x:.1f}" y="{y}" width="{max(w, 2):.1f}" height="{hh}" rx="4" fill="{color}">'
+                       f'<title>{label}</title></rect>')
+    marker_x = SVG_LABEL_W + plot_w * (now - day0).total_seconds() / (span_h * 3600)
+    out.append(f'<line x1="{marker_x:.1f}" y1="{SVG_PAD - 6}" x2="{marker_x:.1f}" '
+               f'y2="{SVG_PAD + TIMELINE_DAYS * SVG_DAY_H}" stroke="#f59e0b" stroke-width="2"/>')
+    out.append(f'<circle cx="{marker_x:.1f}" cy="{SVG_PAD - 6}" r="4" fill="#f59e0b"/>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _bar(label: str, pct: float | None, detail: str, warn: bool = False) -> str:
+    width = 0.0 if pct is None else max(0.0, min(100.0, float(pct)))
+    cls = "bar warn" if warn or width >= 80 else "bar"
+    return (f'<div class="gauge"><div class="gauge-head"><span>{_esc(label)}</span><span>{_esc(detail)}</span></div>'
+            f'<div class="track"><div class="{cls}" style="width:{width:.1f}%"></div></div></div>')
+
+
+def _badge(status: str) -> tuple[str, str]:
+    if status == "ok":
+        return "✓", "ok"
+    if status == "warn":
+        return "!", "warn"
+    return "✗", "fail"
+
+
+def render_html(model: dict) -> str:
+    """모델 → 한 장짜리 HTML(문자열). 모든 값은 html.escape 로 이스케이프한다."""
+    now = model["now"]
+    eng = model["engine"]
+    plan = model.get("plan")
+    cards = model.get("cards")
+    budget = model.get("budget")
+    fb = model["fallback"]
+    fp = model.get("free_plan")
+    checks = model.get("doctor")
+
+    parts: list[str] = []
+    parts.append(f"<header><h1>자비스 상태 대시보드</h1>"
+                 f"<p class='sub'>기준 {_esc(now.strftime('%Y-%m-%d %H:%M KST'))} · "
+                 f"운영 주체 <b>{_esc(eng['mode'])}</b> · 외부 요청 0 · 외부 스크립트 0</p></header>")
+
+    # 엔진·임대
+    lease_line = "임대 없음"
+    if isinstance(eng.get("lease"), dict):
+        l = eng["lease"]
+        lease_line = f"owner {l.get('owner') or '-'} · heartbeat {l.get('heartbeat_at') or '-'} · ttl {l.get('ttl_s') or '-'}s"
+    engine_badge = "HOLD — .bak 복구, 대조 대기" if eng["hold"] else "정상"
+    parts.append(
+        "<section><h2>엔진 상태</h2><div class='grid'>"
+        f"<div class='card'><div class='k'>운영 주체 모드</div><div class='v'>{_esc(eng['mode'])}</div></div>"
+        f"<div class='card'><div class='k'>임대</div><div class='v small'>{_esc(lease_line)}</div></div>"
+        f"<div class='card'><div class='k'>처리 상태</div><div class='v'>{_esc(engine_badge)}</div>"
+        f"<div class='d'>대기 작업 {eng['jobs']} · 보류 {eng['deferred']} · 완료 이력 {eng['done']}</div></div>"
+        "</div></section>"
+    )
+
+    # 3교대
+    if plan and plan.get("provided"):
+        cur = plan.get("current")
+        nxt = plan.get("next")
+        cur_txt = (f"{cur['kind']} {cur['start']:%m/%d %H:%M}~{cur['end']:%m/%d %H:%M}" if cur else "지금 근무 중 아님")
+        nxt_txt = (f"{nxt['kind']} {nxt['start']:%m/%d %H:%M} 출근 · {shifts._when(plan['starts_in_min'])} 뒤"
+                   if nxt and plan.get("starts_in_min") is not None else "다음 근무 없음(조회 범위 안)")
+        week = plan.get("week") or []
+        week_lines = "".join(
+            f"<li><span class='dot' style='background:{SHIFT_COLORS.get(s['kind'], '#64748b')}'></span>"
+            f"{_esc(s['kind'])} {_esc(s['start'].strftime('%m/%d %H:%M'))}~{_esc(s['end'].strftime('%m/%d %H:%M'))} "
+            f"({s['hours']:.1f}h)" + (" · 나이트 보정" if s.get("corrected") else "") + "</li>"
+            for s in week) or "<li>이번 주 예정된 근무 없음</li>"
+        sleep = plan.get("sleep") or {}
+        fat = plan.get("fatigue") or {}
+        fat_txt = (f"최근 7일 {fat['weekly_hours']:.1f}시간" if fat.get("weekly_ready") and fat.get("weekly_hours") is not None
+                   else "최근 7일 근무시간: 계산 불가 — " + str(fat.get("weekly_note") or "조회 범위 부족"))
+        parts.append(
+            "<section><h2>3교대 타임라인 (오늘부터 7일)</h2>"
+            + _svg_timeline(plan, now) +
+            "<div class='legend'><span><i style='background:#3b82f6'></i>오피스</span>"
+            "<span><i style='background:#16a34a'></i>데이</span><span><i style='background:#7c3aed'></i>나이트</span>"
+            "<span><i style='background:#f59e0b'></i>지금</span></div>"
+            f"<p class='note'><b>지금</b> {_esc(cur_txt)} · <b>다음</b> {_esc(nxt_txt)}</p>"
+            f"<p class='note'><b>권장 수면 시간대</b> {_esc(sleep.get('label') or '-')} "
+            f"<span class='muted'>({_esc(sleep.get('disclaimer') or '권장 시간대이며 실제 수면 기록이 아님')})</span> · {_esc(fat_txt)}</p>"
+            f"<ul class='list'>{week_lines}</ul></section>"
+        )
+    else:
+        parts.append("<section><h2>3교대 타임라인</h2><p class='empty'>캘린더 스냅샷 없음 — 데이터 없음</p>"
+                     + _svg_timeline(None, now) + "</section>")
+
+    # 카드 실적
+    if cards and cards.get("provided"):
+        rows = []
+        for c in cards.get("cards") or []:
+            pct = c.get("progress_pct")
+            detail = f"{int(c['spend']):,}원"
+            if c.get("target") is not None:
+                detail += f" / {int(c['target']):,}원 ({pct}%) · 남은 실적 {c['remaining_to_target']:,}원"
+            if c.get("deadline"):
+                detail += f" · 마감 {c['deadline']}" + (f" (D-{c['days_to_deadline']})" if c.get("days_to_deadline") is not None else "")
+            rows.append(_bar(str(c["name"]), pct, detail,
+                             warn=bool(c.get("days_to_deadline") is not None and 0 <= c["days_to_deadline"] <= 3
+                                       and c.get("remaining_to_target"))))
+        fixed = cards.get("fixed_costs") or []
+        if fixed:
+            rows.append("<ul class='list'>" + "".join(
+                f"<li>{_esc(f['name'])} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · "
+                f"{'자동납부' if f['autopay'] else '수동 납부'}</li>" for f in fixed[:6]) + "</ul>")
+        age = model.get("cards_age_hours")
+        age_txt = f" · 스냅샷 as_of {_esc(str(cards.get('as_of'))[:16])}" + (f" ({age}h 전)" if age is not None else "")
+        parts.append("<section><h2>카드 실적 프로그레스</h2>" + "".join(rows)
+                     + f"<p class='muted'>{age_txt}</p></section>")
+    else:
+        parts.append("<section><h2>카드 실적 프로그레스</h2><p class='empty'>카드 스냅샷 없음 — 데이터 없음</p></section>")
+
+    # 예산 게이지
+    if budget:
+        stale = "" if budget["today_ok"] else f" <span class='warn-t'>⚠ 날짜 {_esc(str(budget['day']))} — 오늘 스냅샷 아님</span>"
+        paused = " <span class='warn-t'>⚠ 호출 중지 상태</span>" if budget["paused"] else ""
+        parts.append(
+            "<section><h2>API 토큰 · 예산 게이지</h2>"
+            + _bar("토큰", budget.get("pct_tokens"), f"{budget['tokens']:,} / {budget['limit_tokens']:,} ({budget.get('pct_tokens')}%)",
+                   warn=budget["paused"] or (budget.get("pct_tokens") or 0) >= 80)
+            + _bar("USD", budget.get("pct_usd"), f"{_esc(budget['usd'])} / {_esc(budget['limit_usd'])} ({budget.get('pct_usd')}%)",
+                   warn=budget["paused"] or (budget.get("pct_usd") or 0) >= 80)
+            + f"<p class='muted'>기준일 {_esc(str(budget['day']))}{stale}{paused}</p></section>"
+        )
+    else:
+        parts.append("<section><h2>API 토큰 · 예산 게이지</h2><p class='empty'>예산 상태 없음 — 데이터 없음</p></section>")
+
+    # 능동 알림 · 폴백 큐
+    pro = model["proactive"]
+    pro_rows = "".join(
+        f"<li><b>{_esc(r['id'])}</b> <span class='muted'>{_esc(r.get('type'))} · 점수 {_esc(r.get('score'))} · "
+        f"시도 {_esc(str(r.get('last_attempt'))[:16])}"
+        + (f" · 전달 {_esc(str(r.get('last_delivered'))[:16])}" if r.get("last_delivered") else "")
+        + (f" · 취소 {_esc(str(r.get('cancelled_at'))[:16])}" if r.get("cancelled_at") else "") + "</span></li>"
+        for r in pro["records"]) or "<li class='empty'>능동 알림 기록 없음</li>"
+    job_rows = "".join(
+        f"<li>[{'보류' if j['deferred'] else '대기'}] {_esc(j['body'])}</li>" for j in pro["jobs"]) or ""
+    fb_rows = "".join(
+        f"<li>[{_esc(p['status'])}] {_esc(p.get('text'))} <span class='muted'>(시도 {_esc(p.get('attempts') or 0)})</span></li>"
+        for p in fb["pending"]) or "<li class='empty'>대기·불명 항목 없음</li>"
+    fb_counts_txt = " · ".join(f"{k} {v}" for k, v in sorted(fb["counts"].items())) or "항목 0"
+    parts.append(
+        "<section><h2>능동 알림 · 폴백 큐</h2>"
+        f"<p class='note'>폴백 상태 <b>{'작동 중' if fb['active'] else '정상'}</b> · 다음 확인 "
+        f"{_esc(str(fb.get('next_probe_at'))[:16] if fb.get('next_probe_at') else '-')} · 큐 {fb['entries_total']}건 ({_esc(fb_counts_txt)})</p>"
+        f"<h3>보낼 대기·불명 ({fb['pending_total']}건)</h3><ul class='list'>{fb_rows}</ul>"
+        + (f"<h3>보류·대기 중인 능동 알림</h3><ul class='list'>{job_rows}</ul>" if job_rows else "")
+        + f"<h3>최근 능동 트리거 기록</h3><ul class='list'>{pro_rows}</ul></section>"
+    )
+
+    # Slack 무료 플랜
+    if fp:
+        if fp.get("transitioned"):
+            fp_main = f"전환됨 ({_esc(str(fp.get('transition'))[:10])})"
+            fp_sub = f"90일 경계 {_esc(str(fp.get('boundary'))[:10])} 이전 메시지는 Slack 앱에서 열람 제한"
+        elif fp.get("days_left") is not None:
+            fp_main = f"D-{fp['days_left']}"
+            fp_sub = (f"전환 {_esc(str(fp.get('transition'))[:10])} 00:00 KST · "
+                      f"90일 경계 {_esc(str(fp.get('boundary'))[:10])} — 그 전 메시지·파일은 로컬 아카이브에만 남음")
+        else:
+            fp_main, fp_sub = "미지정", "SLACK_FREE_PLAN_DATE 를 적어 주세요"
+        warns = "".join(f"<li>{_esc(w)}</li>" for w in (fp.get("warnings") or [])[:4])
+        parts.append(f"<section><h2>Slack 무료 플랜</h2><div class='big'>{fp_main}</div><p class='note'>{fp_sub}</p>"
+                     + (f"<ul class='list warn-l'>{warns}</ul>" if warns else "") + "</section>")
+    else:
+        parts.append("<section><h2>Slack 무료 플랜</h2><p class='empty'>계산하지 못함</p></section>")
+
+    # doctor 배지
+    if isinstance(checks, list):
+        ok_n = sum(1 for c in checks if c.get("status") == "ok")
+        warn_n = sum(1 for c in checks if c.get("status") == "warn")
+        fail_n = sum(1 for c in checks if c.get("status") == "fail")
+        chips = []
+        for c in checks:
+            mark, cls = _badge(c.get("status"))
+            chips.append(f"<div class='chip {cls}' title='{_esc(c.get('detail'))}'>"
+                         f"<span class='m'>{mark}</span><span class='n'>{_esc(c.get('name'))}</span>"
+                         f"<div class='cd'>{_esc(c.get('detail'))}</div></div>")
+        parts.append(f"<section><h2>doctor 체크 배지 <span class='muted'>(오프라인 · 통과 {ok_n} · 주의 {warn_n} · 실패 {fail_n})</span></h2>"
+                     f"<div class='chips'>{''.join(chips)}</div></section>")
+    else:
+        parts.append(f"<section><h2>doctor 체크 배지</h2><p class='empty'>{_esc(model.get('doctor_note') or '없음')}</p></section>")
+
+    if model.get("notes"):
+        parts.append("<section><h2>참고</h2><ul class='list'>" + "".join(
+            f"<li>{_esc(n)}</li>" for n in model["notes"]) + "</ul></section>")
+
+    parts.append("<footer><p class='muted'>로컬 전용 파일 — 실데이터 포함 가능. 공개 저장소에 커밋하지 않습니다. "
+                 "외부 CDN·JS 라이브러리 0 (인라인 CSS + 인라인 SVG).</p></footer>")
+
+    style = """
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,'Segoe UI','Malgun Gothic',sans-serif;line-height:1.45}
+main{max-width:1040px;margin:0 auto}
+h1{font-size:1.5rem;margin:0 0 4px}
+h2{font-size:1.05rem;margin:0 0 10px;color:#f8fafc}
+h3{font-size:.92rem;margin:12px 0 6px;color:#cbd5e1}
+.sub{margin:0 0 14px;color:#94a3b8;font-size:.86rem}
+section{background:#0b1220;border:1px solid #1e293b;border-radius:12px;padding:14px;margin:0 0 14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.card{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px}
+.k{font-size:.75rem;color:#94a3b8}
+.v{font-size:1.1rem;font-weight:650;word-break:break-word}
+.v.small{font-size:.82rem;font-weight:500}
+.d{font-size:.78rem;color:#94a3b8;margin-top:4px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:.78rem;color:#cbd5e1;margin:8px 0 4px}
+.legend i,.dot{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+.note{font-size:.85rem;color:#cbd5e1;margin:6px 0}
+.muted{color:#94a3b8;font-size:.78rem}
+.list{margin:4px 0;padding-left:18px;font-size:.85rem}
+.list li{margin:2px 0}
+.empty{color:#94a3b8;font-style:italic}
+.gauge{margin:8px 0}
+.gauge-head{display:flex;justify-content:space-between;font-size:.82rem;color:#cbd5e1;gap:8px;flex-wrap:wrap}
+.track{background:#1e293b;border-radius:999px;height:12px;overflow:hidden;margin-top:4px}
+.bar{height:100%;background:linear-gradient(90deg,#2563eb,#38bdf8);border-radius:999px}
+.bar.warn{background:linear-gradient(90deg,#b45309,#f59e0b)}
+.big{font-size:2rem;font-weight:750;color:#f8fafc}
+.warn-t{color:#fbbf24}
+.warn-l li{color:#fbbf24}
+.chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px}
+.chip{border:1px solid #1e293b;border-radius:9px;padding:8px;background:#0f172a;font-size:.8rem}
+.chip .m{display:inline-block;width:20px;text-align:center;font-weight:700;margin-right:4px}
+.chip .n{font-weight:600}
+.chip .cd{color:#94a3b8;font-size:.74rem;margin-top:3px;word-break:break-word}
+.chip.ok .m{color:#4ade80}.chip.warn .m{color:#fbbf24}.chip.fail .m{color:#f87171}
+.chip.fail{border-color:#7f1d1d}
+footer{color:#64748b;font-size:.75rem}
+@media (max-width:600px){body{padding:10px}section{padding:10px}.big{font-size:1.6rem}}
+"""
+    return ("<!doctype html>\n<html lang='ko'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            f"<meta http-equiv='Content-Security-Policy' content=\"{CSP}\">"
+            f"<meta name='referrer' content='no-referrer'>"
+            "<title>자비스 상태 대시보드</title>"
+            f"<style>{style}</style></head><body><main>"
+            + "".join(parts) +
+            "</main></body></html>\n")
+
+
+def write_status(path: Path | str, html_text: str) -> Path:
+    """로컬 전용 대시보드 HTML 저장 — Git 저장소 안이면 무시된 경로에만, 0600 원자적 쓰기."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    archive.ensure_safe_out(path.parent)
+    archive._atomic_text(path, html_text)
+    return path
+
+
+def pii_check_html(html_text: str, env=None) -> list[dict]:
+    """렌더된 화면 산출물도 개인정보를 한 번 더 확인한다(값 없이 파일:줄:종류)."""
+    return pii_guard.scan_text(html_text, denylist=pii_guard.load_denylist(env), source="status.html")
