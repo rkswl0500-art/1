@@ -501,3 +501,7 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
   ① **설정 변경 뒤 옛 스냅샷 사용 금지**: 스냅샷에 선택 필드 `adapters`(어댑터 id → 설정 지문, 검증기 화이트리스트)를 남기고, `config_mismatch(snapshot, registry)` 로 현재 레지스트리와 비교한다. 어댑터 URL·허용 도메인·파싱 설정이 하나라도 바뀌면 기존 `signals.json` 은 **파일만 보존**하고 `refresh_before_brief`(existing_used=False · usable 0 · "어댑터 설정이 바뀌어 … 쓰지 않습니다") · `briefing_signals` · 데몬 `_digest_signals_state`(브리핑·능동 알림 `signal_feed`)가 쓰지 않는다.
   ② **복구 건수 = 최종 통합 결과 기준**: `_attribute_recovery` 가 최종 스냅샷에서 살아남은 레코드(레코드 `source` 또는 `spread.min/max_source`)만 복구로 세고, 개별 검증을 통과했어도 최종 모순 격리로 사라지면 `fallback_items=0` · `dropped_sources` 로 정직하게 기록한다.
   `tests/test_jarvis_v23.py` 59건.
+- **v23 리뷰 5 보강 (아스트라 2건)** —
+  ① **레지스트리 확인 불가도 차단**: `config_mismatch(…, registry_ok=False)` — 어댑터 지문(`adapters`)이 있는 스냅샷은 레지스트리가 없거나 비었거나 손상돼 확인 자체가 안 되면 `refresh_before_brief`(existing_used=False · usable 0) · `briefing_signals` · 데몬 `_digest_signals_state` 모두 사용 금지(파일은 보존). 지문 없는 v20 `collect_live` 스냅샷은 영향 없음.
+  ② **복구 판정은 어댑터 ID·최종 통합 참여로**: 출처 이름·min/max_source 추정을 없애고, 어댑터 i 의 직전 항목을 빼고 최종 통합을 다시 했을 때 **최종 레코드 지문 집합에서 새로 남는 레코드**가 있을 때만 그 어댑터를 복구로 센다. `fallback_items` = 최종 통합 레코드 중 fallback 없이는 없던 레코드 수. 중간값 출처도 복구로 세고, 출처 이름이 같은 다른 어댑터를 복구 성공으로 오인하지 않으며, 최종 모순 격리로 사라지면 0·dropped.
+  `tests/test_jarvis_v23.py` 61건.

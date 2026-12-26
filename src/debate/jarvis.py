@@ -442,13 +442,14 @@ class Daemon:
                     or signals_live.DEFAULT_REGISTRY_PATH)
         if not base.is_absolute():
             base = self.root / base
-        if not base.is_file():
-            return None
-        try:
-            registry = signals_live.load_registry(base)
-        except Exception:  # noqa: BLE001 - 레지스트리가 깨졌으면 다른 검증에 맡긴다
-            return None
-        return signals_live.config_mismatch(data, registry)
+        registry = None
+        if base.is_file():
+            try:
+                registry = signals_live.load_registry(base)
+            except Exception:  # noqa: BLE001 - 레지스트리가 깨졌으면 확인 불가로 차단한다
+                registry = None
+        # 레지스트리가 없거나 손상돼 확인할 수 없어도, 어댑터 지문이 있는 스냅샷은 브리핑·능동 알림에 쓰지 않는다
+        return signals_live.config_mismatch(data, registry, registry_ok=registry is not None)
 
     def _digest_signals_state(self, now):
         """v22 — (검증된 스냅샷 | None, 오류 사유 | None). 파일이 없으면 (None, None) = 미수집.
