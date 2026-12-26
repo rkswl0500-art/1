@@ -1,5 +1,7 @@
 # Jarvis 처음 설치·실행 안내 (초보자용)
 
+> 한 장짜리 빠른 시작(PC 3줄 · 클라우드)은 `START-HERE.md` 를 보세요.
+
 이 문서는 Windows PC에서 `jarvis-daemon`을 처음 켜 보는 사람을 위한 순서입니다.
 명령은 모두 **PowerShell**에서 프로젝트 폴더 안에서 실행합니다.
 
@@ -63,18 +65,21 @@ GEMINI_API_KEY=...
 외부 요청 0회·유료 호출 0회로 돌아갑니다.
 
 ## 6단계 — 정말 한 번 실행 (⚠ 실제 게시·원장 쓰기)
+먼저 `.env` 에 운영 주체를 정합니다 — `JARVIS_ROLE=pc` 를 넣거나 `--set-owner-mode pc` 를 한 번 실행합니다(없으면 데몬이 안내하며 멈춥니다).
 ```powershell
 .\.venv\Scripts\python.exe -m debate.jarvis --once
 ```
-> ⚠ 이 명령은 **실제로 Slack 채널에 글을 쓰고, 설정돼 있으면 Google 시트(원장)에도 씁니다.**
+> ⚠ 이 명령은 **실제로 Slack 채널에 글을 쓰고, 설정돼 있으면 Google 시트(원장)에도 씁니다.** 그 틱에 처리할 알림이 여러 건이면 여러 건이 나가고, 원장 쓰기도 일어날 수 있습니다.
 > 처음에는 테스트용 Slack 채널과 `DAILY_TOKENS` 를 작게 잡고 실행하세요.
 
 ## 7단계 — 자동 시작 등록 / 끄기
 ```powershell
-.\scripts\register.ps1 -Mode Task        # 로그인할 때 자동 시작 등록
-.\scripts\register.ps1 -Mode Task -Remove   # 등록 해제 (멈추기)
+.\scripts\register.ps1 -Mode Task        # 로그인할 때 자동 시작 등록 (PM2: -Mode PM2)
+Disable-ScheduledTask -TaskName jarvis-daemon                     # 자동 시작 멈추기
+Stop-ScheduledTask -TaskName jarvis-daemon                        # 지금 실행 중인 데몬 멈추기
+Unregister-ScheduledTask -TaskName jarvis-daemon -Confirm:$false  # 자동 시작 해제
 ```
-시작·종료를 직접 하려면 Windows 작업 스케줄러에서 `jarvis` 작업을 찾아 사용/사용 안 함을 바꿉니다.
+시작·종료를 직접 하려면 Windows 작업 스케줄러에서 `jarvis-daemon` 작업을 찾아 사용/사용 안 함을 바꿉니다.
 
 ## 자주 있는 문제
 | 증상 | 해결 |
@@ -93,6 +98,9 @@ GEMINI_API_KEY=...
 | 모의 실행(로컬) | `python -m debate.jarvis --dry-run` |
 | 모의 실행(클라우드) | `python -m debate.jarvis --dry-run --cloud` |
 | 하루 시뮬레이션 | `python -m debate.jarvis --replay` |
+| 통합 리허설(v11) | `python -m debate.jarvis --replay-v11` |
+| 통합 브리핑 미리보기 | `python -m debate.jarvis --digest --dry-run` |
+| 스냅샷 만들기·검증 | `python -m debate.jarvis --build-snapshots SRC_DIR` · `--validate-snapshots DIR` |
 | Slack 아카이브(모의) | `python -m debate.jarvis --archive --dry-run` |
 | 정말 실행 | `python -m debate.jarvis --once` |
 | 무한 실행 | `python -m debate.jarvis` |

@@ -1,0 +1,28 @@
+[
+  {
+    "id": "example-event-1",
+    "updated": "2027-01-31T12:00:00.000Z",
+    "status": "confirmed",
+    "summary": "데이",
+    "start": {"dateTime": "2027-02-01T08:00:00+09:00", "timeZone": "Asia/Seoul"},
+    "end": {"dateTime": "2027-02-01T09:00:00+09:00", "timeZone": "Asia/Seoul"},
+    "location": "예시 고객사 사이트 (장소는 스냅샷에서 버려집니다)",
+    "description": "예시 설명 — 이 문장은 스냅샷으로 넘어가지 않습니다.",
+    "organizer": {"email": "organizer@example.invalid"},
+    "attendees": [
+      {"email": "attendee1@example.invalid"},
+      {"email": "attendee2@example.invalid"}
+    ],
+    "conferenceData": {"entryPoints": [{"uri": "https://meet.example.invalid/abc-defg"}]}
+  },
+  {
+    "id": "example-event-2",
+    "updated": "2027-01-31T12:00:00.000Z",
+    "status": "confirmed",
+    "summary": "예시 회의",
+    "start": {"dateTime": "2027-02-02T21:00:00+09:00", "timeZone": "Asia/Seoul"},
+    "end": {"dateTime": "2027-02-02T22:00:00+09:00", "timeZone": "Asia/Seoul"},
+    "location": "예시 회의실",
+    "attendees": [{"email": "attendee1@example.invalid"}]
+  }
+]

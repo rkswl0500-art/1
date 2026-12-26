@@ -31,6 +31,7 @@ import hashlib
 import inspect
 import json
 import os
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -50,14 +51,25 @@ def _default_clock() -> datetime:
 
 
 def _atomic_text(path: Path, text: str) -> None:
+    """0600 파일로 원자적 교체 — 고유 이름 임시 파일(O_EXCL)을 써서 고정 `.tmp` 심볼릭 링크 공격을 막는다."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _env_int(env, name: str, default: int, minimum: int = 1) -> int:
