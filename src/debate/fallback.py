@@ -185,6 +185,26 @@ class FallbackNotifier:
         """대기 항목을 지금 보내도 되는지 판단하는 함수(entry -> bool). Daemon 이 quiet 설정을 넘긴다."""
         self._policy = policy
 
+    def cancel_queued(self, predicate, reason: str = "cancelled") -> list[str]:
+        """대기(queued) 항목 중 predicate(entry) 가 참인 것을 보내지 않고 취소한다.
+
+        ambiguous(게시 여부 불명) 항목은 이력 대조 규칙을 그대로 따르므로 건드리지 않는다.
+        취소된 항목은 status="cancelled" — 전달·제한 시도 대상(PENDING)이 아니다.
+        """
+        cancelled: list[str] = []
+        now = self._now()
+        for e in self.entries:
+            if e.get("status") != "queued":
+                continue
+            if predicate(e):
+                e["status"] = "cancelled"
+                e["cancelled_at"] = now.isoformat()
+                e["cancel_reason"] = reason
+                cancelled.append(e.get("id"))
+        if cancelled:
+            self._save_queue()
+        return cancelled
+
     def _find_active(self, content: str, key_id: str | None) -> dict | None:
         """같은 업무 키(있으면 키만으로) 또는 키 없는 알림은 같은 내용으로 대기 항목을 찾는다.
 

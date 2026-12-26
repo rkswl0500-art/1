@@ -195,12 +195,23 @@ def _card_entry(item, idx: int) -> dict:
     cap = _decimal(item["cap"], f"cards[{idx}].cap") if item.get("cap") is not None else None
     earned = min(spend * rate, cap) if cap is not None else spend * rate
     paid = _decimal(item.get("cashback_so_far", 0), f"cards[{idx}].cashback_so_far") if item.get("cashback_so_far") is not None else Decimal(0)
+    deadline = item.get("deadline")
+    deadline_date = None
+    if deadline is not None:                                           # 선택 필드(v14) — 실적 마감일
+        if not isinstance(deadline, str):
+            raise DigestInputError(f"cards[{idx}].deadline: YYYY-MM-DD 문자열이 필요합니다")
+        try:
+            deadline_date = date.fromisoformat(deadline)
+        except ValueError:
+            raise DigestInputError(f"cards[{idx}].deadline: YYYY-MM-DD 형식이 아닙니다") from None
     out = {
         "name": name, "spend": spend, "rate": rate, "target": target, "cap": cap,
         "expected_cashback": earned.quantize(Decimal(1)),
         "cashback_so_far": paid.quantize(Decimal(1)),
         "remaining_cashback": max(Decimal(0), (earned - paid)).quantize(Decimal(1)),
         "progress_pct": None, "remaining_to_target": None,
+        "deadline": deadline_date.isoformat() if deadline_date else None,
+        "days_to_deadline": None,
     }
     if target is not None:
         out["progress_pct"] = float((spend / target * 100).quantize(Decimal("0.1")))
@@ -271,6 +282,10 @@ def card_summary(snapshot, now: datetime, *, horizon_days: int = FIXED_COST_HORI
         "fixed_cost_overdue": int(sum(f["amount"] for f in overdue)),
     }
     for c in cards:
+        if c["deadline"] is not None:
+            c["days_to_deadline"] = (date.fromisoformat(c["deadline"]) - today).days
+            if 0 <= c["days_to_deadline"] <= 3 and c["remaining_to_target"]:
+                warnings.append(f"⚠ {c['name']} 실적 마감 D-{c['days_to_deadline']} — {c['remaining_to_target']:,}원 남음")
         if c["target"] is not None and c["remaining_to_target"]:
             warnings.append(f"{c['name']} 실적 {c['remaining_to_target']:,}원 남음 ({c['progress_pct']}%)")
         if c["cap"] is not None and c["spend"] * c["rate"] >= c["cap"]:
