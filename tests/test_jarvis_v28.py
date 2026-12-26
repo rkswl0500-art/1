@@ -173,11 +173,14 @@ def test_action_proposals_are_confirmation_gated_and_never_executed(tmp_path):
     p = r["proposal"]
     assert p["action"] == "card_update" and p["executed"] is False and "spent" in p["missing_inputs"]
     assert p["argv"] is None and p["command"] is None and "247990" not in (p["command"] or "")
+    assert p["preview"]["spent"] is None and p["preview"]["target"] == 270000
     assert "사용액이 빠졌어요" in p["impact"]
     r = router.chat("신한카드 실적 갱신해 260000원", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert p.get("missing_inputs") in (None, []) and "--spent" in p["argv"] and "260000" in p["argv"]
-    assert "--target 270000" in p["command"] and "--card-alias '신한 B.Big'" in p["command"]
+    # v28 은 확인용 제안까지만 — 실행 명령(argv/command)은 만들지 않는다
+    assert p.get("missing_inputs") == [] and p["argv"] is None and p["command"] is None
+    assert p["preview"] == {"card_alias": "신한 B.Big", "spent": 260000, "target": 270000, "fresh": True}
+    assert "확인용 제안" in p["impact"] and "실행 명령은 만들지 않아요" in p["impact"]
     # 요청한 카드(롯데)가 없으면 다른 카드로 대신 제안하지 않는다
     r = router.chat("롯데카드 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
@@ -378,9 +381,10 @@ def test_card_selection_is_exact_and_amounts_use_labels(tmp_path):
     # 신한카드 B 를 요청 → A 가 아니라 B
     r = router.chat("신한카드 B 실적 갱신해 목표 300000원 사용 260000원", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert "--card-alias" in p["argv"] and p["argv"][p["argv"].index("--card-alias") + 1] == "신한카드 B"
-    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
-    assert p["argv"][p["argv"].index("--target") + 1] == "300000"
+    assert p["argv"] is None and p["command"] is None
+    assert p["preview"]["card_alias"] == "신한카드 B"
+    assert p["preview"]["spent"] == 260000 and p["preview"]["target"] == 300000
+    assert p.get("missing_inputs") == []
     assert "순서대로" not in p["impact"]                         # 라벨을 읽었으니 위치 해석 아님
     # 브랜드만 말해 모호하면 argv=None
     r = router.chat("신한카드 실적 갱신해 260000", root=root, env=env, now=NOW)
@@ -390,9 +394,8 @@ def test_card_selection_is_exact_and_amounts_use_labels(tmp_path):
     # 라벨 없는 숫자 2개는 순서대로 해석했다고 명시
     r = router.chat("신한카드 B 실적 갱신해 260000 300000", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
-    assert p["argv"][p["argv"].index("--target") + 1] == "300000"
-    assert "순서대로" in p["impact"]
+    assert p["preview"]["spent"] == 260000 and p["preview"]["target"] == 300000
+    assert "순서대로" in p["impact"] and p["argv"] is None
 
 
 def test_card_observed_at_freshness_is_per_item(tmp_path):
@@ -407,11 +410,12 @@ def test_card_observed_at_freshness_is_per_item(tmp_path):
     r = router.chat("신한카드 B 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
     assert p["argv"] is None and "fresh_observation" in p["missing_inputs"]
-    assert "오래됐거나" in p["impact"] and "260000" not in (p["command"] or "")
+    assert "오래됐거나" in p["impact"] and p["preview"]["fresh"] is False
+    assert p["preview"]["spent"] == 260000 and p["preview"]["target"] is None
     r = router.chat("신한카드 A 실적 갱신해 260000", root=root, env=env, now=NOW)
     p = r["proposal"]
-    assert p["argv"][p["argv"].index("--spent") + 1] == "260000"
-    assert p["argv"][p["argv"].index("--target") + 1] == "300000"      # A 는 신선 → 목표 자동
+    assert p["argv"] is None and p.get("missing_inputs") == [] and p["preview"]["fresh"] is True
+    assert p["preview"]["spent"] == 260000 and p["preview"]["target"] == 300000   # A 는 신선 → 목표 자동
 
 
 def test_sensitive_search_query_is_refused_without_listing_memories(tmp_path):

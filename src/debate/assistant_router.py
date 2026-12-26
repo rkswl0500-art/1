@@ -656,29 +656,33 @@ def _card_proposal(root: Path, ctx: dict, text: str, now: datetime, *, persist: 
         target = card.get("target")
     if target is None:
         missing.append("target")
-    if missing:
-        reasons = []
-        if not fresh:
-            reasons.append("이 카드의 관측이 오래됐거나 없어서(신선도 확인 불가) 지금은 갱신 명령을 만들지 않았어요 — "
-                           "먼저 새 관측값으로 스냅샷을 채운 뒤 다시 제안할게요")
-        if "spent" in missing:
-            reasons.append("실제 사용액이 빠졌어요(예: \"신한카드 실적 갱신해 260000원\")")
-        if "target" in missing:
-            reasons.append("목표액도 필요해요(예: \"목표 300000원 사용 260000원\")")
-        impact = " ".join(reasons) + " (외부 전송 0 · 유료 0)."
-        return make_proposal(root, action="card_update", title=f"{alias} 실적 갱신 — 확인 필요",
-                             impact=impact, argv=None, now=now, env=ctx.get("env"), source="chat",
-                             extra={"missing_inputs": missing}, persist=persist, dry_run=dry_run)
-    argv = ["python", "-m", "debate.jarvis", "--update-card", "--card-alias", alias,
-            "--spent", str(int(spent)), "--target", str(int(target))]
-    for key, flag in (("rate", "--rate"), ("cap", "--cap"), ("deadline", "--deadline")):
-        if card.get(key) is not None:
-            argv += [flag, str(card[key])]
-    impact_parts = ["로컬 카드 스냅샷의 실적을 위 값으로 갱신합니다(외부 전송 0 · 유료 0). 먼저 --dry-run 으로 확인하세요."]
+    # v28 정책 — 카드 갱신은 **확인용 제안까지만** 만든다. 자연어에서 실행 명령(argv/command)은 만들지 않는다.
+    preview = {"card_alias": alias, "spent": spent, "target": target, "fresh": fresh}
+    parts = []
+    if spent is not None or target is not None or fresh:
+        bits = [f"카드 '{alias}'"]
+        if spent is not None:
+            bits.append(f"사용액 {int(spent):,}원")
+        if target is not None:
+            bits.append(f"목표액 {int(target):,}원")
+        if fresh:
+            for key, label in (("rate", "캐시백 비율"), ("cap", "한도"), ("deadline", "마감일")):
+                if card.get(key) is not None:
+                    bits.append(f"{label} {card[key]}")
+        parts.append("실적 갱신 확인용 제안 — " + " · ".join(bits) + ".")
+    if not fresh:
+        parts.append("이 카드의 관측이 오래됐거나 없어서(신선도 확인 불가) 확인이 필요해요 — 새 관측값으로 스냅샷을 먼저 채워 주세요.")
+    if "spent" in missing:
+        parts.append("실제 사용액이 빠졌어요(예: \"신한카드 실적 갱신해 260000원\").")
+    if "target" in missing:
+        parts.append("목표액도 필요해요(예: \"목표 300000원 사용 260000원\").")
     if positional and spent is not None and target is not None and "목표" not in text and "사용" not in text:
-        impact_parts.append("라벨 없는 숫자 2개는 순서대로 사용액·목표액으로 해석했어요 — 다르면 '목표 300000원 사용 260000원'처럼 말해 주세요.")
-    return make_proposal(root, action="card_update", title=f"{alias} 실적 갱신", impact=" ".join(impact_parts),
-                         argv=argv, now=now, env=ctx.get("env"), source="chat",
+        parts.append("라벨 없는 숫자 2개는 순서대로 사용액·목표액으로 읽었어요 — 다르면 '목표 300000원 사용 260000원'처럼 말해 주세요.")
+    parts.append("v28 은 확인용 제안까지만 만들고 실행 명령은 만들지 않아요 — 승인 뒤 후속 버전(승인 큐)에서 명령을 준비합니다(외부 전송 0 · 유료 0).")
+    return make_proposal(root, action="card_update",
+                         title=f"{alias} 실적 갱신 확인 제안" + (" — 확인 필요" if missing else ""),
+                         impact=" ".join(parts), argv=None, now=now, env=ctx.get("env"), source="chat",
+                         extra={"missing_inputs": missing, "preview": preview},
                          persist=persist, dry_run=dry_run)
 
 
