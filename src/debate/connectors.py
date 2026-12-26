@@ -22,6 +22,7 @@ CLI: `python -m debate.jarvis --connectors [--connectors-dir DIR] [--connectors-
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import os
@@ -131,7 +132,7 @@ class FileCalendarSource:
         return self._rows
 
     def rows(self) -> list[dict]:
-        return [dict(r) for r in self._load()]
+        return copy.deepcopy(self._load())
 
     def events(self, start: datetime, end: datetime) -> list[dict]:
         start = _now(start)
@@ -140,7 +141,7 @@ class FileCalendarSource:
         for a, b, _title, _shift, row in briefing.schedule(self._load()):
             if b <= start or a >= end:
                 continue
-            out.append(dict(row))
+            out.append(copy.deepcopy(row))
         return out
 
 
@@ -193,34 +194,35 @@ class StateBudgetSource:
         self._data: dict | None = None
 
     def snapshot(self) -> dict | None:
+        if self._data is not None:
+            return json.loads(json.dumps(self._data))    # 캐시 우선 — 원본 파일이 지워져도 고정 스냅샷은 유지
         if not self.path.is_file():
             return None
-        if self._data is None:
-            data = _read_json(self.path, self.path.name)
-            if not isinstance(data, dict):
-                raise snapshots.SnapshotError("budget: 객체가 필요합니다")
-            for key in ("day", "tokens", "usd", "paused"):
-                if key not in data:
-                    raise snapshots.SnapshotError(
-                        f"budget.{key}: 필요합니다 — 빠진 값을 임의 기본값으로 채우지 않습니다")
-            if not isinstance(data["paused"], bool):
-                raise snapshots.SnapshotError("budget.paused: true/false 가 필요합니다")
-            limit_tokens = data.get("limit_tokens")
-            if limit_tokens is None:
-                raw = str(self.env.get("DAILY_TOKENS") or "").strip()
-                if not raw.isdigit():
-                    raise snapshots.SnapshotError("budget.limit_tokens: 파일에 없고 DAILY_TOKENS 도 설정되지 않았습니다")
-                limit_tokens = int(raw)
-            limit_usd = data.get("limit_usd")
-            if limit_usd is None:
-                raw = str(self.env.get("DAILY_USD") or "").strip()
-                if not raw:
-                    raise snapshots.SnapshotError("budget.limit_usd: 파일에 없고 DAILY_USD 도 설정되지 않았습니다")
-                limit_usd = raw
-            snap = {"day": data["day"], "tokens": data["tokens"], "limit_tokens": limit_tokens,
-                    "usd": str(data["usd"]), "limit_usd": str(limit_usd), "paused": data["paused"]}
-            snapshots.validate_budget(snap, now=self.now)
-            self._data = snap
+        data = _read_json(self.path, self.path.name)
+        if not isinstance(data, dict):
+            raise snapshots.SnapshotError("budget: 객체가 필요합니다")
+        for key in ("day", "tokens", "usd", "paused"):
+            if key not in data:
+                raise snapshots.SnapshotError(
+                    f"budget.{key}: 필요합니다 — 빠진 값을 임의 기본값으로 채우지 않습니다")
+        if not isinstance(data["paused"], bool):
+            raise snapshots.SnapshotError("budget.paused: true/false 가 필요합니다")
+        limit_tokens = data.get("limit_tokens")
+        if limit_tokens is None:
+            raw = str(self.env.get("DAILY_TOKENS") or "").strip()
+            if not raw.isdigit():
+                raise snapshots.SnapshotError("budget.limit_tokens: 파일에 없고 DAILY_TOKENS 도 설정되지 않았습니다")
+            limit_tokens = int(raw)
+        limit_usd = data.get("limit_usd")
+        if limit_usd is None:
+            raw = str(self.env.get("DAILY_USD") or "").strip()
+            if not raw:
+                raise snapshots.SnapshotError("budget.limit_usd: 파일에 없고 DAILY_USD 도 설정되지 않았습니다")
+            limit_usd = raw
+        snap = {"day": data["day"], "tokens": data["tokens"], "limit_tokens": limit_tokens,
+                "usd": str(data["usd"]), "limit_usd": str(limit_usd), "paused": data["paused"]}
+        snapshots.validate_budget(snap, now=self.now)
+        self._data = snap
         return json.loads(json.dumps(self._data))
 
 
@@ -247,7 +249,7 @@ class JsonLedgerSource:
                     raise snapshots.SnapshotError(f"ledger[{idx}]: 객체가 필요합니다")
                 out.append(dict(row))
             self._rows = out
-        return [dict(r) for r in self._rows]
+        return copy.deepcopy(self._rows)
 
 
 class CsvLedgerSource:
@@ -265,7 +267,7 @@ class CsvLedgerSource:
             except OSError as exc:
                 raise snapshots.SnapshotError(
                     f"{self.path.name}: 읽을 수 없습니다 ({type(exc).__name__})") from None
-        return [dict(r) for r in self._rows]
+        return copy.deepcopy(self._rows)
 
 
 # ── 결정론적 Mock (리플레이·드라이런 전용 — 명시적으로 허용할 때만) ───────────
@@ -285,7 +287,7 @@ class MockCalendarSource:
         for a, b, _title, _shift, row in briefing.schedule(self.rows()):
             if b <= start or a >= end:
                 continue
-            out.append(dict(row))
+            out.append(copy.deepcopy(row))
         return out
 
 
@@ -515,7 +517,9 @@ class ConnectorSet:
             ledger = EmptyLedgerSource()
 
         return cls(calendar=calendar, ledger=ledger, cards=cards, budget=budget, info=info, now=now,
-                   allow_mock=allow_mock, directory=base, env_snapshot=dict(env), state_dir=state_path.parent if state_path else None)
+                   allow_mock=allow_mock, directory=base,
+                   env_snapshot={k: env[k] for k in ("DAILY_TOKENS", "DAILY_USD") if k in env},
+                   state_dir=state_path.parent if state_path else None)
 
 
 def load_connectors(directory: Path | str | None = None, *, root: Path | str | None = None, env=None,

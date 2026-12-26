@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, shifts, status
+from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, shifts, snapshots, status
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -1278,6 +1278,8 @@ def connectors_cli(args):
     cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
                                     allow_mock=True if args.connectors_mock else None)
     print(connectors.render_status(cs))
+    if cs.degraded():
+        raise SystemExit(2)          # 깨진 커넥터(ok=False)는 조용히 넘기지 않는다
     return cs
 
 
@@ -1307,7 +1309,8 @@ def shift_plan_cli(args):
             _fail2(f"출퇴근 계획 입력 오류: 캘린더 파일이 없습니다 ({path})")
         try:
             rows = daily_digest.load_json(path)
-        except daily_digest.DigestInputError as exc:
+            snapshots.validate_calendar(rows, now=now)      # v12 검증기를 그대로 적용(빈/비정상 일정 거부)
+        except (daily_digest.DigestInputError, snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
             _fail2(f"출퇴근 계획 입력 오류: {exc}")
     else:
         cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
@@ -1320,8 +1323,22 @@ def shift_plan_cli(args):
         else:
             rows = cs.calendar.events(now - timedelta(days=7), now + timedelta(days=14))
             source_label = info.source
+    coverage = None
+    if args.shift_coverage_start or args.shift_coverage_end:
+        if not (args.shift_coverage_start and args.shift_coverage_end):
+            _fail2("--shift-coverage-start 와 --shift-coverage-end 는 함께 주어야 합니다")
+        try:
+            cov_start = datetime.fromisoformat(args.shift_coverage_start.strip().replace("Z", "+00:00"))
+            cov_end = datetime.fromisoformat(args.shift_coverage_end.strip().replace("Z", "+00:00"))
+        except ValueError:
+            _fail2("--shift-coverage-start/--shift-coverage-end: ISO 시각이 아닙니다")
+        if cov_start.tzinfo is None:
+            cov_start = cov_start.replace(tzinfo=calendar.KST)
+        if cov_end.tzinfo is None:
+            cov_end = cov_end.replace(tzinfo=calendar.KST)
+        coverage = (cov_start, cov_end)
     try:
-        p = shifts.plan(rows, now, lead_minutes=args.shift_lead)
+        p = shifts.plan(rows, now, lead_minutes=args.shift_lead, coverage=coverage)
     except (ValueError, KeyError, TypeError) as exc:
         _fail2(f"출퇴근 계획 입력 오류: {type(exc).__name__}: {exc}")
     if source_label == "mock":
@@ -1439,6 +1456,10 @@ def main():
                         help="--shift-plan 기준 시각 (예: 2026-12-28T07:00:00+09:00)")
     parser.add_argument("--shift-lead", type=int, default=60, metavar="MIN",
                         help="--shift-plan 출근 준비 창(분, 기본 60)")
+    parser.add_argument("--shift-coverage-start", default=None, metavar="ISO",
+                        help="--shift-plan 캘린더를 조회한 범위의 시작(7일 주간 근무시간 계산용 — 끝과 함께)")
+    parser.add_argument("--shift-coverage-end", default=None, metavar="ISO",
+                        help="--shift-plan 캘린더를 조회한 범위의 끝(시작과 함께)")
     args = parser.parse_args()
     if args.connectors:
         connectors_cli(args)

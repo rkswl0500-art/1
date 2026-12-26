@@ -156,50 +156,47 @@ def quiet(now: datetime, shifts: list[dict], cfg: notify.QuietConfig | None = No
 def fatigue(rows, now: datetime | None = None, *, coverage=None) -> dict:
     """연속 근무·최소 휴식·7일 근무시간 힌트.
 
-    - 7일 근무시간(`weekly_hours`)은 **조회 범위(coverage)가 지난 7일을 덮을 때**만 숫자를 낸다.
-      coverage 가 없으면 보수적으로: (a) 지난 7일 안에 끝난 근무가 있고 (b) 전체 근무 데이터가 7일 이상을
-      덮을 때만 계산한다 — 첫·마지막 일정 간격만으로는 판정하지 않는다(미래 일정 두 개가 8일 떨어져 있어도
-      '7일치 데이터 있음'이 되지 않는다). 부족하면 `weekly_hours=None` + 이유(`weekly_note`).
+    - 7일 근무시간(`weekly_hours`)은 **명시적 조회 범위(coverage=(시작, 끝))가 지난 7일을 덮을 때**만 숫자를 낸다.
+      coverage 가 없으면 데이터 완전성을 증명할 수 없으므로 `weekly_hours=None` + 이유를 남긴다 —
+      첫·마지막 일정 간격 같은 추정으로 숫자를 지어내지 않는다(과거 한 건 + 먼 미래 한 건이 섞여도 계산 불가).
     - 겹치는 근무는 합집합으로 합쳐 한 번만 센다.
     - 데이터가 아예 없으면 `available=False`.
     """
     now = _kst(now)
-    try:
-        shifts = normalize(rows)
-    except (ValueError, KeyError, TypeError) as exc:
-        return {"available": False, "span_days": None, "weekly_hours": None, "weekly_ready": False,
-                "weekly_note": f"근무 데이터를 읽지 못함({type(exc).__name__})", "consecutive": None,
-                "min_rest_hours": None, "hints": []}
-    info = {"available": bool(shifts), "span_days": None, "weekly_hours": None, "weekly_ready": False,
+    info = {"available": False, "span_days": None, "weekly_hours": None, "weekly_ready": False,
             "weekly_note": "", "consecutive": None, "min_rest_hours": None, "hints": []}
-    if not shifts:
-        info["weekly_note"] = "근무 데이터 없음 — 피로도 계산 불가"
-        return info
-    first, last = min(s["start"] for s in shifts), max(s["end"] for s in shifts)
-    span_days = round((last - first).total_seconds() / 86400, 1)
-    info["span_days"] = span_days
-    window_start, window_end = now - timedelta(days=WEEK_DAYS), now + timedelta(days=WEEK_DAYS)
-    near = [s for s in shifts if s["end"] > window_start and s["start"] < window_end]
-    intervals = merge_intervals(shifts)
+    covered = False
     if coverage is not None:
         try:
             cov_start, cov_end = coverage
             covered = _kst(cov_start) <= now - timedelta(days=WEEK_DAYS) and _kst(cov_end) >= now
         except (TypeError, ValueError):
             covered = False
-        reason = "조회 범위가 지난 7일을 덮지 않아" if not covered else ""
+    try:
+        shifts = normalize(rows)
+    except (ValueError, KeyError, TypeError) as exc:
+        info["weekly_note"] = f"근무 데이터를 읽지 못함({type(exc).__name__})"
+        return info
+    if not shifts:
+        if covered:
+            # 완전한 7일 조회 결과가 빈 목록 → 지난 7일 근무 0시간이 정답이다
+            return {"available": True, "span_days": 0.0, "weekly_hours": 0.0, "weekly_ready": True,
+                    "weekly_note": "", "consecutive": 0, "min_rest_hours": None, "hints": []}
+        info["weekly_note"] = "근무 데이터 없음 — 피로도 계산 불가"
+        return info
+    info["available"] = True
+    first, last = min(s["start"] for s in shifts), max(s["end"] for s in shifts)
+    span_days = round((last - first).total_seconds() / 86400, 1)
+    info["span_days"] = span_days
+    window_start, window_end = now - timedelta(days=WEEK_DAYS), now + timedelta(days=WEEK_DAYS)
+    near = [s for s in shifts if s["end"] > window_start and s["start"] < window_end]
+    intervals = merge_intervals(shifts)
+    if coverage is None:
+        reason = "조회 범위(coverage)가 없어 7일 데이터 완전성을 확인할 수 없음"
+    elif not covered:
+        reason = "조회 범위가 지난 7일을 덮지 않아"
     else:
-        past_activity = any(now - timedelta(days=WEEK_DAYS) <= s["end"] <= now for s in shifts)
-        span_ok = (last - first) >= timedelta(days=WEEK_DAYS)
-        covered = past_activity and span_ok
-        if not past_activity and not span_ok:
-            reason = f"7일치 근무 데이터 부족({span_days}일 · 지난 7일 근무 없음)"
-        elif not past_activity:
-            reason = "7일치 근무 데이터 부족(지난 7일 안에 끝난 근무 없음)"
-        elif not span_ok:
-            reason = f"7일치 근무 데이터 부족({span_days}일)"
-        else:
-            reason = ""
+        reason = ""
     if covered:
         info["weekly_hours"] = hours_in(intervals, now - timedelta(days=WEEK_DAYS), now)
         info["weekly_ready"] = True
@@ -253,7 +250,7 @@ def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_
     """캘린더 행 → 출퇴근·수면·준비 창·조용한 시간·피로도 한 묶음. rows 가 None 이면 provided=False."""
     now = _kst(now)
     empty = {"provided": False, "now": now, "lead_minutes": lead_minutes, "current": None, "next": None,
-             "starts_in_min": None, "due": False, "upcoming": [], "week": [],
+             "starts_in_min": None, "due": False, "upcoming": [], "week": [], "coverage": coverage,
              "prep": {"active": False, "shift": None, "start": None, "end": None, "lead_minutes": lead_minutes},
              "sleep": {"state": "unknown", "sleeping": False, "start": None, "end": None,
                        "label": "캘린더 없음 — 수면 창을 계산할 수 없음", "disclaimer": SLEEP_DISCLAIMER},
@@ -281,7 +278,7 @@ def plan(rows, now: datetime | None = None, *, lead_minutes: int = DEFAULT_LEAD_
         "provided": True, "now": now, "lead_minutes": lead_minutes, "shifts": shifts,
         "current": current, "next": nxt,
         "starts_in_min": int(starts_in.total_seconds() // 60) if starts_in is not None else None,
-        "due": due, "upcoming": upcoming, "week": week_shifts(shifts, now),
+        "due": due, "upcoming": upcoming, "week": week_shifts(shifts, now), "coverage": coverage,
         "prep": prep, "sleep": sleep,
         "quiet": {"quiet": q["quiet"], "allowed": sorted(q["allowed"]), "reason": q["reason"]},
         "fatigue": fat, "warnings": warnings,
@@ -346,6 +343,9 @@ def render_text(p: dict) -> str:
             lines.append(f"  · {'⚠ ' if hint['severity'] == 'warn' else 'ℹ '}{hint['text']}")
     lines.append(f"- 다음 {HORIZON_HOURS}시간 근무: " + (
         ", ".join(f"{s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M}" for s in p["upcoming"]) or "없음"))
+    if p.get("coverage"):
+        cov_start, cov_end = p["coverage"]
+        lines.append(f"- 조회 범위: {cov_start:%m/%d %H:%M}~{cov_end:%m/%d %H:%M} KST")
     lines.append(f"- 이번 주({WEEK_DAYS}일) 근무: " + (
         ", ".join(f"{s['kind']} {s['start']:%m/%d %H:%M}~{s['end']:%m/%d %H:%M}" for s in p["week"]) or "없음"))
     for w in p["warnings"][:3]:

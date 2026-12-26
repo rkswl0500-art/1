@@ -119,6 +119,31 @@ def test_state_budget_source_uses_env_limits(tmp_path):
     assert empty.snapshot() is None
 
 
+def test_connectorset_repr_does_not_leak_env_secrets(tmp_path):
+    _write_snapshots(tmp_path)
+    env = {"DAILY_TOKENS": "5000", "DAILY_USD": "1", "SLACK_BOT_TOKEN": "sentinel-slack-value",
+           "GEMINI_API_KEY": "sentinel-gemini-value"}
+    cs = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env=env)
+    text = repr(cs) + json.dumps(cs.env_snapshot, ensure_ascii=False)
+    assert "sentinel-slack-value" not in text and "sentinel-gemini-value" not in text
+    assert cs.env_snapshot == {"DAILY_TOKENS": "5000", "DAILY_USD": "1"}
+    assert cs.refresh(NOW).env_snapshot == cs.env_snapshot
+
+
+def test_state_budget_source_keeps_cached_snapshot_after_file_removed(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "budget.json"
+    path.write_text(json.dumps({"day": "2026-12-28", "tokens": 20, "usd": "0", "paused": False}), encoding="utf8")
+    src = connectors.StateBudgetSource(path, {"DAILY_TOKENS": "500", "DAILY_USD": "1"}, now=NOW)
+    first = src.snapshot()
+    path.unlink()
+    assert src.snapshot() == first          # 고정 스냅샷은 refresh 전까지 유지
+    fresh = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env={"DAILY_TOKENS": "500", "DAILY_USD": "1"},
+                                             state_dir=state)
+    assert {i["name"]: i for i in fresh.status()}["budget"]["source"] == "none"
+
+
 def test_state_budget_incomplete_is_error_not_silently_normalized(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
@@ -146,12 +171,20 @@ def test_connectorset_is_consistent_snapshot_until_refresh(tmp_path):
     cs = connectors.ConnectorSet.from_dir(tmp_path, now=NOW, env={})
     before_rows = cs.calendar.events(NOW, NOW + timedelta(days=3))
     before_info = {i["name"]: i for i in cs.status()}["calendar"]["as_of"]
-    # 파일을 모자-바꿔치기해도 이미 읽은 ConnectorSet 의 데이터·출처는 엇갈리지 않는다
+    # 호출자가 받은 데이터를 고쳐 써도 고정된 스냅샷은 변하지 않는다(깊은 복사)
+    before_rows[0]["summary"] = "조작"
+    assert cs.calendar.events(NOW, NOW + timedelta(days=3))[0]["summary"] == "데이"
+    # 파일을 모자-바꿔치기·삭제해도 이미 읽은 ConnectorSet 의 데이터·출처는 엇갈리지 않는다
     new_rows = [_row("오피스", datetime(2026, 12, 29, 8, 0, tzinfo=KST), 1)]
     (tmp_path / "calendar.json").write_text(json.dumps(new_rows, ensure_ascii=False), encoding="utf8")
-    assert cs.calendar.events(NOW, NOW + timedelta(days=3)) == before_rows
+    assert [r["summary"] for r in cs.calendar.events(NOW, NOW + timedelta(days=3))] == ["데이"]
     assert {i["name"]: i for i in cs.status()}["calendar"]["as_of"] == before_info
-    # refresh 는 데이터와 출처를 함께 다시 읽는다
+    (tmp_path / "calendar.json").unlink()
+    assert cs.calendar.events(NOW, NOW + timedelta(days=3))       # 고정 스냅샷은 refresh 전까지 유지
+    # refresh 는 데이터와 출처를 함께 다시 읽는다(삭제됐으면 none)
+    gone = cs.refresh(NOW)
+    assert {i["name"]: i for i in gone.status()}["calendar"]["source"] == "none"
+    (tmp_path / "calendar.json").write_text(json.dumps(new_rows, ensure_ascii=False), encoding="utf8")
     fresh = cs.refresh(NOW)
     assert [r["summary"] for r in fresh.calendar.events(NOW, NOW + timedelta(days=3))] == ["오피스"]
     assert "일정 1건" in {i["name"]: i for i in fresh.status()}["calendar"]["detail"]
@@ -270,38 +303,42 @@ def test_quiet_delegates_to_v5_policy():
     assert awake["quiet"] is False and awake["reason"] == "awake"
 
 
-def test_fatigue_weekly_requires_seven_days_and_counts_union():
-    short = [_row("데이", datetime(2026, 12, 28, 8, 0, tzinfo=KST), 1),
-             _row("나이트", datetime(2027, 1, 2, 8, 0, tzinfo=KST), 49)]
-    f = shifts.fatigue(short, NOW)
-    assert f["available"] is True and f["weekly_ready"] is False and f["weekly_hours"] is None
-    assert "7일치 근무 데이터 부족" in f["weekly_note"]
-    # 7일 이상을 덮는 데이터: 매일 12시간(겹치는 중복 행 포함) → 합집합 84시간
+def test_fatigue_weekly_requires_coverage_and_counts_union():
     rows = []
     start = datetime(2026, 12, 21, 8, 0, tzinfo=KST)
-    for i in range(8):                                                    # 12/21~12/28 → 7.5일을 덮는다
+    for i in range(8):                                                    # 12/21~12/28
         rows.append(_row("데이", start + timedelta(days=i), 12))
     rows.append(_row("데이", start + timedelta(days=6, hours=4), 8))      # 겹침 → 두 번 세지 않음
-    f7 = shifts.fatigue(rows, NOW)
+    full = (NOW - timedelta(days=8), NOW)
+    # 조회 범위(coverage)가 없으면 데이터 완전성을 증명할 수 없다 → 계산 불가
+    no_cov = shifts.fatigue(rows, NOW)
+    assert no_cov["weekly_ready"] is False and no_cov["weekly_hours"] is None and "coverage" in no_cov["weekly_note"]
+    # 지난 7일을 덮는 조회 범위 → 합집합 84시간(겹침 중복 미포함)
+    f7 = shifts.fatigue(rows, NOW, coverage=full)
     assert f7["weekly_ready"] is True and f7["weekly_hours"] == 84.0
     assert any(h["kind"] == "weekly_high" for h in f7["hints"])
-    # 7일치인데 40시간 이하 → 경고 없음
+    # 7일치인데 40시간 이하 → 주간 경고 없음
     light = [_row("데이", start + timedelta(days=i), 5) for i in range(8)]
-    fl = shifts.fatigue(light, NOW)
+    fl = shifts.fatigue(light, NOW, coverage=full)
     assert fl["weekly_ready"] is True and fl["weekly_hours"] == 35.0
     assert not any(h["kind"].startswith("weekly") for h in fl["hints"])
     # 데이터 없음
     assert shifts.fatigue([], NOW)["available"] is False
-    # 미래 일정 두 개가 8일 떨어져 있어도 '7일치 데이터 있음'이 아니다
+    # 과거 한 건 + 먼 미래 한 건 — coverage 없이 '충분하다'고 하지 않는다
+    mixed = [_row("데이", datetime(2026, 12, 25, 8, 0, tzinfo=KST), 12),
+             _row("데이", datetime(2027, 1, 20, 8, 0, tzinfo=KST), 12)]
+    fm = shifts.fatigue(mixed, NOW)
+    assert fm["weekly_ready"] is False and fm["weekly_hours"] is None
+    # 조회 범위가 지난 7일을 덮으면 근무가 없어도 0시간이 정답이다
     future_only = [_row("데이", datetime(2027, 1, 4, 8, 0, tzinfo=KST), 12),
                    _row("데이", datetime(2027, 1, 12, 8, 0, tzinfo=KST), 12)]
-    ff = shifts.fatigue(future_only, NOW)
-    assert ff["weekly_ready"] is False and ff["weekly_hours"] is None and "7일치 근무 데이터 부족" in ff["weekly_note"]
-    # 조회 범위(coverage)가 지난 7일을 덮으면 근무가 없어도 0시간이 정답이다
     cov = shifts.fatigue(future_only, NOW, coverage=(NOW - timedelta(days=8), NOW))
     assert cov["weekly_ready"] is True and cov["weekly_hours"] == 0.0
     cov_short = shifts.fatigue(future_only, NOW, coverage=(NOW - timedelta(days=2), NOW))
     assert cov_short["weekly_ready"] is False and cov_short["weekly_hours"] is None
+    # 완전한 7일 조회 결과가 빈 목록이면 0시간이 정답이다
+    empty_cov = shifts.fatigue([], NOW, coverage=(NOW - timedelta(days=8), NOW))
+    assert empty_cov["weekly_ready"] is True and empty_cov["weekly_hours"] == 0.0
 
 
 def test_fatigue_consecutive_and_short_rest_hints():
@@ -385,6 +422,22 @@ def test_cli_shift_plan_distinguishes_none_broken_and_mock(tmp_path):
                               str(tmp_path / "nope.json"), "--shift-now", now], cwd=tmp_path, capture_output=True,
                              text=True, encoding="utf8", timeout=120)
     assert missing.returncode == 2 and "캘린더 파일이 없습니다" in missing.stderr
+    # --shift-calendar 직접 입력에도 v12 검증기(시작=종료 같은 비정상 일정 거부) → 종료 코드 2
+    bad = tmp_path / "bad-calendar.json"
+    bad.write_text(json.dumps([{"summary": "데이", "start": {"dateTime": "2026-12-28T08:00:00+09:00"},
+                                "end": {"dateTime": "2026-12-28T08:00:00+09:00"}}], ensure_ascii=False), encoding="utf8")
+    invalid = subprocess.run([sys.executable, "-m", "debate.jarvis", "--shift-plan", "--shift-calendar",
+                              str(bad), "--shift-now", now], cwd=tmp_path, capture_output=True, text=True,
+                             encoding="utf8", timeout=120)
+    assert invalid.returncode == 2 and "출퇴근 계획 입력 오류" in invalid.stderr
+    # --connectors 도 손상된 소스가 있으면 종료 코드 2
+    broken_dir = tmp_path / "broken"
+    broken_dir.mkdir()
+    (broken_dir / "cards.json").write_text("{broken", encoding="utf8")
+    broken_conn = subprocess.run([sys.executable, "-m", "debate.jarvis", "--connectors", "--connectors-dir",
+                                  str(broken_dir), "--connectors-now", now], cwd=tmp_path, capture_output=True,
+                                 text=True, encoding="utf8", timeout=120)
+    assert broken_conn.returncode == 2 and "cards" in broken_conn.stdout
 
 
 # ── 공개 예제 개인정보 정리 ────────────────────────────────────────────────────
