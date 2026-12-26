@@ -480,3 +480,16 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **브리핑 직전 재수집 훅** — `--refresh-before-brief` · 데몬 `AUTO_REFRESH_SIGNALS=1`(기본 OFF). `refresh_before_brief()` 는 **어떤 실패에도 예외를 던지지 않는다**: 갱신 성공 → 원자적 교체 / 타임아웃·429·회로 열림·레지스트리 오류 → 기존 `signals.json` 유지, 신선하면 그걸 쓰고 오래됐거나 없으면 "오래됨/미수집" 안내만 남긴다. 실네트워크는 `SIGNALS_ENABLED=1` 필요(픽스처 모드는 불필요).
 - **CLI** — `--refresh-before-brief [--signals-registry PATH] [--signals-fixture-dir DIR] [--signals-out DIR] [--signals-now ISO]` (실패해도 종료 코드 0 · 솔직한 요약).
 - **`tests/test_jarvis_v23.py` (42건)** — 스프레드 기록·기준 초과 경고·임계치 env·변조 거부·같은 시각 모순 유지 · 레지스트리 검증 20종 · 템플릿 4종 · 픽스처 모드 · ETag/304 캐시·오래된 304 · 리다이렉트 가드 · 429 백오프·타임아웃·회로 차단기 · refresh 훅(성공/실패/오래됨/미수집/CLI) · 데몬 기본 OFF·고장 레지스트리에도 틱 생존.
+
+## v24 — 다채널 `--archive-all` 자동화 & 무료 전환 점검 요약 연동
+
+- **배경** — `--archive` 는 `SLACK_CHANNEL` 한 곳만 갱신해서, 대상 채널 5곳(`SLACK_TARGET_CHANNELS`) 중 나머지 4곳은 `--free-plan-prep` 의 24시간 신선도 문턱에서 걸렸다.
+- **`archive.py` — `export_all()`** — `SLACK_TARGET_CHANNELS` 전 채널을 차례로 아카이브(읽기 전용 · conversations.history/replies 만 호출, 메시지 변경 0 · PII-safe 로그: 채널 ID·건수·오류 종류만).
+  - **이어서 하기(resume)**: 채널마다 24시간 안 최신 검증 백업(무결성·complete·조회 범위)이 이미 있으면 건너뛴다(API 호출 0). `force=True`(`--archive-all-force`)면 건너뛰지 않고 다시 받는다.
+  - **증분/전체 chaining**(`next_archive_plan`): 그 채널의 검증·완전·누락 없는 백업 중 전체 조회까지 이어지는 조사 범위 사슬이 있을 때만 마지막 수집 지점(`collected_range.newest_ts`) 이후만 증분, 아니면 전체 재수집.
+  - **부분 실패 처리**: 한 채널이 실패·미완료여도 다음 채널로 계속 가고, 실패 뒤 다음 채널 전에는 지수 백오프(`backoff_s` → 2배, `max_backoff_s` 상한). `auth.test` 의 실제 워크스페이스 ID 검증을 시작 전에 통과해야 한다(CLI). 끝에 루트 `verify_archive` 로 index·모든 run 무결성 확인.
+  - **보고**: 완료/건너뜀/실패/미완료 채널을 정확히 나열(`render_archive_all`), 실패·미완료 또는 루트 검증 실패면 종료 코드 2.
+- **`--archive-all` CLI** — `ARCHIVE_ALL_ENABLED=1` 때만 실운영(기본 OFF). `--dry-run` 은 모의 Slack 2채널로 완료 → 루트 검증 → 재실행 건너뜀(resume)까지 검증(네트워크 0). `--archive-all-force` 는 신선 백업도 다시 받음. 끝나면 무료 플랜 점검표를 갱신.
+- **`free_plan_summary()`** — 무료 플랜 요약 한 벌: **D-day + 아카이브 검증 X/Y 채널**(`backup_status` 와 같은 기준 — 최신 24h·무결성·complete·조회 범위) + 연동 앱 수(미지정이면 `SLACK_APP_COUNT` 를 세서 적으라는 안내). weekly_brief `Slack 무료 플랜` 절 · 봇 `무료전환` 응답 · Daemon `_free_plan_status` 가 같은 요약(`lines`)을 쓴다.
+- **CLI/봇** — `bot_commands.load_context` 가 `_archive_base` 기준으로 `free_plan_summary` 를 만들고 `무료전환` 이 D-day·아카이브 검증 X/Y·앱 수 안내·manifest·점검표를 함께 보여준다.
+- **`tests/test_jarvis_v24.py` (10건)** — 채널 목록 검증 · 다채널 완료·resume·증분(force) · 부분 실패(레이트리밋 → 미완료 + 백오프 + 이어서) · 하드 실패 백오프 상한 · 루트 변조 탐지 · 팀 불일치 전체 재수집 · free_plan_summary X/Y·앱 안내·오래됨 · weekly·봇·Daemon 연동 · `--archive-all --dry-run` 및 기본 OFF 게이트.

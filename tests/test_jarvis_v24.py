@@ -1,0 +1,310 @@
+"""v24 — 다채널 --archive-all 자동화 & 무료 전환 점검 요약 연동 테스트.
+
+- SLAК_TARGET_CHANNELS 검증 · 증분/전체 판단(next_archive_plan) · 이어서 하기(resume skip) · 부분 실패 · 백오프
+- 읽기 전용(메시지 변경 0) · 루트 무결성 검증 · 실패/건너뜀 채널 정확히 보고
+- free_plan_summary: D-day + 아카이브 검증 X/Y + 연동 앱 수(미지정 안내) → weekly_brief · bot_commands(무료전환) · Daemon
+- CLI --archive-all --dry-run · ARCHIVE_ALL_ENABLED 기본 OFF
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from debate import archive, bot_commands, daily_digest, weekly_brief
+from debate.jarvis import Daemon, Demo
+
+KST = timezone(timedelta(hours=9))
+NOW = datetime(2026, 12, 26, 18, 0, tzinfo=KST)
+REPO = Path(__file__).resolve().parents[1]
+ENV0 = {"ALLOW_PAID_API": "0", "SLACK_FREE_PLAN_DATE": "2027-01-02"}
+
+
+def _iso(dt):
+    return dt.astimezone(KST).isoformat()
+
+
+def _msgs(start_ts: float, count: int = 2):
+    return [{"ts": f"{start_ts + i:.6f}", "user": "U1", "text": f"[안건] 논의 {i}"} for i in range(count)]
+
+
+class _Web:
+    """읽기 전용 Slack 대역 — 호출 메서드를 전부 기록하고 지정한 채널은 실패시킨다."""
+
+    def __init__(self, msgs_by_channel=None, fail=None, team="TDEMO"):
+        self.msgs = msgs_by_channel or {}
+        self.fail = dict(fail or {})          # channel -> (exception, 남은 횟수)
+        self.team = team
+        self.calls = []
+
+    async def _call(self, method, params):
+        self.calls.append((method, dict(params)))
+        if method == "auth.test":
+            return {"ok": True, "team_id": self.team}
+        channel = params.get("channel")
+        if method == "conversations.history":
+            plan = self.fail.get(channel)
+            if plan is not None:
+                exc, left = plan
+                if left > 0:
+                    self.fail[channel] = (exc, left - 1)
+                    raise exc
+            return {"ok": True, "messages": list(self.msgs.get(channel, [])), "has_more": False,
+                    "response_metadata": {"next_cursor": ""}}
+        if method == "conversations.replies":
+            return {"ok": True, "messages": []}
+        raise AssertionError(method)
+
+    def methods(self):
+        return {m for m, _ in self.calls}
+
+
+# ── SLACK_TARGET_CHANNELS 검증 ────────────────────────────────────────────────
+def test_parse_target_channels():
+    assert archive.parse_target_channels(" C0AAA11111 , C0BBB22222 ,C0AAA11111 ") == ["C0AAA11111", "C0BBB22222"]
+    assert archive.parse_target_channels("") == [] and archive.parse_target_channels(None) == []
+    assert archive.parse_target_channels("G012345678,D012345678") == ["G012345678", "D012345678"]
+    for bad in ("not-a-channel", "C12", "X012345678", "C0AAA11111,bad!"):
+        with pytest.raises(ValueError, match="SLACK_TARGET_CHANNELS"):
+            archive.parse_target_channels(bad)
+    many = ",".join(f"C{i:09d}" for i in range(archive.MAX_TARGET_CHANNELS + 1))
+    with pytest.raises(ValueError, match="최대"):
+        archive.parse_target_channels(many)
+
+
+# ── export_all ────────────────────────────────────────────────────────────────
+async def test_export_all_multi_channel_resume_and_incremental(tmp_path):
+    channels = ["C0AAA11111", "C0BBB22222", "C0CCC33333"]
+    web = _Web({ch: _msgs(1733700000 + i * 1000) for i, ch in enumerate(channels)})
+    out = tmp_path / "archive"
+    first = await archive.export_all(web, channels, out_root=out, team="TDEMO", now=NOW, sleep=lambda _s: None)
+    assert first["ok"] is True and first["completed"] == channels and first["skipped"] == []
+    assert first["root_verified"] is True and archive.archive_all_exit_code(first) == 0
+    assert archive.verified_channels(out) == sorted(channels)
+    assert all(r["mode"] == "full" and r["complete"] and r["verified"] for r in first["channels"])
+    assert web.methods() <= {"conversations.history", "conversations.replies"}     # 읽기 전용 — 게시·변경 0
+    index = json.loads((out / "index.json").read_text(encoding="utf8"))
+    assert len(index["runs"]) == 3
+    # 다시 실행 → 24h 안 최신 검증 백업이 있으면 건너뛴다(resume)
+    web2 = _Web()
+    second = await archive.export_all(web2, channels, out_root=out, team="TDEMO", now=NOW + timedelta(hours=1),
+                                      sleep=lambda _s: None)
+    assert second["ok"] is True and second["skipped"] == channels and second["completed"] == []
+    assert web2.calls == []                                               # 건너뛴 채널은 API 를 부르지 않는다
+    # force=True → 증분 재수집(가장 마지막 수집 지점 이후만)
+    web3 = _Web({ch: _msgs(1733710000 + i * 1000) for i, ch in enumerate(channels)})
+    third = await archive.export_all(web3, channels, out_root=out, team="TDEMO", now=NOW + timedelta(hours=2),
+                                     force=True, sleep=lambda _s: None)
+    assert third["ok"] is True and third["completed"] == channels
+    assert all(r["mode"] == "incremental" for r in third["channels"])
+    history_calls = [p for m, p in web3.calls if m == "conversations.history"]
+    assert len(history_calls) == len(channels)
+    expected = {ch: f"{1733700000 + i * 1000 + 1:.6f}" for i, ch in enumerate(channels)}
+    assert all(p.get("oldest") == expected[p["channel"]] for p in history_calls)   # 채널별 마지막 수집 지점
+    assert third["root_verified"] is True
+
+
+async def test_export_all_partial_failure_reports_and_resumes(tmp_path):
+    channels = ["C0AAA11111", "C0BBB22222", "C0CCC33333"]
+    sleeps = []
+    # 레이트리밋(SlackWeb 이 SlackError 를 던지는 상황) → 그 채널은 누락 구간이 남은 incomplete 로 기록된다
+    fail = {"C0BBB22222": (RuntimeError("Slack conversations.history: ratelimited (Retry-After 5초)"), 99)}
+    web = _Web({ch: _msgs(1733700000 + i * 100) for i, ch in enumerate(channels)}, fail=fail)
+    out = tmp_path / "archive"
+    first = await archive.export_all(web, channels, out_root=out, team="TDEMO", now=NOW,
+                                     sleep=sleeps.append, backoff_s=2.0, max_backoff_s=8.0)
+    assert first["ok"] is False and archive.archive_all_exit_code(first) == 2
+    assert first["completed"] == ["C0AAA11111", "C0CCC33333"]
+    assert first["failed"] == [] and first["incomplete"] == ["C0BBB22222"]
+    entry = next(r for r in first["channels"] if r["channel"] == "C0BBB22222")
+    assert entry["complete"] is False and entry["verified"] is True and "누락" in entry["reason"]
+    assert sleeps == [2.0]                                     # 실패 뒤 다음 채널 전에 백오프(429 대비)
+    text = archive.render_archive_all(first)
+    assert "미완료 1: C0BBB22222" in text and "건너뜀(이미 최신 검증) 0" in text and "종료 코드 2" in text
+    # 다시 실행: 미완료 채널만 실제로 받고, 이미 완료된 채널은 건너뛴다
+    web2 = _Web({ch: _msgs(1733720000 + i * 100) for i, ch in enumerate(channels)})
+    second = await archive.export_all(web2, channels, out_root=out, team="TDEMO", now=NOW + timedelta(minutes=10),
+                                      sleep=lambda _s: None)
+    assert second["ok"] is True and second["completed"] == ["C0BBB22222"]
+    assert second["skipped"] == ["C0AAA11111", "C0CCC33333"]
+    assert {p.get("channel") for m, p in web2.calls if m == "conversations.history"} == {"C0BBB22222"}
+    assert archive.verified_channels(out) == sorted(channels)
+
+
+async def test_export_all_hard_failure_exponential_backoff(tmp_path, monkeypatch):
+    original = archive.export
+
+    async def flaky(web, channel, **kwargs):
+        if channel in ("C0AAA11111", "C0BBB22222"):
+            raise RuntimeError("Slack conversations.history: ratelimited (Retry-After 5초)")
+        return await original(web, channel, **kwargs)
+
+    monkeypatch.setattr(archive, "export", flaky)
+    sleeps2 = []
+    web3 = _Web({})
+    res3 = await archive.export_all(web3, ["C0AAA11111", "C0BBB22222", "C0CCC33333"], out_root=tmp_path / "a2",
+                                    team="TDEMO", now=NOW, sleep=sleeps2.append, backoff_s=2.0, max_backoff_s=3.0)
+    assert res3["failed"] == ["C0AAA11111", "C0BBB22222"] and res3["completed"] == ["C0CCC33333"]
+    assert res3["ok"] is False and archive.archive_all_exit_code(res3) == 2
+    assert all(r.get("rate_limited") is True for r in res3["channels"] if r["status"] == "failed")
+    assert sleeps2 == [2.0, 3.0]                               # 2 → 4(상한 3) · 연속 실패는 두 배씩
+    text = archive.render_archive_all(res3)
+    assert "실패 2: C0AAA11111, C0BBB22222" in text and "ratelimited" in text
+
+
+async def test_export_all_incomplete_channel_and_root_tamper(tmp_path):
+    # complete=false 가 되는 상황: 페이지에 is_limited 를 돌려주는 웹
+    class _LimitedWeb(_Web):
+        async def _call(self, method, params):
+            body = await super()._call(method, params)
+            if method == "conversations.history":
+                body["is_limited"] = True
+            return body
+
+    out = tmp_path / "archive"
+    res = await archive.export_all(_LimitedWeb({}), ["C0AAA11111"], out_root=out, team="TDEMO", now=NOW,
+                                   sleep=lambda _s: None)
+    assert res["ok"] is False and res["incomplete"] == ["C0AAA11111"] and res["failed"] == []
+    assert archive.archive_all_exit_code(res) == 2
+    assert "미완료 1: C0AAA11111" in archive.render_archive_all(res)
+    # 다음 실행은 미완료 채널을 건너뛰지 않고 다시 받는다
+    good = _Web({"C0AAA11111": _msgs(1733700000)})
+    res2 = await archive.export_all(good, ["C0AAA11111"], out_root=out, team="TDEMO", now=NOW + timedelta(minutes=30),
+                                    sleep=lambda _s: None)
+    assert res2["ok"] is True and res2["completed"] == ["C0AAA11111"]
+    # 루트가 변조되면 ok=False(루트 검증 실패를 숨기지 않는다)
+    manifest = sorted(out.rglob("manifest.json"))[0]
+    manifest.write_text(manifest.read_text(encoding="utf8") + " ", encoding="utf8")
+    check = archive.verify_archive(out)
+    assert check["ok"] is False
+    res3 = await archive.export_all(_Web(), ["C0AAA11111"], out_root=out, team="TDEMO", now=NOW + timedelta(hours=1),
+                                    sleep=lambda _s: None)
+    assert res3["root_verified"] is False and res3["ok"] is False
+
+
+async def test_export_all_team_mismatch_forces_full_not_incremental(tmp_path):
+    out = tmp_path / "archive"
+    web = _Web({"C0AAA11111": _msgs(1733700000)})
+    first = await archive.export_all(web, ["C0AAA11111"], out_root=out, team="TDEMO", now=NOW, force=True,
+                                     sleep=lambda _s: None)
+    assert first["ok"] is True
+    assert archive.next_archive_plan(out, "C0AAA11111", team="TDEMO")["mode"] == "incremental"
+    assert archive.next_archive_plan(out, "C0AAA11111", team="TOTHER")["mode"] == "full"
+    assert archive.next_archive_plan(out, "C0NONE00000", team="TDEMO")["mode"] == "full"
+
+
+# ── free_plan_summary ────────────────────────────────────────────────────────
+async def _archive_channels(tmp_path, channels, team="TDEMO"):
+    out = tmp_path / "archive"
+    web = _Web({ch: _msgs(1733700000 + i * 1000) for i, ch in enumerate(channels)})
+    res = await archive.export_all(web, channels, out_root=out, team=team, now=NOW, sleep=lambda _s: None)
+    assert res["ok"] is True
+    return out
+
+
+async def test_free_plan_summary_dday_archive_xy_and_app_reminder(tmp_path):
+    out = await _archive_channels(tmp_path, ["C0AAA11111", "C0BBB22222", "C0CCC33333"])
+    env = {**ENV0, "SLACK_TEAM_ID": "TDEMO", "SLACK_TARGET_CHANNELS": "C0AAA11111,C0BBB22222,C0CCC33333"}
+    summary = archive.free_plan_summary(NOW, env=env, out_root=out)
+    assert summary["days_left"] == 7 and summary["transition"].startswith("2027-01-02")
+    assert summary["archive"] == {"verified": 3, "total": 3, "ok": True,
+                                  "verified_channels": ["C0AAA11111", "C0BBB22222", "C0CCC33333"],
+                                  "failed_channels": []}
+    assert summary["app"]["count"] is None and "SLACK_APP_COUNT" in summary["app"]["reminder"]
+    text = "\n".join(summary["lines"])
+    assert "D-7" in text and "2027-01-02" in text and "90일 경계 2026-10-04" in text
+    assert "아카이브 검증 3/3 채널" in text and "모두 통과" in text
+    assert "연동 앱 수 미지정" in text and "한도 10개" in text
+    # 앱 수를 적으면 안내 대신 숫자 줄
+    env2 = {**env, "SLACK_APP_COUNT": "4"}
+    summary2 = archive.free_plan_summary(NOW, env=env2, out_root=out)
+    assert summary2["app"] == {"count": 4, "limit": 10, "reminder": None}
+    assert any("연동 앱 4/10 — 한도 내" in line for line in summary2["lines"])
+    assert not any("미지정" in line for line in summary2["lines"])
+    # 한 채널이 오래되면(26시간 뒤) 검증 X/Y 가 내려가고 확인 필요로 표시
+    later = NOW + timedelta(hours=26)
+    summary3 = archive.free_plan_summary(later, env=env, out_root=out)
+    assert summary3["archive"]["verified"] == 0 and summary3["archive"]["total"] == 3
+    assert summary3["archive"]["ok"] is False
+    text3 = "\n".join(summary3["lines"])
+    assert "아카이브 검증 0/3 채널" in text3 and "확인 필요" in text3 and "C0AAA11111" in text3
+    # 대상 채널 미지정이면 발견된 채널 전체를 대상으로 본다
+    env4 = {**ENV0, "SLACK_TEAM_ID": "TDEMO"}
+    summary4 = archive.free_plan_summary(NOW, env=env4, out_root=out)
+    assert summary4["archive"]["total"] == 3 and summary4["archive"]["ok"] is True
+    # 아카이브 폴더가 없으면: 대상은 아는데 검증 0/3 · 대상도 없으면 0/0 안내
+    summary5 = archive.free_plan_summary(NOW, env=env, out_root=tmp_path / "nope")
+    assert summary5["archive"]["total"] == 3 and summary5["archive"]["verified"] == 0
+    assert summary5["archive"]["ok"] is False
+    assert "아카이브 검증 0/3 채널" in "\n".join(summary5["lines"])
+    summary6 = archive.free_plan_summary(NOW, env={**ENV0, "SLACK_TEAM_ID": "TDEMO"}, out_root=tmp_path / "nope")
+    assert summary6["archive"]["total"] == 0 and summary6["archive"]["ok"] is False
+    assert "아카이브 검증 0/0 채널" in "\n".join(summary6["lines"])
+
+
+async def test_weekly_brief_and_bot_and_daemon_use_summary(tmp_path):
+    out = await _archive_channels(tmp_path, ["C0AAA11111"])
+    env = {**ENV0, "SLACK_TEAM_ID": "TDEMO", "SLACK_TARGET_CHANNELS": "C0AAA11111",
+           "ARCHIVE_DIR": str(out), "DIGEST_SNAPSHOT_DIR": str(tmp_path / "snaps")}
+    summary = archive.free_plan_summary(NOW, env=env, out_root=out)
+    weekly = weekly_brief.build_weekly(NOW, free_plan=summary)
+    sec = next(s for s in weekly["sections"] if s["id"] == "free_plan")
+    text = "\n".join(sec["lines"])
+    assert "D-7" in text and "아카이브 검증 1/1 채널" in text and "연동 앱 수 미지정" in text
+    md = weekly_brief.render_markdown(weekly)
+    assert "아카이브 검증 1/1 채널" in md
+    # 봇 무료전환 — 줄이 그대로 반영되고 기존 manifest·점검표 줄도 남는다
+    router = bot_commands.BotRouter(tmp_path, env, now_fn=lambda: NOW)
+    reply = router.ask("무료전환", now=NOW)["reply"]
+    assert "D-7" in reply and "전환일 2027-01-02" in reply and "90일 경계 2026-10-04" in reply
+    assert "아카이브 검증 1/1 채널" in reply and "연동 앱 수 미지정" in reply
+    assert "아카이브 manifest" in reply and "점검표:" in reply
+    # Daemon 주간 브리핑 상태도 같은 요약(아카이브 X/Y 포함)
+    class _Clock:
+        def __call__(self):
+            return NOW
+
+    app = Daemon(tmp_path / "d", _Web(), Demo(), env, True, clock=_Clock())
+    fp = app._free_plan_status(NOW)
+    assert fp["days_left"] == 7 and fp["archive"]["verified"] == 1 and fp["lines"]
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+def test_archive_all_cli_dry_run_and_gate(tmp_path):
+    cmd = [sys.executable, "-m", "debate.jarvis", "--archive-all", "--dry-run", "--out", str(tmp_path / "a")]
+    proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
+    assert proc.returncode == 0, proc.stderr
+    assert "PASS — 다채널 아카이브 dry-run" in proc.stdout and "CDEMO, CDEMO2" in proc.stdout
+    assert "메시지 변경 0" in proc.stdout and "유료 0" in proc.stdout
+    # 기본 OFF — ARCHIVE_ALL_ENABLED 없이 실운영을 부르면 거부(종료 코드 1)
+    cmd2 = [sys.executable, "-m", "debate.jarvis", "--archive-all"]
+    env2 = {k: v for k, v in os.environ.items() if k not in ("ARCHIVE_ALL_ENABLED", "SLACK_BOT_TOKEN")}
+    env2.update({"PYTHONPATH": str(REPO / "src"), "ALLOW_PAID_API": "0"})
+    proc2 = subprocess.run(cmd2, cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env2)
+    assert proc2.returncode == 1 and "ARCHIVE_ALL_ENABLED=1" in (proc2.stderr + proc2.stdout)
+    # ARCHIVE_ALL_ENABLED=1 이어도 채널 목록이 없으면 중단
+    env3 = {**env2, "ARCHIVE_ALL_ENABLED": "1", "SLACK_BOT_TOKEN": "xoxb-test-token-not-real",
+            "SLACK_TARGET_CHANNELS": ""}
+    proc3 = subprocess.run(cmd2, cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env3)
+    assert proc3.returncode == 1 and "SLACK_TARGET_CHANNELS" in (proc3.stderr + proc3.stdout)
+    # 잘못된 채널 ID 는 조용히 건너뛰지 않고 중단
+    env4 = {**env3, "SLACK_TARGET_CHANNELS": "C0AAA11111,bad-channel"}
+    proc4 = subprocess.run(cmd2, cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env4)
+    assert proc4.returncode == 1 and "채널 ID 형식" in (proc4.stderr + proc4.stdout)
+
+
+def test_weekly_brief_old_plain_report_still_rendered():
+    fp = {"transition": "2027-01-02", "boundary": "2026-10-04", "days_left": 6, "transitioned": False,
+          "warnings": ["채널 수가 지정되지 않았습니다"]}
+    weekly = weekly_brief.build_weekly(NOW, free_plan=fp)
+    text = "\n".join(next(s for s in weekly["sections"] if s["id"] == "free_plan")["lines"])
+    assert "D-6" in text and "채널 수" in text and "아카이브 검증" not in text
+    # daily_digest 는 이 변경으로 영향 없음
+    assert [s["id"] for s in daily_digest.build_digest(NOW)["sections"]] == ["shift", "cards", "api"]
