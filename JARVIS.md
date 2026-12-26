@@ -240,3 +240,20 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **v11 리뷰 보강 2** — ① 조용한 시간 정책(`notifier.set_policy`)을 틱의 **모든 게시 이전**(`alert()`·상태 응답·예산 경계 알림보다 먼저, `shift_from_state` 기준)에 걸고, 캘린더로 근무가 갱신되면 다시 건다. `post()` 가 대기 중인 같은 키를 재전송할 때도 정책을 확인한다 — 재시작 직후 P0 게시가 P1 대기 알림을 끌고 나가지 않는다. ② 불명(`ambiguous`) 항목은 만료보다 **이력 대조가 먼저**다 — 응답만 유실된 항목을 `expired` 로 잘못 적지 않는다. 만료는 아직 안 나간 `queued` 항목에만 적용한다. ③ 출근 브리핑 job(통합·기존 모두)에 `expires=출근 시각` 을 넣어, Slack 장애로 폴백 큐에 남은 브리핑이 출근 시각이 지난 뒤 복구돼도 보내지 않는다.
 - **v11 리뷰 보강 3** — `post()` 의 직접 재전송 경로에서도 만료를 확인한다: 대기 중인 같은 키가 기한(`expires`)이 지났으면 `_send()` 전에 `expired` 로 내리고 보내지 않으며, 이미 `expired` 처리된 업무 키는 같은 키로 다시 불러도 부활하지 않는다(새 큐 항목도 만들지 않음 — 폴백 모드 blocked 분기 포함).
 - **v12 리뷰 보강 2** — `--build-snapshots` 는 새 원본뿐 아니라 **바뀌지 않을 기존 스냅샷까지 쓰기 전에 검증**한다(출력 폴더의 기존 `cards.json` 이 깨져 있으면 새 캘린더도 쓰지 않고 기존 파일을 그대로 둠). 디스크 쓰기 실패로 일부만 갱신되면 `partial_write: true` 와 "파일 단위 원자성만 보장(묶음 전체는 아님) — 이미 새로 쓰인 파일 …" 을 오류·출력에 명시한다. START-HERE·GUIDE 의 끄기 안내에 `Stop-ScheduledTask`(실행 중인 데몬 멈추기)를 더했다.
+
+## v13 — 읽기 전용 입력 커넥터 & 3교대 출퇴근·수면 계산기
+
+- **`src/debate/connectors.py` (신규)** — 바깥 입력을 읽는 입구를 네 가지 읽기 전용 인터페이스로 모은다: `CalendarSource.events(start, end)` · `LedgerSource.rows()` · `CardsSource.snapshot()` · `BudgetSource.snapshot()`. 쓰기·게시·전송 메서드는 하나도 없다(네트워크 0).
+  - 구현: 파일 기반 `FileCalendarSource`(calendar.json) · `FileCardsSource`(cards.json) · `FileBudgetSource`(budget.json) · `JsonLedgerSource`/`CsvLedgerSource`(ledger.json|csv), 환경변수 기반 `StateBudgetSource`(state/budget.json + `DAILY_TOKENS`/`DAILY_USD`), 결정론적 `Mock*`.
+  - `ConnectorSet.from_dir(dir, now, env, allow_mock=False, state_dir=state)` — **실운영 기본값(`allow_mock=False`)에서는 파일이 없으면 데이터 없음(`source="none"`, 빈 소스)** 이다. Mock 자동 폴백은 하지 않는다. Mock 은 리플레이·드라이런이 `allow_mock=True`(CLI `--connectors-mock` / `JARVIS_CONNECTORS_MOCK=1`)를 명시했을 때만 쓴다.
+  - 모든 커넥터마다 `ConnectorInfo`(source · path · ok · error · **as_of · age_hours · stale** · detail)를 남긴다. 카드 스냅샷은 `as_of` 가 48시간을 넘으면 stale, 예산은 `day` 가 오늘이 아니면 stale, 캘린더 파일은 7일을 넘으면 stale. 깨진 파일은 `ok=False` + `error` 로 드러내고 빈 소스로 둔다(몰래 Mock 으로 대체하지 않음).
+  - CLI: `python -m debate.jarvis --connectors [--connectors-dir DIR] [--connectors-now ISO] [--connectors-mock]` → 출처·갱신 시각·유효기간을 한글 표로 출력(외부 호출 0). 환경변수 `JARVIS_CONNECTORS_DIR`.
+- **`src/debate/shifts.py` (신규)** — 3교대 출퇴근·수면 창·출근 준비 창·조용한 시간·피로도 계산기(읽기 전용 · 네트워크 0). 정규화는 `briefing.schedule()` 하나만 쓴다(오피스·데이 08:00, **나이트 로깅 08:00 → 실제 20:00~익일 08:00 · 최대 12시간**).
+  - `normalize` — 근무 행만 남기고 시간순 정렬, 같은 근무 중복 행 제거. `merge_intervals`/`hours_in` — **겹치는 근무는 합집합으로 합쳐 근무시간을 두 번 세지 않는다**.
+  - `sleep_window` — **'권장 수면 시간대'이며 실제 수면 기록이 아니다**(결과에 항상 `disclaimer` 동봉). 나이트 근무 중 → 수면 창 없음 · 나이트 퇴근 후 → 09:00~17:00 · 그 외 → 23:00~07:00.
+  - `prep_window` — 다음 근무 출근 `lead_minutes`(기본 60)분 전 ~ 출근 창과 지금이 그 안인지(`active`).
+  - `quiet` — v5 `notify.evaluate` 에 그대로 위임(자동=근무 기반 기본값).
+  - `fatigue` — 연속 교대(앞 근무 종료~다음 시작 < 24시간 묶음의 최장 길이)·교대 간 최소 휴식·7일 근무시간. **7일 근무시간은 데이터가 7일 이상을 덮을 때만 계산**하고, 짧으면 `weekly_hours=None` + 이유(`weekly_note`). 최소 휴식 < 11시간 / 연속 3교대 / 주 48시간 이상은 ⚠ 힌트.
+  - CLI: `python -m debate.jarvis --shift-plan [--shift-calendar FILE] [--shift-now ISO] [--shift-lead MIN]` — 캘린더 파일이 없고 커넥터에도 없으면 **샘플(가짜)이라고 명시**하고 계산. 외부 호출 0.
+- **`config/slack_agendas.example.json`** — 실명 `user_name`·Slack 사용자 ID 를 가명(`example_user` · `UEXAMPLE01`)으로 정리해 공개 저장소에 실명이 남지 않게 했다.
+- **`tests/test_jarvis_v13.py` (20건)** — 읽기 전용 인터페이스(쓰기 메서드 없음)·파일 없음=`none`(Mock 자동 대체 없음)·출처/as_of/stale 기록·명시적 Mock 표시·깨진 파일 보고·state 예산+env 한도·ledger JSON/CSV·나이트 08:00→20:00 보정·겹침 합집합·수면 창 상태/면책·준비 창 경계·조용한 시간 위임·7일 피로도(부족 시 계산 불가)·연속/짧은 휴식 힌트·CLI(`--connectors`/`--shift-plan`)·예제 파일 실명 0건.

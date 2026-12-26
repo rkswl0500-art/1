@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from filelock import FileLock
 from pydantic import SecretStr
 
-from . import archive, breaker, briefing, daily_digest, fallback, lease, monitor, notify, status
+from . import archive, breaker, briefing, connectors, daily_digest, fallback, lease, monitor, notify, shifts, status
 from .budget import Budget, Guard, atomic, load_json
 from .config import FREE_TIER_PRESETS, OLLAMA, PricingTable, ProviderSlot, Settings, execution_mode
 from .handoff import Ledger
@@ -1269,6 +1269,46 @@ def snapshots_cli(args):
         raise SystemExit(2)
 
 
+def connectors_cli(args):
+    """--connectors: 읽기 전용 입력 커넥터의 출처·갱신 시각·유효기간을 보여준다(외부 호출 0)."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.connectors_now)
+    cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now,
+                                    allow_mock=True if args.connectors_mock else None)
+    print(connectors.render_status(cs))
+    return cs
+
+
+def shift_plan_cli(args):
+    """--shift-plan: 3교대 출퇴근·수면 창·출근 준비 창·피로도 계산 (외부 호출 0)."""
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    now = _digest_now(args.shift_now)
+    if not 1 <= args.shift_lead <= 1440:
+        raise SystemExit("--shift-lead: 1~1440 분 범위가 아닙니다")
+    sample = False
+    if args.shift_calendar:
+        try:
+            rows = daily_digest.load_json(args.shift_calendar)
+        except daily_digest.DigestInputError as exc:
+            raise SystemExit(f"출퇴근 계획 입력 오류: {exc}") from exc
+    else:
+        cs = connectors.load_connectors(args.connectors_dir, root=Path.cwd(), env=os.environ, now=now)
+        if cs.info[connectors.CALENDAR].source == "none":
+            rows = daily_digest.sample_calendar(now)   # 데이터 없음 — 샘플(가짜)임을 아래에 명시한다
+            sample = True
+        else:
+            rows = cs.calendar.events(now - timedelta(days=7), now + timedelta(days=14))
+    try:
+        p = shifts.plan(rows, now, lead_minutes=args.shift_lead)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"출퇴근 계획 입력 오류: {type(exc).__name__}: {exc}") from exc
+    if sample:
+        print("ℹ 캘린더 데이터가 없어 샘플로 계산했습니다(가짜 데이터 — 실운영 아님).")
+    print(shifts.render_text(p))
+
+
 def digest_cli(args):
     """--digest: 출근 60분 전 통합 브리핑을 로컬 입력/샘플로 조립해 출력한다(외부 호출 0)."""
     from . import daily_digest
@@ -1363,7 +1403,29 @@ def main():
                         help="raw-budget.json 에 limit_tokens 가 없을 때 채울 데일리 토큰 한도 (DAILY_TOKENS)")
     parser.add_argument("--budget-limit-usd", default=None,
                         help="raw-budget.json 에 limit_usd 가 없을 때 채울 데일리 USD 한도 (DAILY_USD)")
+    parser.add_argument("--connectors", action="store_true",
+                        help="읽기 전용 입력 커넥터 상태(출처·갱신 시각·유효기간) 출력 (외부 호출 0)")
+    parser.add_argument("--connectors-dir", default=None, metavar="DIR",
+                        help="커넥터 스냅샷 폴더 (기본 JARVIS_CONNECTORS_DIR)")
+    parser.add_argument("--connectors-now", default=None, metavar="ISO",
+                        help="--connectors 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--connectors-mock", action="store_true",
+                        help="리플레이·드라이런용 Mock 소스 허용 (실운영에서는 쓰지 않음)")
+    parser.add_argument("--shift-plan", action="store_true",
+                        help="3교대 출퇴근·수면 창·준비 창·피로도 계산 (외부 호출 0)")
+    parser.add_argument("--shift-calendar", default=None, metavar="FILE",
+                        help="--shift-plan 캘린더 스냅샷 JSON (없으면 커넥터 또는 샘플)")
+    parser.add_argument("--shift-now", default=None, metavar="ISO",
+                        help="--shift-plan 기준 시각 (예: 2026-12-28T07:00:00+09:00)")
+    parser.add_argument("--shift-lead", type=int, default=60, metavar="MIN",
+                        help="--shift-plan 출근 준비 창(분, 기본 60)")
     args = parser.parse_args()
+    if args.connectors:
+        connectors_cli(args)
+        return
+    if args.shift_plan:
+        shift_plan_cli(args)
+        return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)
         return

@@ -5,22 +5,22 @@
   "messages": [
     {
       "type": "message",
-      "user": "U0A0PARKJ",
-      "user_name": "박정렬",
+      "user": "UEXAMPLE01",
+      "user_name": "example_user",
       "text": "[안건] 2027 후쿠오카 료칸 캐리어 처리 방식 결정 — 6인 가족, 2박, 료칸은 짐 보관이 되지만 택배 수령은 안 됨",
       "ts": "1765220400.000100"
     },
     {
       "type": "message",
-      "user": "U0A0PARKJ",
-      "user_name": "박정렬",
+      "user": "UEXAMPLE01",
+      "user_name": "example_user",
       "text": "*[DEBATE]* 후쿠오카 여행 날짜를 1월 9일 출발로 확정할지, 1월 16일로 미룰지",
       "ts": "1765224000.000200"
     },
     {
       "type": "message",
-      "user": "U0A0PARKJ",
-      "user_name": "박정렬",
+      "user": "UEXAMPLE01",
+      "user_name": "example_user",
       "text": "료칸 견적서 다시 보내드릴게요. [안건] 은 다음에 정리하죠",
       "ts": "1765224300.000300"
     }
