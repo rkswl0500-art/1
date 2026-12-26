@@ -508,16 +508,24 @@ def render_html(model: dict) -> str:
                 detail += f" / {int(c['target']):,}원 ({pct}%) · 남은 실적 {c['remaining_to_target']:,}원"
             if c.get("deadline"):
                 detail += f" · 마감 {c['deadline']}" + (f" (D-{c['days_to_deadline']})" if c.get("days_to_deadline") is not None else "")
+            stale_card = bool(c.get("observed_stale"))
+            if stale_card:
+                detail = f"⚠ 관측 오래됨({c.get('stale_reason') or '확인 불가'}) · " + detail
             rows.append(_bar(str(c["name"]), pct, detail,
-                             warn=bool(c.get("days_to_deadline") is not None and 0 <= c["days_to_deadline"] <= 3
-                                       and c.get("remaining_to_target"))))
+                             warn=stale_card or bool(c.get("days_to_deadline") is not None and 0 <= c["days_to_deadline"] <= 3
+                                                     and c.get("remaining_to_target"))))
         fixed = cards.get("fixed_costs") or []
         if fixed:
             rows.append("<ul class='list'>" + "".join(
                 f"<li>{_esc(f['name'])} {f['amount']:,}원 · {f['due'].month}/{f['due'].day} · "
-                f"{'자동납부' if f['autopay'] else '수동 납부'}</li>" for f in fixed[:6]) + "</ul>")
+                f"{'자동납부' if f['autopay'] else '수동 납부'}"
+                f"{' · ⚠ 관측 오래됨(확인 불가)' if f.get('observed_stale') else ''}</li>" for f in fixed[:6]) + "</ul>")
         age = model.get("cards_age_hours")
+        stale_n = int((cards.get("totals") or {}).get("stale_excluded") or 0)
+        stale_f = int((cards.get("totals") or {}).get("stale_fixed_excluded") or 0)
         age_txt = f" · 스냅샷 as_of {_esc(str(cards.get('as_of'))[:16])}" + (f" ({age}h 전)" if age is not None else "")
+        if stale_n or stale_f:
+            age_txt += f" · ⚠ 관측 오래된 항목(카드 {stale_n} · 고정비 {stale_f})은 '확인 불가'로 표시"
         parts.append("<section><h2>카드 실적 프로그레스</h2>" + "".join(rows)
                      + f"<p class='muted'>{age_txt}</p></section>")
     else:

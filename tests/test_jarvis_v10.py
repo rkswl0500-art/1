@@ -68,7 +68,8 @@ def test_card_summary_math_and_warnings():
     summary = daily_digest.card_summary(daily_digest.SAMPLE_CARDS, datetime(2026, 12, 27, 7, 0, tzinfo=KST))
     t = summary["totals"]
     assert t == {"spend": 1022000, "expected_cashback": 38900, "cashback_so_far": 12000,
-                 "remaining_cashback": 26900, "fixed_cost_total": 98000, "fixed_cost_overdue": 0}
+                 "remaining_cashback": 26900, "fixed_cost_total": 98000, "fixed_cost_overdue": 0,
+                 "stale_excluded": 0, "stale_fixed_excluded": 0}   # v25 — 최신성 검증에서 뺀 카드·고정비 수
     assert summary["totals"]["fixed_cost_overdue"] == 0 and summary["overdue_fixed_costs"] == []
     assert summary["today"] == "2026-12-27"
     a, b = summary["cards"]
@@ -97,7 +98,8 @@ def test_card_summary_math_and_warnings():
 
 def test_card_summary_fixed_costs_use_now_and_boundaries():
     # 스냅샷은 12/20 에 만들었지만 '지금'은 12/27 → 12/28 납부가 임박(1일)으로 잡혀야 한다
-    snap = {"as_of": "2026-12-20T07:00:00+09:00", "cards": [], "fixed_costs": [
+    # v25 — 관측 시각이 신선해야 합계에 들어간다(오래된 스냅샷 금액은 제외·경고). 여기서는 납부일 경계만 본다.
+    snap = {"as_of": (NOW - timedelta(hours=1)).isoformat(), "cards": [], "fixed_costs": [
         {"name": "old-snap-due", "amount": 10000, "due": "2026-12-28", "autopay": False},
         {"name": "edge-7d", "amount": 20000, "due": "2027-01-03", "autopay": True},      # today+7 포함
         {"name": "beyond-8d", "amount": 40000, "due": "2027-01-04", "autopay": True},   # today+8 제외

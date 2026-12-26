@@ -530,3 +530,41 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **제한 조회(OLDEST) 거짓 성공 차단** — 채널 백업이 끝나면 `backup_status` 게이트(전체 조회 또는 전체까지 연속 사슬)까지 통과해야 `ok`. 이전 전체 백업 없는 제한 조회는 `incomplete`(종료 코드 2)로 기록.
 - `tests/test_jarvis_v24.py` 13건.
 - **리뷰 2 보강(제한·증분 백업 분리)** — `--archive-all` 은 `OLDEST` 환경변수를 적용하지 않는다(전체 재수집 기본). `export_all(incremental=True)`/`oldest=` 제한 조회는 수집 자체는 허용하되(`entry.limited=True`) `backup_status(require_full=True)` 기본이 "제한·증분 백업(전체 스레드 재검증 아님)" 사유로 걸러 **resume 건너뜀·무료 전환 준비(prep·free_plan_summary)** 에서 제외한다. 그 뒤 `--archive-all` 을 다시 돌리면 전체 재수집으로 채우며, 그 다음부터 건너뛴다. `tests/test_jarvis_v24.py` 15건.
+
+
+
+## v25 — PC 3분 온보딩(.env 점검·템플릿) & 카드·예산 간편 갱신
+
+- **배경** — 실전 테스트에서 남은 마찰 두 가지: ① `.env` 를 손으로 쓰는 마지막 5분 ② 카드(`12/21`)·예산(`12/28`) 스냅샷이 오래돼 빠지는데 원본 JSON 수정이 번거로움.
+- **`--init-env-check [--env-file PATH]`** (`onboarding.check_env`) — `.env` 의 모든 키를 스펙 표대로 점검: `SLACK_BOT_TOKEN`(`xoxb-` 접두·길이), `SLACK_CHANNEL`/`SLACK_TEAM_ID` 형식, `SHEET_ID`, 무료 API 키 접두(`AIza`·`sk-or-`·`gsk_`), `ALLOW_PAID_API=0`, `DAILY_TOKENS`·`DAILY_USD`·`RATES`·`INTERVAL`, `SLACK_TARGET_CHANNELS` 목록, `SLACK_FREE_PLAN_DATE`, 앱·채널 수(미지정이면 `SLACK_APP_COUNT` 를 세어 적으라는 안내), 모든 `*_ENABLED` 스위치 0/1, `.env` BOM·권한(0600)·git 추적 여부. 자리표시자(`your_…`) 거부. **비밀값은 결과·출력에 절대 넣지 않는다**(설정 여부·형식만). 실패 항목마다 평문 한국어 "지금 할 일"을 번호로 제시, 실패가 있으면 종료 코드 1.
+- **`--write-env-template [--env-file PATH]`** — BOM 없는 UTF-8 · 0600 · 비밀값 빈칸인 최소 `.env` 템플릿 생성. 이미 있으면 **절대 덮어쓰지 않는다**(`--force` 도 거부).
+- **`deploy/first-run.ps1`** — PowerShell 첫 실행 마법사: `.env` 없으면 템플릿 생성 → 메모장으로 열기 → `--init-env-check` → 통과/할 일 안내(외부 호출 0).
+- **`--update-card --card-alias NAME --spent N [--target N] [--rate 0~1] [--cap N] [--cashback-so-far N] [--deadline YYYY-MM-DD] [--quick-out DIR] [--quick-raw-dir DIR] [--quick-now ISO]`** (`onboarding.update_card`) — 별칭으로 카드 실적을 갱신(없으면 추가). 별칭은 `pii_guard`·별칭 규칙으로 검사해 **카드번호(Luhn 통과 숫자 13~19자리)·전화번호·이메일·4자리 이상 숫자가 섞인 값은 거부**(쓰지 않음). 기존 `cards.json` 은 먼저 엄격 검증을 통과해야 고치고, 원자적 0600 쓰기(`as_of=now` 정확 기록) 뒤 곧바로 `validate_snapshots` 로 확인(실패 시 종료 코드 3). `--quick-raw-dir` 를 주면 그 폴더의 `raw-cards.json` 도 함께 갱신(정제 규칙 통과 후). 예: `python -m debate.jarvis --update-card --card-alias "신한 B.Big" --spent 247990 --target 270000`.
+- **`--update-budget [--tokens N] [--usd D] [--limit-tokens N] [--limit-usd D] [--paused 0|1] [--day YYYY-MM-DD] [--budget-from-state PATH] [--quick-out DIR] ...`** (`onboarding.update_budget`) — 예산 스냅샷을 오늘(KST) 기준으로 갱신. `state/budget.json` 이 있으면 데몬의 현재 사용량·한도·중지 상태를 읽어 채우고, 명시 인자가 우선. 검증 → 0600 원자 쓰기 → `validate_snapshots`.
+- **CLI 출력** — 비밀값·원문 없이 결과만(사용액·목표·남은 실적·as_of·검증 통과 여부).
+- **`tests/test_jarvis_v25.py` (16건)** — `.env` 점검(빈 환경·정상·형식 오류·자리표시자·주의 항목·BOM/권한)·비밀값 미노출 · 템플릿 0600·덮어쓰기 거부 · `first-run.ps1` BOM/CRLF · 카드 갱신(기존·신규·보존·브리핑 반영·raw 동반) · 카드번호/PII 별칭 거부 · 손상 스냅샷 불변 · 예산 갱신·state 연동·거부 · CLI 종료 코드·`--validate-snapshots` 연계.
+
+### v25 리뷰 1 보강 (아스트라 5건)
+- **P0 카드 최신성 왜곡** — 카드·고정비 항목별 `observed_at` 추가(화이트리스트 키). `update_card` 는 갱신한 카드만 `observed_at=now`, 나머지 카드·고정비는 관측 시각이 없으면 옛 `as_of` 로 고정한다. `daily_digest.card_summary` 가 항목별 관측 시각(없으면 as_of)으로 48시간 초과를 `observed_stale` 경고·줄 표시로 내고, 데몬 `_proactive_cards` 는 관측 오래된 카드·고정비를 빼고 최신 항목만 능동 알림에 쓴다.
+- **P0 예산 거짓 정상 판정** — `update_budget` 은 tokens·usd·limit_tokens·limit_usd·paused 를 모두 명시값(인자 또는 **같은 날짜**의 state/budget.json)으로 받는다. state 날짜가 다르면 사용량을 옮기지 않고(`state_note`), 빠진 값이 있으면 오류로 멈춘다(0·중지 해제로 지어내지 않음). paused 는 bool 만.
+- **P0 민감정보 보호** — `parse_target_channels` 오류 메시지에서 입력 값 echo 제거. `validate_card_alias(env=…)` 가 `JARVIS_PII_DENYLIST` 를 적용하고 CLI 가 env 를 넘긴다.
+- **P1 부분 저장 방지·드라이런** — 모든 대상(raw 포함) 검증을 쓰기 전에 마치고, 쓰기 실패 시 이미 저장된 파일을 밝힌 오류. `update_card/update_budget(dry_run=True)`·CLI `--dry-run` 은 아무 파일도 쓰지 않는다.
+- **P1 온보딩 정확성** — `RATES` 숫자 검증(비숫자 거부), `JARVIS_ROLE=pc|cloud` 필수 점검(템플릿에 `JARVIS_ROLE=pc`), `deploy/first-run.ps1` 는 `--replay-v22`·`START-HERE.md` 만 안내하고 자동 시작 등록(register.ps1)은 운영자 승인 뒤로 분리.
+- v24 리뷰 정책에 맞춰 v19 테스트의 제한·증분 사슬 기대값 갱신(사슬 유효는 `backup_status(require_full=False)` 로 확인, 무료 전환 준비는 exit 2 + "제한·증분 백업" 사유). `tests/test_jarvis_v25.py` 22건.
+
+### v25 리뷰 2 보강 (아스트라 4건)
+- **P0 sanitize_cards observed_at 보존** — `sanitize_cards` 가 카드·고정비의 `observed_at` 을 검증 후 그대로 남긴다(raw → 스냅샷 재빌드에도 관측 시각 유지).
+- **P0 공통 최신성 검증기** — `daily_digest.item_freshness(observed_at, as_of, now)` 하나로 판정: 관측 시각(항목 → 없으면 스냅샷 as_of)이 없거나·형식 오류·미래(5분 초과)·48시간 초과면 신선하지 않음. `card_summary` 는 오래된 항목을 `observed_stale`·`stale_reason` 으로 표시하고 **합계에서 제외**(`totals.stale_excluded`). `fresh_cards_snapshot` 을 데몬 `_proactive_cards` 와 `proactive.evaluate` 직접 호출 모두에 적용해 오래된 카드·고정비 트리거를 막는다. as_of 가 없으면 더 이상 now 로 채워 신선 취급하지 않는다.
+- **P1 쓰기 전 다른 스냅샷 검증** — `update_card`·`update_budget` 은 고치지 않는 다른 스냅샷(budget·calendar·signals)이 깨져 있으면 쓰기 전에 멈춘다(아무 파일도 변경하지 않음).
+- **P1 RATES 유한수** — `Infinity`·`NaN` 거부(`math.isfinite`), 빈 객체 `{}` 는 정상 허용.
+- v10 합계 테스트에 `stale_excluded: 0` 반영·납부일 경계 픽스처를 신선한 as_of 로 정리. `tests/test_jarvis_v25.py` 26건.
+
+### v25 리뷰 3 보강 (아스트라 2건)
+- **P0 관측 시각 없는 기존 항목** — `update_card` 는 갱신하지 않는 카드·고정비에서 `observed_at` 도 옛 `as_of` 도 없어 관측 시각을 확인할 수 없으면 갱신을 거부한다(다른 항목을 '지금' 관측으로 둔갑시키지 않음). 갱신 대상 카드 자신만 있는 스냅샷은 그대로 갱신 가능(그 카드는 `observed_at=now`).
+- **P1 최신성 표시** — `_card_lines`: 전부 관측 오래됨이면 "합계 — 확인 불가 (관측 오래된 카드 N개 제외)" 로, 일부만 신선하면 "부분 합계(신선한 항목만) … 관측 오래된 카드 N개 제외(확인 불가)" 로 표시. 오래된 미납 항목은 "관측 오래됨(확인 필요)". `status_page` 대시보드도 오래된 카드에 "⚠ 관측 오래됨(확인 불가)" 표시·경고 색, 고정비 목록·스냅샷 각주에 관측 오래된 카드 수 안내.
+- `tests/test_jarvis_v25.py` 28건.
+
+### v25 리뷰 4 보강 (아스트라 2건 · 경계)
+- **P0 관측 시각 검증 우회** — ⓐ 갱신 대상 제외는 **카드 한 장에만** 적용(같은 별칭의 고정비는 제외하지 않고 옛 시각으로 고정). ⓑ 기존 cards.json(·raw-cards.json)에 같은 이름의 카드가 여러 개면 모호하므로 갱신 거부. ⓒ raw-cards.json 은 **자기 스냅샷의 as_of** 만 관측 시각으로 인정(cards.json 의 as_of 를 빌리지 않음) — 없고 다른 항목이 있으면 거부.
+- **P1 고정비만 오래된 합계** — `totals.stale_fixed_excluded` 추가. 합계 줄은 카드·고정비 제외 건수를 함께 세어 "부분 합계(신선한 항목만) … 관측 오래된 항목 제외(카드 N개 · 고정비 M개, 확인 불가)", 전부 오래됐으면 "합계 — 확인 불가 …". 대시보드 각주도 "관측 오래된 항목(카드 N · 고정비 M)은 '확인 불가'로 표시".
+- `tests/test_jarvis_v25.py` 31건.

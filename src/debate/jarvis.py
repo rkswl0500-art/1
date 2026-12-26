@@ -641,7 +641,16 @@ class Daemon:
         except (snapshots.SnapshotError, KeyError, ValueError, TypeError) as exc:
             self.proactive_last_error = f"cards: {str(exc)[:120]}"
             return None
-        return cards
+        # v25 — 항목별 최신성 검증(공통 검증기): 관측 오래된·시각 없는 카드·고정비는 능동 알림에 쓰지 않는다
+        fresh = daily_digest.fresh_cards_snapshot(cards, now)
+        if fresh is None:
+            self.proactive_last_error = "모든 카드·고정비의 관측 시각이 오래됨/없음 — 능동 알림에 쓰지 않음"
+            return None
+        dropped_cards = len(cards.get("cards") or []) - len(fresh["cards"])
+        dropped_fixed = len(cards.get("fixed_costs") or []) - len(fresh["fixed_costs"])
+        if dropped_cards or dropped_fixed:
+            self.proactive_last_error = f"관측 오래된 항목 제외: 카드 {dropped_cards} · 고정비 {dropped_fixed}"
+        return fresh
 
     def _proactive_signals(self):
         """로컬 신호 JSON(PROACTIVE_SIGNALS 경로). 없으면 None, 깨졌으면 오류를 남기고 None."""
@@ -2183,6 +2192,89 @@ def refresh_before_brief_cli(args):
     print(signals_live.render_refresh(result))
 
 
+def update_card_cli(args):
+    """v25 — --update-card: 카드 한 장의 실적을 별칭으로 안전하게 갱신(원자적 0600 · 바로 --validate-snapshots)."""
+    from . import onboarding
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    if not args.card_alias:
+        _fail2("--update-card 는 --card-alias 가 필요합니다 (예: --card-alias \"신한 B.Big\")")
+    if args.spent is None:
+        _fail2("--update-card 는 --spent 가 필요합니다")
+    now = _digest_now(args.quick_now)
+    out = Path(args.quick_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
+    raw_dir = Path(args.quick_raw_dir) if args.quick_raw_dir else None
+    try:
+        result = onboarding.update_card(out, alias=args.card_alias, spent=args.spent, target=args.target,
+                                        rate=args.rate, cap=args.cap, cashback_so_far=args.cashback_so_far,
+                                        deadline=args.deadline, now=now, raw_dir=raw_dir, env=env,
+                                        dry_run=bool(args.dry_run))
+    except onboarding.QuickUpdateError as exc:
+        _fail2(f"카드 갱신 오류: {exc}")
+    print(onboarding.render_card_update(result))
+    if not result["ok"]:
+        print(snapshots.render_report(result["verification"]))
+        raise SystemExit(3)
+
+
+def update_budget_cli(args):
+    """v25 — --update-budget: 예산 스냅샷을 오늘(KST) 기준으로 갱신(데몬 state/budget.json 값으로 채울 수 있음)."""
+    from . import onboarding
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    now = _digest_now(args.quick_now)
+    out = Path(args.quick_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
+    raw_dir = Path(args.quick_raw_dir) if args.quick_raw_dir else None
+    paused = None
+    if args.paused is not None:
+        raw = str(args.paused).strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            paused = True
+        elif raw in {"0", "false", "no", "off"}:
+            paused = False
+        else:
+            _fail2("--paused: 0 또는 1 이어야 합니다")
+    state_path = Path(args.budget_from_state) if args.budget_from_state else None
+    if args.budget_from_state is None and (Path.cwd() / "state" / "budget.json").is_file():
+        state_path = Path.cwd() / "state" / "budget.json"
+    try:
+        result = onboarding.update_budget(out, now=now, day=args.day, tokens=args.tokens, usd=args.usd,
+                                          limit_tokens=args.limit_tokens, limit_usd=args.limit_usd, paused=paused,
+                                          state_path=state_path, raw_dir=raw_dir, dry_run=bool(args.dry_run))
+    except onboarding.QuickUpdateError as exc:
+        _fail2(f"예산 갱신 오류: {exc}")
+    print(onboarding.render_budget_update(result))
+    if not result["ok"]:
+        print(snapshots.render_report(result["verification"]))
+        raise SystemExit(3)
+
+
+def init_env_check_cli(args):
+    """v25 — --init-env-check: .env 준비 상태를 점검한다(비밀값 미출력 · 외부 호출 0)."""
+    from . import onboarding
+
+    result = onboarding.check_env(Path(args.env_file or ".env"))
+    print(onboarding.render_env_check(result))
+    if not result["ok"]:
+        raise SystemExit(1)
+
+
+def write_env_template_cli(args):
+    """v25 — --write-env-template: 최소 .env 템플릿 생성(이미 있으면 절대 덮어쓰지 않는다)."""
+    from . import onboarding
+
+    try:
+        path = onboarding.write_env_template(Path(args.env_file or ".env"))
+    except onboarding.QuickUpdateError as exc:
+        _fail2(str(exc))
+    print(f".env 템플릿 생성: {path} (0600 · BOM 없는 UTF-8 · 비밀값 없음)")
+    print("메모장으로 열어 값을 채운 뒤: python -m debate.jarvis --init-env-check")
+
+
 def bot_cli(args):
     """v21 — 대화형 봇 명령 한 번 실행(--ask) 또는 Slack 이벤트 페이로드 드라이런(--bot-dry-run)."""
     from . import bot_commands
@@ -2726,6 +2818,35 @@ def main():
                         help="개인정보(PII) 스캔: 전화·이메일·카드(Luhn)·주민번호 모양·금지 문자열 (기본: 현재 폴더, 외부 호출 0)")
     parser.add_argument("--pii-history", action="store_true", help="--pii-scan 에서 과거 git 커밋의 추가 줄도 검사(보고만)")
     parser.add_argument("--pii-deny", default=None, metavar="단어,단어", help="--pii-scan 금지 문자열(쉼표 구분) — JARVIS_PII_DENYLIST 에 더함")
+    parser.add_argument("--init-env-check", action="store_true",
+                        help="v25 — .env 준비 상태 점검(형식·필수 키·비밀값 미출력 · 한국어 할 일 목록 · 외부 호출 0)")
+    parser.add_argument("--write-env-template", action="store_true",
+                        help="v25 — 최소 .env 템플릿 생성(0600 · BOM 없는 UTF-8 · 이미 있으면 덮어쓰지 않음)")
+    parser.add_argument("--env-file", default=None, metavar="PATH", help="--init-env-check/--write-env-template 대상 (기본 .env)")
+    parser.add_argument("--update-card", action="store_true",
+                        help="v25 — 카드 실적 간편 갱신: --card-alias + --spent [--target] …(검증 → 원자적 0600 → 재검증)")
+    parser.add_argument("--card-alias", default=None, metavar="NAME", help="--update-card 카드 별칭(카드번호 거부)")
+    parser.add_argument("--spent", default=None, metavar="KRW", help="--update-card 현재 실적 사용액")
+    parser.add_argument("--target", default=None, metavar="KRW", help="--update-card 실적 목표")
+    parser.add_argument("--rate", default=None, metavar="0~1", help="--update-card 캐시백 비율(0.05 = 5%%)")
+    parser.add_argument("--cap", default=None, metavar="KRW", help="--update-card 캐시백 한도")
+    parser.add_argument("--cashback-so-far", default=None, metavar="KRW", help="--update-card 지금까지 받은 캐시백")
+    parser.add_argument("--deadline", default=None, metavar="YYYY-MM-DD", help="--update-card 실적 마감일")
+    parser.add_argument("--update-budget", action="store_true",
+                        help="v25 — 예산 스냅샷을 오늘(KST) 기준으로 갱신(state/budget.json 값으로 채움)")
+    parser.add_argument("--tokens", default=None, metavar="N", help="--update-budget 오늘 사용 토큰")
+    parser.add_argument("--usd", default=None, metavar="USD", help="--update-budget 오늘 사용 USD")
+    parser.add_argument("--limit-tokens", default=None, metavar="N", help="--update-budget 하루 토큰 한도")
+    parser.add_argument("--limit-usd", default=None, metavar="USD", help="--update-budget 하루 USD 한도")
+    parser.add_argument("--paused", default=None, metavar="0|1", help="--update-budget 호출 중지 여부")
+    parser.add_argument("--day", default=None, metavar="YYYY-MM-DD", help="--update-budget 기준 날짜(기본 오늘 KST)")
+    parser.add_argument("--budget-from-state", default=None, metavar="PATH",
+                        help="--update-budget 값을 읽을 데몬 budget.json (기본 state/budget.json 이 있으면 사용)")
+    parser.add_argument("--quick-out", default=None, metavar="DIR",
+                        help="--update-card/--update-budget 스냅샷 폴더 (기본 DIGEST_SNAPSHOT_DIR 또는 state/snapshots)")
+    parser.add_argument("--quick-raw-dir", default=None, metavar="DIR",
+                        help="--update-card/--update-budget raw-cards.json·raw-budget.json 이 있으면 함께 갱신")
+    parser.add_argument("--quick-now", default=None, metavar="ISO", help="--update-card/--update-budget 기준 시각")
     parser.add_argument("--render-status", action="store_true",
                         help="로컬 상태 대시보드 HTML 한 장 생성(인라인 CSS+SVG · 외부 CDN/JS 0 · 외부 호출 0)")
     parser.add_argument("--status-out", default=None, metavar="PATH", help="--render-status 출력 HTML 경로 (기본 reports/status-날짜.html)")
@@ -2760,6 +2881,18 @@ def main():
     args = parser.parse_args()
     if args.pii_scan is not None:
         pii_cli(args)
+        return
+    if args.write_env_template:
+        write_env_template_cli(args)
+        return
+    if args.init_env_check:
+        init_env_check_cli(args)
+        return
+    if args.update_card:
+        update_card_cli(args)
+        return
+    if args.update_budget:
+        update_budget_cli(args)
         return
     if args.render_status:
         status_cli(args)
