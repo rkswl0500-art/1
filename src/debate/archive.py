@@ -1295,7 +1295,7 @@ def _range_chain_ok(ch_runs: list[dict], latest: dict, team: str | None = None) 
 
 def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | None = None,
                   max_age_hours: float = BACKUP_MAX_AGE_HOURS, targets: list[str] | None = None,
-                  team: str | None = None) -> dict:
+                  team: str | None = None, require_full: bool = True) -> dict:
     """v19 — 채널 ID 별 **최신** 백업의 시각·수집 완전성·조회 범위를 점검한다.
 
     - 최신 선정·경과시간은 index.json 이 아니라 **검증된 manifest 의 created_at** 기준(과거의 완전한 백업은 최신으로 세지 않는다).
@@ -1340,6 +1340,11 @@ def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | N
         range_ok, range_detail = _range_chain_ok(ch_runs, latest, team)
         if not range_ok:
             reasons.append(range_detail)
+        limited = _oldest_applied_ts(manifest) is not None
+        if limited and require_full:
+            # v24 리뷰 — 제한·증분 백업은 별도로 허용하되, 전체 스레드 재검증(전체 재수집)이 아니므로
+            #   무료 전환 준비(prep) 와 resume 건너뜀 판정에는 세지 않는다.
+            reasons.append("제한·증분 백업(전체 스레드 재검증 아님) — 전체 재수집(--archive-all)이 필요합니다")
         ok = not reasons
         channels[channel] = {
             "channel": channel, "ok": ok, "reasons": reasons,
@@ -1351,6 +1356,7 @@ def backup_status(out_root: Path | str, *, now: datetime, boundary_ts: float | N
             "collected_oldest_ts": (manifest.get("collected_range") or {}).get("oldest_ts"),
             "collected_newest_ts": (manifest.get("collected_range") or {}).get("newest_ts"),
             "requested_oldest_applied": (manifest.get("requested_range") or {}).get("oldest_applied"),
+            "limited": limited,
         }
         for reason in reasons:
             problems.append(f"{channel}: {reason}")
@@ -1654,11 +1660,15 @@ async def export_all(
             entry.update({"archive_id": manifest.get("archive_id"), "dir": manifest.get("dir"),
                           "counts": manifest.get("counts"), "complete": complete, "verified": bool(verify.get("ok"))})
             if verify.get("ok") and complete:
-                # v24 리뷰 — 수집 뒤 backup_status 게이트까지 통과해야 성공(전체 조회 사슬 없는 제한 조회 OLDEST 는 실패)
-                gate = backup_status(safe_root, now=now, targets=[channel], team=team, max_age_hours=max_age_hours)
+                # v24 리뷰 — 수집 뒤 backup_status 게이트까지 통과해야 성공(전체 조회 사슬 없는 제한 조회 OLDEST 는 실패).
+                #   제한·증분(chosen 있음)은 전체 스레드 재검증이 아니므로 연속 사슬만 확인하고, 이어서 할 때는
+                #   resume 건너뜀·무료 전환 준비에서 빠진다(require_full=True 기본).
+                gate = backup_status(safe_root, now=now, targets=[channel], team=team, max_age_hours=max_age_hours,
+                                     require_full=chosen is None)
                 info = gate["channels"].get(channel) or {}
                 if gate["ok"] and info.get("ok"):
                     entry["status"] = "ok"
+                    entry["limited"] = chosen is not None
                     consecutive = 0
                 else:
                     entry["status"] = "incomplete"
@@ -1773,7 +1783,9 @@ def free_plan_summary(now: datetime, *, env=None, out_root: Path | str | None = 
     failed = [ch for ch, info in (backups["channels"].items() if backups else []) if not info.get("ok")]
     backups_ok = bool(backups and backups["ok"])
     if backups is not None and not backups_ok:
-        problems.extend(f"채널 {ch}: 최신 검증 백업 없음/불일치" for ch in failed[:5])
+        for ch in failed[:5]:
+            reasons = [str(r) for r in (backups["channels"].get(ch, {}).get("reasons") or []) if r][:1]
+            problems.append(f"채널 {ch}: " + (reasons[0] if reasons else "최신 검증 백업 없음/불일치"))
     raw_count = (env.get("SLACK_CHANNEL_COUNT") or "").strip()
     channel_count = None
     if raw_count:

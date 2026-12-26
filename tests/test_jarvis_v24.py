@@ -388,3 +388,74 @@ async def test_free_plan_summary_root_tamper_and_channel_count_mismatch_block_ga
     assert wrong_team["archive"]["ok"] is False and wrong_team["gate_ok"] is False
     no_count = archive.free_plan_summary(NOW, env={**env, "SLACK_CHANNEL_COUNT": ""}, out_root=out2)
     assert no_count["archive"]["ok"] is False and any("채널 수 미지정" in p for p in no_count["archive"]["problems"])
+
+
+# ── v24 리뷰 2 보강 (아스트라 1건 — 제한·증분 백업은 준비·resume 에서 제외) ───────────────
+async def test_incremental_run_is_allowed_but_excluded_from_resume_and_free_plan(tmp_path):
+    channels = ["C0AAA11111", "C0BBB22222"]
+    msgs = {ch: _msgs(1733700000 + i * 1000) for i, ch in enumerate(channels)}
+    out = tmp_path / "archive"
+    first = await archive.export_all(_Web(msgs), channels, out_root=out, team="TDEMO", now=NOW,
+                                     sleep=lambda _s: None)
+    assert first["ok"] is True and all(r.get("limited") is False for r in first["channels"])
+    # 증분(incremental=True)은 별도로 허용 — 수집 자체는 ok, limited 로 표시
+    inc = await archive.export_all(_Web(msgs), channels, out_root=out, team="TDEMO", now=NOW + timedelta(minutes=30),
+                                   force=True, incremental=True, sleep=lambda _s: None)
+    assert inc["ok"] is True and all(r["mode"] == "incremental" and r["limited"] is True for r in inc["channels"])
+    # 그러나 최신이 증분 백업이면 backup_status(require_full 기본) 는 무료 전환 준비용으로 인정하지 않는다
+    st = archive.backup_status(out, now=NOW + timedelta(hours=1), targets=channels, team="TDEMO")
+    assert st["ok"] is False and all(not info["ok"] for info in st["channels"].values())
+    assert all(any("제한·증분 백업" in r for r in info["reasons"]) for info in st["channels"].values())
+    env = {**ENV0, "SLACK_TEAM_ID": "TDEMO", "SLACK_TARGET_CHANNELS": ",".join(channels),
+           "SLACK_CHANNEL_COUNT": "2", "SLACK_APP_COUNT": "3"}
+    summary = archive.free_plan_summary(NOW + timedelta(hours=1), env=env, out_root=out)
+    assert summary["archive"]["ok"] is False and summary["gate_ok"] is False
+    assert any("제한·증분 백업" in p for p in summary["archive"]["problems"])
+    # resume 건너뜀도 되지 않는다 — 다시 실행하면 전체 재수집(기본)으로 채우고, 그 뒤에는 건너뛴다
+    again_web = _Web({ch: _msgs(1733720000 + i * 1000) for i, ch in enumerate(channels)})
+    again = await archive.export_all(again_web, channels, out_root=out, team="TDEMO", now=NOW + timedelta(hours=2),
+                                     sleep=lambda _s: None)
+    assert again["ok"] is True and again["skipped"] == [] and again["completed"] == channels
+    assert all(r["mode"] == "full" and r.get("limited") is False for r in again["channels"])
+    skipped = await archive.export_all(_Web({}), channels, out_root=out, team="TDEMO", now=NOW + timedelta(hours=3),
+                                       sleep=lambda _s: None)
+    assert skipped["skipped"] == channels and skipped["ok"] is True
+    summary2 = archive.free_plan_summary(NOW + timedelta(hours=3), env=env, out_root=out)
+    assert summary2["archive"]["ok"] is True and summary2["gate_ok"] is True
+
+
+async def test_archive_all_cli_does_not_apply_oldest_env(tmp_path, monkeypatch):
+    import argparse
+
+    from debate import jarvis as jm
+
+    captured = {}
+
+    async def fake_export_all(web, channels, **kwargs):
+        captured.update(kwargs)
+        captured["channels"] = list(channels)
+        return {"ok": True, "checked_at": NOW.isoformat(), "channels": [], "completed": list(channels), "skipped": [],
+                "failed": [], "incomplete": [], "root_verified": False, "root_problems": []}
+
+    async def fake_team(web):
+        return "TDEMO"
+
+    class _Web:
+        def __init__(self, token):
+            self.token = token
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(archive, "export_all", fake_export_all)
+    monkeypatch.setattr(archive, "team_id", fake_team)
+    monkeypatch.setattr(jm, "SlackWeb", _Web)
+    monkeypatch.delenv("ARCHIVE_ALL_ENABLED", raising=False)
+    for key, val in {"ARCHIVE_ALL_ENABLED": "1", "SLACK_BOT_TOKEN": "xoxb-" + "t" * 24,
+                     "SLACK_TARGET_CHANNELS": "C0AAA11111,C0BBB22222", "SLACK_TEAM_ID": "TDEMO",
+                     "OLDEST": "1733699000.000000", "ARCHIVE_DIR": str(tmp_path / "a")}.items():
+        monkeypatch.setenv(key, val)
+    args = argparse.Namespace(dry_run=False, out=None, archive_all_force=False)
+    await jm.archive_all_cli(args)
+    assert captured["channels"] == ["C0AAA11111", "C0BBB22222"]
+    assert captured["oldest"] is None and captured["incremental"] is False     # OLDEST 환경변수로 제한 조회 우회 불가

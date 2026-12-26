@@ -529,3 +529,4 @@ tests/test_jarvis_v21.py` 51건(기존 44 + 보강 7).
 - **무료 전환 요약이 `--free-plan-prep` 과 같은 기준** — `free_plan_summary` 는 대상 채널(`SLACK_TARGET_CHANNELS`)·워크스페이스(`SLACK_TEAM_ID`)·채널 수(`SLACK_CHANNEL_COUNT`)가 지정돼 있고, 루트 무결성(`verify_archive`)과 채널별 최신 24h `backup_status`·채널 수 대조까지 통과해야 `archive.ok`/`gate_ok`=True. 미지정·불일치·루트 실패는 `archive.problems` 와 "확인 필요: …" / "무료 전환 준비 미완료 — 남은 항목: …" 줄로 표시.
 - **제한 조회(OLDEST) 거짓 성공 차단** — 채널 백업이 끝나면 `backup_status` 게이트(전체 조회 또는 전체까지 연속 사슬)까지 통과해야 `ok`. 이전 전체 백업 없는 제한 조회는 `incomplete`(종료 코드 2)로 기록.
 - `tests/test_jarvis_v24.py` 13건.
+- **리뷰 2 보강(제한·증분 백업 분리)** — `--archive-all` 은 `OLDEST` 환경변수를 적용하지 않는다(전체 재수집 기본). `export_all(incremental=True)`/`oldest=` 제한 조회는 수집 자체는 허용하되(`entry.limited=True`) `backup_status(require_full=True)` 기본이 "제한·증분 백업(전체 스레드 재검증 아님)" 사유로 걸러 **resume 건너뜀·무료 전환 준비(prep·free_plan_summary)** 에서 제외한다. 그 뒤 `--archive-all` 을 다시 돌리면 전체 재수집으로 채우며, 그 다음부터 건너뛴다. `tests/test_jarvis_v24.py` 15건.
