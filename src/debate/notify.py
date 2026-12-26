@@ -78,7 +78,7 @@ def quiet_config(env) -> QuietConfig:
 def priority(job: dict) -> str:
     """작업 하나의 알림 우선순위."""
     notice = job.get("notice")
-    if notice in {"status", "tokens", "briefing", "urgent"}:
+    if notice in {"status", "tokens", "briefing", "digest_briefing", "urgent"}:
         return "P0"
     if notice == "api_alert":
         return "P0" if job.get("level") == "billing" else "P1"
