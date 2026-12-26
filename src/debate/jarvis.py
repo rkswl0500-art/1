@@ -1833,21 +1833,83 @@ def snapshots_cli(args):
 
     if (Path.cwd() / ".env").exists():
         load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
     now = _digest_now(args.snapshots_now)
     try:
         if args.build_snapshots:
             out = Path(args.snapshots_out or os.environ.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
             report = snapshots.build_snapshots(
                 args.build_snapshots, out, now=now,
-                limit_tokens=args.budget_limit_tokens, limit_usd=args.budget_limit_usd,
+                limit_tokens=args.budget_limit_tokens, limit_usd=args.budget_limit_usd, env=env,
             )
         else:
-            report = snapshots.validate_snapshots(args.validate_snapshots, now=now)
+            report = snapshots.validate_snapshots(args.validate_snapshots, now=now, env=env)
     except snapshots.SnapshotError as exc:
         raise SystemExit(f"스냅샷 오류: {exc}") from exc
     print(snapshots.render_report(report))
     if not report["ok"]:
         raise SystemExit(2)
+
+
+def signals_cli(args):
+    """v20 — 시그널 수집·검증: 기본은 로컬 픽스처(오프라인) · live 는 SIGNALS_ENABLED=1 + --signals-live."""
+    from . import signals
+
+    if (Path.cwd() / ".env").exists():
+        load_dotenv(".env", encoding="utf-8-sig")
+    env = dict(os.environ)
+    now = _digest_now(args.signals_now)
+    if args.validate_signals is not None:
+        try:
+            data = signals.read_snapshot(args.validate_signals)
+            summary = signals.validate_signals(data, now=now, env=env)
+        except signals.SignalError as exc:
+            _fail2(f"시그널 검증 오류: {exc}")
+        print(signals.render_report(data, now=now, env=env))
+        print(f"검증 통과 — 신선 {summary['fresh']} · 오래됨 {summary['stale']} · 미래 {summary['future']}건")
+        return
+    fixture, urls = args.signals_fixture, list(args.signals_url or [])
+    if not fixture and not urls:
+        _fail2("--collect-signals 은 --signals-fixture FILE 또는 --signals-url URL 이 필요합니다")
+    if fixture and urls:
+        _fail2("--signals-fixture 와 --signals-url 은 한 번에 하나만 지정합니다")
+    if urls and not args.signals_live:
+        _fail2("--signals-url 수집은 --signals-live 와 함께만 실행합니다(실네트워크 · SIGNALS_ENABLED=1 필요)")
+    dry_run = bool(args.signals_dry_run or args.dry_run)
+    if urls and dry_run:
+        _fail2("--dry-run/--signals-dry-run 은 픽스처(오프라인) 전용입니다 — live 수집과 함께 쓸 수 없습니다")
+    out_dir = Path(args.signals_out or env.get("DIGEST_SNAPSHOT_DIR") or "state/snapshots")
+    previous = None
+    existing = out_dir / "signals.json"
+    if existing.is_file():
+        try:
+            previous = signals.read_snapshot(existing)          # 델타 계산용 — 깨졌으면 쓰지 않음
+        except signals.SignalError:
+            previous = None
+    try:
+        if urls:
+            snapshot = signals.collect_live(urls, now=now, env=env, previous=previous)
+        else:
+            raw = signals.read_fixture(fixture)
+            snapshot = signals.collect_payloads([("fixture", raw)], now=now, env=env, previous=previous)
+    except PermissionError as exc:
+        _fail2(str(exc))
+    except signals.SignalError as exc:
+        _fail2(f"시그널 입력 오류: {exc}")
+    print(signals.render_report(snapshot, now=now, env=env))
+    if dry_run:
+        print("드라이런 — 파일을 저장하지 않았습니다 (픽스처 모드 · 외부 호출 0).")
+        return
+    if snapshot.get("_all_failed"):
+        keep = "기존 signals.json 을 그대로 둡니다" if existing.is_file() else "저장하지 않았습니다"
+        _fail2(f"모든 피드 수집에 실패했습니다 — {keep}")
+    data = {k: v for k, v in snapshot.items() if not k.startswith("_")}
+    try:
+        signals.validate_signals(data, now=now, env=env)
+        path = signals.write_snapshot(snapshot, out_dir)
+    except (signals.SignalError, ValueError, OSError) as exc:
+        _fail2(f"시그널 저장 오류: {exc}")
+    print(f"저장: {path}")
 
 
 def connectors_cli(args):
@@ -2277,6 +2339,22 @@ def main():
                         help="raw-budget.json 에 limit_tokens 가 없을 때 채울 데일리 토큰 한도 (DAILY_TOKENS)")
     parser.add_argument("--budget-limit-usd", default=None,
                         help="raw-budget.json 에 limit_usd 가 없을 때 채울 데일리 USD 한도 (DAILY_USD)")
+    parser.add_argument("--collect-signals", action="store_true",
+                        help="v20 — 환율·반도체·정책 시그널 수집·정규화(기본 로컬 픽스처 · 외부 유료 호출 0)")
+    parser.add_argument("--signals-fixture", default=None, metavar="FILE",
+                        help="--collect-signals 원본 시그널 피드 JSON(오프라인 · raw-signals.json 모양)")
+    parser.add_argument("--signals-url", action="append", default=None, metavar="URL",
+                        help="--collect-signals 공개 피드 URL(최대 10 · --signals-live + SIGNALS_ENABLED=1 필요)")
+    parser.add_argument("--signals-live", action="store_true",
+                        help="--signals-url 로 공개 https 피드만 읽도록 허용(기본 OFF · SIGNALS_ENABLED=1 필요)")
+    parser.add_argument("--signals-out", default=None, metavar="DIR",
+                        help="--collect-signals signals.json 저장 폴더 (기본 DIGEST_SNAPSHOT_DIR 또는 state/snapshots)")
+    parser.add_argument("--signals-now", default=None, metavar="ISO",
+                        help="--collect-signals/--validate-signals 기준 시각 (기본 지금 KST)")
+    parser.add_argument("--signals-dry-run", action="store_true",
+                        help="--collect-signals 결과를 출력만 하고 저장하지 않음")
+    parser.add_argument("--validate-signals", default=None, metavar="PATH",
+                        help="signals.json(또는 그 폴더) 검증 — 구조·화이트리스트·신선도 (외부 호출 0)")
     parser.add_argument("--connectors", action="store_true",
                         help="읽기 전용 입력 커넥터 상태(출처·갱신 시각·유효기간) 출력 (외부 호출 0)")
     parser.add_argument("--connectors-dir", default=None, metavar="DIR",
@@ -2372,6 +2450,9 @@ def main():
         return
     if args.pipeline_dry_run:
         pipeline_cli(args)
+        return
+    if args.validate_signals is not None or args.collect_signals:
+        signals_cli(args)
         return
     if args.build_snapshots or args.validate_snapshots:
         snapshots_cli(args)
