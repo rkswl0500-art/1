@@ -410,3 +410,26 @@ v10 의 `daily_digest`(통합 브리핑 빌더·CLI)를 데몬의 출근 60분 �
 - **v20 리뷰 보강 4 (아스트라 경계 조건 2건)** —
   ① **델타 시각 경계**: 델타는 **엄격하게 이전 시각**(`observed_at` < 최신)의 관측만 쓴다 — 같은 시각의 중복 관측(880·882)은 변동률을 만들지 않는다(이전 스냅샷도 같은/뒤 시각이면 무시).
   ② **XML 필수 구조**: RSS 는 `channel` 이 있어야(`<rss><error>…</error></rss>` 거부), Atom 은 `id`/`title` 이 있어야(RDF 는 `channel`), 그 밖의 루트는 파싱 실패. 구조가 맞는 빈 피드만 정상(항목 0)으로 본다.
+
+## v21 — 대화형 봇 명령 라우터 (`src/debate/bot_commands.py`)
+
+- **명령 8종(결정론적 · 읽기 전용 · 유료 호출 0)** — `상태`(임대·hold·대기/보류·회로 차단기·예산·아카이브·무료 플랜·시그널 요약) · `근무`(7일 3교대 — 나이트 20:00 보정·최대 12시간·겹침 합집합·최근 7일) · `카드`(신선한 스냅샷일 때만 실적·마감, 48시간 초과면 오래됐다고만 답하고 숫자를 보여 주지 않음) · `시그널`(최신 검증 환율·반도체·정책 — 출처·시각·링크, 오래된 항목 제외) · `브리핑`(지금 스냅샷으로 조립한 통합 브리핑 미리보기) · `주간`(주간 브리핑 미리보기) · `무료전환`(D-day·90일 경계·아카이브 manifest·점검표) · `도움말`. 별칭·`<@봇>` 멘션·대괄호·존댓말 꼬리(`상태요`)를 받아 준다.
+- **안전 규칙** — ① 읽기 전용(셸·파일 쓰기·LLM·HTTP 없음). ② `BOT_ALLOWED_USERS` · `BOT_ALLOWED_CHANNELS` 가 **설정돼 있으면 fail-closed**(목록 밖 차단, 설정했는데 빈 값이면 전부 차단). ③ 이벤트 ID 중복 제거(최근 512개 — `event_id` 없으면 `team:channel:ts`). ④ 사용자별 쿨다운(기본 3초)·속도 제한(기본 60초에 5회) — `BOT_COOLDOWN_SECONDS` · `BOT_RATE_MAX` · `BOT_RATE_WINDOW_SECONDS`, 잘못된 값은 ValueError. ⑤ 응답 2800자 절단 · HTML 이스케이프·멘션 무력화 · 내보내기 전 `pii_guard.scan_text` 검사에서 걸리면 응답 자체를 보내지 않고 안전 문구로 대체(값 비노출).
+- **기본 OFF** — `.env` `BOT_COMMANDS_ENABLED=1` 이어야 Slack 이벤트(`--bot-dry-run`)에 답한다. 로컬 CLI `--ask` 는 명시 실행이라 기본값과 무관하게 동작하며, 허용 목록이 설정돼 있으면 CLI 도 똑같이 대조한다(`--ask-user` · `--ask-channel` 기본 `local-cli`).
+- **CLI** — `--ask "<문장>" [--ask-user ID] [--ask-channel ID] [--ask-now ISO] [--ask-json]` · `--bot-dry-run event.json`(Slack Events API 페이로드 한 건 드라이런 — 게시 0) · 무시 대상: `bot_id`·`bot_message`·`message_changed`·`USLACKBOT`·지원하지 않는 이벤트·`missing_event_id`(차단).
+- **`tests/test_jarvis_v21.py` (44건)** — 명령 정규화 19종 · 8개 명령 응답(상태/보류/임대 만료/회로 열림/근무 보정·12시간/카드 신선·오래됨·없음/시그널 신선·오래됨·없음·손상/브리핑·주간/무료전환/도움말·모름) · 손상 스냅샷 생존 · 읽기 전용(파일 무변경) · 허용 목록 fail-closed · 이벤트 필터·enabled 게이트 · 중복 이벤트 · 쿨다운·속도 제한 · 잘못된 env · 절단 · XSS/멘션/PII 차단 · dry-run 어댑터 · CLI(--ask/JSON/허용 목록/--bot-dry-run).
+
+- **v21 리뷰 보강 (아스트라 재검토 5건)** —
+  ① **P0 Slack 접근 권한**: Slack 이벤트(`handle_event`·`--bot-dry-run`)는 `BOT_ALLOWED_TEAMS`·`BOT_ALLOWED_USERS`·`BOT_ALLOWED_CHANNELS` 가 **모두** 설정·비어 있지 않을 때만 응답한다(하나라도 미설정·빈 값 → `allowlist_unset`, 팀 없음 → `missing_team`, 다른 팀 → `unauthorized_team`). 로컬 `--ask` 는 명시 실행이라 목록이 설정된 경우에만 대조.
+  ② **이벤트 멱등·일반 대화**: 같은 `team:channel:ts` 키도 중복 제거(같은 메시지가 `app_mention`·`message` 두 갈래로 와도 1회). 명시적 명령이 아닌 일반 대화는 무응답(`not_a_command`).
+  ③ **최신성·투명성**: 카드 최신성 검사(`_cards_freshness`)를 `카드`·`브리핑`·`주간` 이 공통으로 적용(오래됨·미래·as_of 없음 → 금액 빼고 경고). 조회 범위(coverage)가 없는 7일 합계는 `부분 합계(조회 범위 미확인)`. `ALLOW_PAID_API=1` 이면 상태·브리핑·주간 응답에 경고.
+  ④ **개인정보 검사 순서**: 원문 검사 → HTML 이스케이프·멘션 무력화 → 이스케이프 후 기준 2800자 절단 → 최종 검사 (`_sanitize_and_clip`). `&` 3000자가 이스케이프로 14,000자가 되지 않는다.
+  ⑤ **아카이브 거짓 '완전' 차단**: 최신 manifest 는 `archive.verify_archive()` 로 재검증 — `complete` 는 `is True` + 검증 통과일 때만 '완전', 변조(`"false"` 문자열 등)는 `미검증`/`불완전`.
+  `tests/test_jarvis_v21.py` 54건(기존 44 + 보강 10).
+
+- **v21 리뷰 보강 2 (아스트라 경계 조건 3건)** —
+  ① **명령 판별·쿨다운**: 명시적 명령 판별을 `_gate()`(쿨다운·중복 기록) **전에** 수행 — 일반 대화는 쿨다운을 소모하지 않는다. `normalize_command` 는 꼬리말 허용 목록(`_TAIL_RE`)을 지켜 `카드 분실했어` 같은 문장은 명령이 아니고, 맨 앞 멘션 **하나만**(app_mention) 벗긴 뒤 다른 멘션이 남으면 명령이 아니다(`message` 이벤트는 멘션이 있으면 명령 아님). 중복(`event_id`·`team:channel:ts`)은 명령 판정 전에 거른다.
+  ② **아카이브 루트 무결성**: `archive.verify_archive(ARCHIVE_DIR)` 로 루트(`index.json`·모든 run 대조)까지 검증 — `index.json` 이 손상되면 manifest 가 멀쩡해도 `미검증/불완전`(완전은 루트 검증 `ok`+`complete is True`+manifest `is True` 일 때만).
+  ③ **캘린더 완전성**: coverage 없는 빈 스냅샷은 `스냅샷 내 근무 없음 — 전체 조회 범위 미확인` · `현재 근무 확인 불가 — 조회 범위 미확인` (단정적 '예정된 근무 없음'/'근무 중 아님' 금지).
+  ④ **꼬리말 허용 목록 통일**: 붙은 꼬리말(`카드해지했어`·`카드확인했어` 등)도 `_TAIL_RE.fullmatch()` 로만 — 우회 없음(`카드해줘`는 허용).
+  `tests/test_jarvis_v21.py` 54건.
