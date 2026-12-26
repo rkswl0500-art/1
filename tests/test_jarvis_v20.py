@@ -130,6 +130,26 @@ def test_fx_delta_from_previous_snapshot_and_same_batch():
     assert snap3["signals"][0]["delta"] is None and snap3["signals"][0]["delta_pct"] is None
 
 
+def test_delta_ignores_invalid_previous_snapshot():
+    """이전 스냅샷이 구조·단위·범위 검증을 통과하지 못하면 델타를 쓰지 않는다(리뷰 3)."""
+    prev_ok = _snap([_fx("JPY/100KRW", 870.0, NOW - timedelta(hours=6))])
+    good = _snap([_fx("JPY/100KRW", 880.5)], previous=prev_ok)
+    assert good["signals"][0]["delta"] == 10.5 and good["signals"][0]["delta_pct"] == 1.21
+    # 잘못된 이전 엔화 값 1 을 넣어도 +87,900% 같은 델타가 나오면 안 된다
+    bad_prev = json.loads(json.dumps(prev_ok))
+    bad_prev["signals"][0].update(value=1.0, level=0, threshold=None, severity="info")
+    collected = signals.collect_payloads([("fixture", [_fx("JPY/100KRW", 880.5)])], now=NOW, env={},
+                                         previous=bad_prev)
+    assert collected["signals"][0]["delta"] is None and collected["signals"][0]["delta_pct"] is None
+    assert any("이전 시그널 스냅샷" in w for w in collected["_warnings"])
+    # 단위가 다른 이전 스냅샷도 델타에 쓰지 않는다
+    bad_unit = json.loads(json.dumps(prev_ok))
+    bad_unit["signals"][0]["unit"] = "USD/100JPY"
+    collected2 = signals.collect_payloads([("fixture", [_fx("JPY/100KRW", 880.5)])], now=NOW, env={},
+                                         previous=bad_unit)
+    assert collected2["signals"][0]["delta"] is None
+
+
 def test_contradictory_fx_feeds_same_time_quarantined():
     t = NOW - timedelta(hours=1)
     snap = _snap([_fx("USD/KRW", 1455.0, t, source="a"), _fx("USD/KRW", 1480.0, t, source="b")])
@@ -272,6 +292,15 @@ def test_invalid_env_config_fails_closed():
         signals.load_config({"SIGNALS_FX_MAX_AGE_HOURS": "0"})
     with pytest.raises(signals.SignalError):
         signals.load_config({"SIGNALS_ASSET_RULES": json.dumps({"NOPE": {"levels": [1]}})})
+    # 알려진 지표의 단위는 설정으로도 바꿀 수 없다(리뷰 3) — 허용 단위 동의어만 통과하고 정본 단위로 저장된다
+    with pytest.raises(signals.SignalError, match="단위"):
+        signals.load_config({"SIGNALS_FX_RULES": json.dumps({
+            "JPY/100KRW": {"levels": [850, 875, 900], "unit": "USD/100JPY"}})})
+    with pytest.raises(signals.SignalError, match="단위"):
+        signals.load_config({"SIGNALS_ASSET_RULES": json.dumps({"GOLD": {"levels": [2500], "unit": "KRW/g"}})})
+    ok = signals.load_config({"SIGNALS_FX_RULES": json.dumps({
+        "JPY/100KRW": {"levels": [850, 875, 900], "unit": "KRW/100JPY"}})})
+    assert ok["fx_rules"]["jpy_100krw"]["unit"] == "원/100엔"          # 정본 단위 고정
 
 
 # ── 스냅샷 검증 · 읽기/쓰기 ────────────────────────────────────────────────────
@@ -346,6 +375,20 @@ def test_snapshot_gets_stale_over_time_and_usable_signals_filters_it():
     assert summary["warnings"]
     usable = signals.usable_signals(snap, now=later, env={})
     assert [r["id"] for r in usable] == [r["id"] for r in snap["signals"] if r["category"] == "news"]
+
+
+def test_future_observed_at_is_rejected_even_with_valid_published_at():
+    """뉴스 발행 시각이 정상이어도 관측 시각이 미래면 검증에서 빠져야 한다(리뷰 3)."""
+    snap = _snap([_fx(), _news()])
+    news_idx = next(i for i, r in enumerate(snap["signals"]) if r["category"] == "news")
+    tampered = json.loads(json.dumps(snap))
+    tampered["signals"][news_idx]["observed_at"] = _iso(NOW + timedelta(days=2))
+    summary = signals.validate_signals(tampered, now=NOW, env={})
+    assert summary["future"] == 1 and any("미래" in w for w in summary["warnings"])
+    usable = signals.usable_signals(tampered, now=NOW, env={})
+    assert [r["category"] for r in usable] == ["fx"]
+    # 반대로 수집 시 observed_at 이 미래면 이미 격리된다
+    assert _snap([_fx("USD/KRW", 1455, NOW + timedelta(hours=1))])["quarantined"][0]["reason"] == "future_timestamp"
 
 
 def test_write_read_snapshot_atomic_permissions(tmp_path):
@@ -450,13 +493,32 @@ def test_parse_atom_separates_published_from_updated():
     assert sorted(q["reason"] for q in snap["quarantined"]) == ["missing_published", "stale"]
 
 
-def test_parse_feed_rejects_doctype_entity_and_garbage():
+def test_parse_feed_rejects_doctype_entity_and_unsupported_structure():
     with pytest.raises(signals.SignalError, match="DOCTYPE"):
         signals.parse_feed("<!DOCTYPE x [<!ENTITY a 'b'>]><rss/>", now=NOW)
     with pytest.raises(signals.SignalError, match="XML"):
         signals.parse_feed("<not xml", now=NOW)
     with pytest.raises(signals.SignalError):
         signals.parse_feed(123, now=NOW)
+    # HTTP 200 이어도 RSS/Atom 이 아닌 XML 은 성공(빈 피드)이 아니라 파싱 실패다(리뷰 3)
+    with pytest.raises(signals.SignalError, match="XML 구조"):
+        signals.parse_feed("<error>not a feed</error>", now=NOW)
+    # 구조가 맞는 빈 피드는 오류가 아니라 정상적으로 빈 목록
+    assert signals.parse_feed("<rss version='2.0'><channel><title>x</title></channel></rss>", now=NOW) == []
+
+
+def test_collect_live_non_feed_xml_marks_failure_and_all_failed():
+    http = StubHTTP([_resp(body=b"<error>not a feed</error>", ctype="text/xml")])
+    snap = signals.collect_live(["https://example.com/bad.xml"], now=NOW, env={"SIGNALS_ENABLED": "1"},
+                                fetcher=_fetcher(http_get=http))
+    assert snap["signals"] == [] and snap["_all_failed"] is True
+    assert snap["fetch_log"][0]["ok"] is False and snap["fetch_log"][0]["error"] == "parse"
+    # 진짜 빈 RSS 는 성공(항목 0)으로 본다
+    empty = StubHTTP([_resp(body=b"<rss version='2.0'><channel><title>x</title></channel></rss>",
+                            ctype="application/rss+xml")])
+    snap2 = signals.collect_live(["https://example.com/empty.xml"], now=NOW, env={"SIGNALS_ENABLED": "1"},
+                                 fetcher=_fetcher(http_get=empty))
+    assert snap2["fetch_log"][0]["ok"] is True and snap2["_all_failed"] is False
 
 
 def test_parse_json_feed_envelope_and_defaults():
