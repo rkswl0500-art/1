@@ -368,6 +368,7 @@ _ERROR_HINTS = {
     "ratelimited": "레이트리밋에 걸렸습니다 — 잠시 뒤 다시 실행하세요",
     "msg_too_long": "회신문이 Slack 길이 제한을 넘었습니다",
     "no_text": "보낼 본문이 비었습니다",
+    "invalid_arguments": "Slack 이 요청 인자를 거부했습니다 — 메서드별 전송 형식(GET/POST)과 필수 인자(channel·ts 등)를 확인하세요",
 }
 
 
@@ -388,12 +389,39 @@ def _retry_delay(raw: Any, attempt: int, cap: float) -> tuple[float, bool]:
     return (value, True) if value > cap else (value, False)
 
 
+#: GET 쿼리 문자열로 보내야 하는 메서드.
+#: Slack Web API 는 대부분의 메서드를 JSON POST 본문으로 받지만 `conversations.replies` 는
+#: JSON POST 를 `invalid_arguments` 로 거절한다(2026-12-27 dobi 워크스페이스 #dobi-briefing 실측 —
+#: 스레드 답글이 통째로 누락됐다). GET + 쿼리 파라미터로 보내면 같은 인자(channel·ts·cursor·limit)가
+#: 그대로 통해 4/4 채널 아카이브가 끝났다. 같은 실행에서 `conversations.history` 와 `auth.test` 는
+#: JSON POST 로 정상 응답을 확인했으므로(아카이브 3/4채널 완료 · auth.test 연결 확인) 기존
+#: POST 경로를 유지한다 — 동작이 검증된 경로만 건드린다.
+_GET_METHODS = frozenset({"conversations.replies"})
+
+
+def _query_params(payload: Mapping[str, Any]) -> dict[str, str]:
+    """GET 쿼리 문자열용 — Slack 이 받는 문자열로만 바꾸고 None 은 뺀다(bool 은 true/false)."""
+    params: dict[str, str] = {}
+    for key, value in payload.items():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            params[str(key)] = "true" if value else "false"
+        else:
+            params[str(key)] = str(value)
+    return params
+
+
 class SlackWeb:
     """Slack Web API 최소 클라이언트. 토큰은 로그·예외에 절대 찍지 않습니다.
 
     Slack 은 HTTP 429(Retry-After 헤더) 또는 200 + error:"ratelimited"
     (retry_after 필드)로 레이트리밋을 알린다. 무료 플랜 전환 뒤에는 호출 제한이
     더 자주 걸릴 수 있어, 둘 다 짧게 쉬었다가 다시 보낸다(attempts 회까지).
+
+    전송 형식: `_GET_METHODS`(`conversations.replies`)는 GET + 쿼리 파라미터,
+    나머지(`chat.postMessage`·`conversations.history`·`auth.test`)는 JSON POST.
+    레이트리밋 재시도는 두 형식 모두 같은 `_call` 루프에서 처리한다.
     """
 
     def __init__(self, token: str, *, timeout_s: float = 20.0,
@@ -411,9 +439,13 @@ class SlackWeb:
         self._sleep = sleep
 
     async def _call(self, method: str, payload: dict) -> dict:
+        use_get = method in _GET_METHODS
         for attempt in range(1, self._attempts + 1):
             try:
-                resp = await self._client.post(f"/{method}", json=payload)
+                if use_get:
+                    resp = await self._client.get(f"/{method}", params=_query_params(payload))
+                else:
+                    resp = await self._client.post(f"/{method}", json=payload)
             except httpx.TimeoutException as e:
                 raise SlackError(f"Slack {method} 시간 초과 ({e.__class__.__name__})") from e
             except httpx.HTTPError as e:

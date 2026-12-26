@@ -3,6 +3,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -65,6 +66,47 @@ def _history_page(ts: str, text: str, cursor: str | None = None, has_more: bool 
         "messages": [
             {"ts": ts, "user": "U1", "text": text, "thread_ts": ts, "reply_count": 3, "latest_reply": f"{ts}3"},
         ],
+    }
+
+
+async def test_archive_replies_through_slackweb_send_get_with_cursor():
+    """실제 SlackWeb 을 통과해도 conversations.replies 가 GET + cursor 로 페이지를 돈다."""
+    seen: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        if "cursor" not in request.url.params:
+            return httpx.Response(200, json={
+                "ok": True, "has_more": True, "response_metadata": {"next_cursor": "r2"},
+                "messages": [
+                    {"ts": "100.000100", "thread_ts": "100.000100", "text": "부모"},
+                    {"ts": "100.000101", "thread_ts": "100.000100", "text": "답글1"},
+                ],
+            })
+        return httpx.Response(200, json={
+            "ok": True, "has_more": False, "response_metadata": {"next_cursor": ""},
+            "messages": [
+                {"ts": "100.000100", "thread_ts": "100.000100", "text": "부모"},
+                {"ts": "100.000102", "thread_ts": "100.000100", "text": "답글2"},
+            ],
+        })
+
+    web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), sleep=lambda _s: None)
+    missing: list[dict] = []
+    try:
+        replies = await archive._replies(
+            web, "C0CPX0X7BAL", "100.000100", 200, 60,
+            time.monotonic() + 60, time.monotonic, missing,
+        )
+    finally:
+        await web.aclose()
+
+    assert [r["ts"] for r in replies] == ["100.000101", "100.000102"] and missing == []
+    assert [method for method, _, _ in seen] == ["GET", "GET"]
+    assert seen[0][1] == "/api/conversations.replies"
+    assert seen[0][2] == {"channel": "C0CPX0X7BAL", "ts": "100.000100", "limit": "200"}
+    assert seen[1][2] == {
+        "channel": "C0CPX0X7BAL", "ts": "100.000100", "limit": "200", "cursor": "r2",
     }
 
 
