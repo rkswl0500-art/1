@@ -13,13 +13,14 @@ from pathlib import Path
 from debate import replay_week
 
 
-def _run_cli(tmp_path: Path) -> tuple[subprocess.CompletedProcess, dict]:
-    out = tmp_path / "week"
+def _run_cli(tmp_path: Path, out: Path | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+    out = out or (tmp_path / "week")
     proc = subprocess.run(
         [sys.executable, "-m", "debate.jarvis", "--replay-week", "--out", str(out)],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=240,
     )
-    report = json.loads((out / "replay-week-report.json").read_text(encoding="utf8"))
+    reports = sorted(out.glob("run-*/replay-week-report.json"))
+    report = json.loads(reports[-1].read_text(encoding="utf8")) if reports else {}
     return proc, report
 
 
@@ -50,8 +51,10 @@ def test_cli_replay_week_passes_all_16_assertions_without_duplicates_or_loss(tmp
     # 주간 브리핑은 blocks 를 달고 나갔다
     weekly = [p for p in report["posts"] if "주간 브리핑" in p["head"]]
     assert len(weekly) == 1 and weekly[0]["blocks"] is True and weekly[0]["at"].startswith("2027-01-03T21:00")
-    # md 리포트
-    md = (tmp_path / "week" / "replay-week-report.md").read_text(encoding="utf8")
+    # md 리포트 — 실행별 폴더(run-…) 안에 json·md 가 함께 있고, 작업 폴더는 그 안의 state-root
+    assert Path(report["run_dir"]).is_dir() and Path(report["run_dir"]).name.startswith("run-")
+    assert Path(report["state_root"]).parent == Path(report["run_dir"])
+    md = Path(report["files"]["markdown"]).read_text(encoding="utf8")
     assert "PASS" in md and "168시간" in md and "중복 게시 0" in md
     assert report["counts"]["storm_provider_calls"] == 2
     assert report["counts"]["posts"] == len(report["posts"])
@@ -59,8 +62,8 @@ def test_cli_replay_week_passes_all_16_assertions_without_duplicates_or_loss(tmp
     assert report["external_requests_blocked"] == 0 and report["paid_model_calls"] == 0
     assert report["total_usd"] == "0" and report["usage_log_rows"] > 0
     assert report["ledger_calls"] == 1 and "LedgerSpy" in report["assertions"][-1]["detail"]
-    # 실행마다 새 작업 폴더 — 기존 폴더를 지우지 않는다
-    assert Path(report["state_root"]).is_dir() and Path(report["state_root"]).name.startswith("state-root-")
+    # 실행마다 새 폴더 — 기존 폴더·리포트를 지우거나 덮어쓰지 않는다
+    assert Path(report["state_root"]).is_dir() and Path(report["state_root"]).name == "state-root"
 
 
 def test_replay_week_window_constants_and_markdown_renderer():
@@ -81,26 +84,58 @@ def test_replay_week_window_constants_and_markdown_renderer():
     assert "**FAIL**" in md and "[✓] 가" in md and "[✗] 나" in md and "boom" in md
 
 
-def test_replay_week_preserves_existing_out_files_and_refuses_unignored_git_path(tmp_path):
+def test_replay_week_preserves_existing_out_files_and_refuses_unsafe_out_paths(tmp_path):
     out = tmp_path / "week"
     (out / "state-root").mkdir(parents=True)
     (out / "state-root" / "keep.txt").write_text("사용자 파일", encoding="utf8")
     (out / "keep-me.txt").write_text("유지", encoding="utf8")
-    proc, report = _run_cli(tmp_path)
-    assert proc.returncode == 0
-    # 기존 state-root 폴더와 파일은 그대로, 새 실행은 별도 state-root-<시각>-<hex> 폴더를 쓴다
+    (out / "replay-week-report.json").write_text("이전 리포트", encoding="utf8")
+    proc1, report1 = _run_cli(tmp_path)
+    proc2, report2 = _run_cli(tmp_path)
+    assert proc1.returncode == 0 and proc2.returncode == 0
+    # 기존 폴더·파일·이전 리포트는 그대로 — 실행마다 새 run-<시각>-<hex> 폴더가 생긴다
     assert (out / "state-root" / "keep.txt").read_text(encoding="utf8") == "사용자 파일"
     assert (out / "keep-me.txt").exists()
-    assert Path(report["state_root"]).name != "state-root" and Path(report["state_root"]).is_dir()
+    assert (out / "replay-week-report.json").read_text(encoding="utf8") == "이전 리포트"
+    assert report1["run_dir"] != report2["run_dir"]
+    assert Path(report1["files"]["json"]).is_file() and Path(report2["files"]["json"]).is_file()
 
-    # Git 저장소 안의 무시되지 않은 경로에는 쓰지 않는다
+    # Git 저장소 안의 무시되지 않은 경로에는 쓰지 않는다(디렉터리 생성 전에 검증)
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
     bad = subprocess.run([sys.executable, "-m", "debate.jarvis", "--replay-week", "--out", str(repo / "leak")],
                          cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=240)
     assert bad.returncode != 0 and "출력 경로 오류" in (bad.stderr + bad.stdout)
-    assert not (repo / "leak" / "replay-week-report.json").exists()
+    assert not (repo / "leak").exists()
+    # 심볼릭 링크 출력 경로 거부(다른 파일 덮어쓰기 방지)
+    target = tmp_path / "target.txt"
+    target.write_text("원본", encoding="utf8")
+    link = tmp_path / "linkout"
+    link.symlink_to(target)
+    sym = subprocess.run([sys.executable, "-m", "debate.jarvis", "--replay-week", "--out", str(link)],
+                         cwd=tmp_path, capture_output=True, text=True, encoding="utf8", timeout=240)
+    assert sym.returncode != 0 and "심볼릭 링크" in (sym.stderr + sym.stdout)
+    assert target.read_text(encoding="utf8") == "원본"
+
+
+def test_usage_summary_rejects_empty_corrupt_and_invalid_rows(tmp_path):
+    from debate import replay_week
+
+    log = tmp_path / "logs"
+    log.mkdir()
+    good = {"at": "2026-12-28T01:00:00+00:00", "model": "gemini-free/x", "input": 10, "output": 5, "usd": "0"}
+    lines = [
+        json.dumps(good), "{not json", json.dumps({}), json.dumps(dict(good, usd="abc")),
+        json.dumps(dict(good, input=-1)), json.dumps(dict(good, model="")), json.dumps(dict(good, at="언제")),
+    ]
+    (log / "token_usage.jsonl").write_text("\n".join(lines) + "\n", encoding="utf8")
+    summary = replay_week._usage_summary(tmp_path)
+    assert summary["rows"] == 1 and summary["corrupt_rows"] == 6 and summary["paid_rows"] == 0
+    assert summary["usd"] == "0"
+    (log / "token_usage.jsonl").write_text(json.dumps(dict(good, usd="0.25")) + "\n", encoding="utf8")
+    paid = replay_week._usage_summary(tmp_path)
+    assert paid["paid_rows"] == 1 and paid["usd"] == "0.25" and paid["corrupt_rows"] == 0
 
 
 async def test_token_log_chunk_keys_differ_by_call_id_even_with_identical_text(tmp_path):

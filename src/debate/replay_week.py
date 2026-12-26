@@ -26,7 +26,7 @@ import hashlib
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -214,14 +214,17 @@ def _env() -> dict:
     }
 
 
-def _new_state_root(report_dir: Path) -> Path:
-    """실행마다 **새** 작업 폴더를 만든다 — 기존 폴더·사용자 파일은 절대 지우지 않는다."""
+def _new_run_dir(out: Path) -> Path:
+    """실행마다 **새** 폴더를 만든다 — 리포트(json·md)와 작업 state-root 가 그 안에 들어간다.
+
+    기존 폴더·파일은 절대 지우거나 덮어쓰지 않는다(고정 경로 write_text·심볼릭 링크 덮어쓰기 방지).
+    """
     for _ in range(50):
-        candidate = report_dir / f"state-root-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
-        if not candidate.exists():
+        candidate = out / f"run-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+        if not candidate.exists() and not candidate.is_symlink():
             candidate.mkdir(parents=True)
             return candidate
-    raise RuntimeError("state-root 폴더 이름을 만들지 못했습니다")
+    raise RuntimeError("실행 폴더 이름을 만들지 못했습니다")
 
 
 def _sync_cards(root: Path, when: datetime, *, spend: int = 412000) -> None:
@@ -285,18 +288,49 @@ def _charge_to(app: Daemon, when: datetime, target_tokens: int) -> int:
 
 
 def _usage_summary(root: Path) -> dict:
-    rows = []
+    """사용 로그를 **엄격히** 읽는다 — 빈 객체·손상 JSON·필수 필드 누락·잘못된 USD 는 corrupt_rows 로 센다."""
     path = _usage_path(root)
+    lines: list[str] = []
     if path.is_file():
-        for line in path.read_text(encoding="utf8").splitlines():
-            if line.strip():
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    pass
-    paid = [r for r in rows if isinstance(r, dict) and Decimal(str(r.get("usd") or "0")) > 0]
-    usd = sum((Decimal(str(r.get("usd") or "0")) for r in rows if isinstance(r, dict)), Decimal(0))
-    return {"rows": len(rows), "paid_rows": len(paid), "usd": str(usd)}
+        lines = [line for line in path.read_text(encoding="utf8").splitlines() if line.strip()]
+    rows: list[tuple[dict, Decimal]] = []
+    corrupt = 0
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            corrupt += 1
+            continue
+        if not isinstance(row, dict):
+            corrupt += 1
+            continue
+        model = row.get("model")
+        inp, out = row.get("input"), row.get("output")
+        timestamp = row.get("at")
+        valid = (isinstance(model, str) and bool(model.strip())
+                 and isinstance(inp, int) and not isinstance(inp, bool) and inp >= 0
+                 and isinstance(out, int) and not isinstance(out, bool) and out >= 0
+                 and isinstance(timestamp, str) and bool(timestamp.strip()))
+        usd = None
+        if valid:
+            try:
+                usd = Decimal(str(row.get("usd")))
+                if not usd.is_finite() or usd < 0:
+                    valid = False
+            except (InvalidOperation, ValueError):
+                valid = False
+        if valid:
+            try:
+                datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+            except ValueError:
+                valid = False
+        if not valid:
+            corrupt += 1
+            continue
+        rows.append((row, usd))
+    paid = sum(1 for _r, u in rows if u > 0)
+    total_usd = sum((u for _r, u in rows), Decimal(0))
+    return {"rows": len(rows), "paid_rows": paid, "usd": str(total_usd), "corrupt_rows": corrupt}
 
 
 def _post_key(rec: dict) -> str:
@@ -338,9 +372,13 @@ async def run_replay_week(out_dir: Path | str | None = None) -> dict:
 
 async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C901 - 주간 카오스 시나리오 한 곳에
     out = Path(out_dir) if out_dir is not None else Path("reports") / f"replay-week-{WEEK_END:%Y-%m-%d}"
+    if out.is_symlink():
+        raise ValueError(f"출력 경로가 심볼릭 링크입니다: {out}")
+    archive.ensure_safe_out(out)                      # 디렉터리 생성 전에 경로 검증 — Git 저장소 안이면 무시된 경로에만
     out.mkdir(parents=True, exist_ok=True)
-    archive.ensure_safe_out(out)                      # Git 저장소 안이면 무시된 경로에만(실데이터 리포트 보호)
-    root = _new_state_root(out)                       # 실행마다 새 폴더 — 기존 폴더·파일 삭제 없음
+    run_dir = _new_run_dir(out)                       # 실행마다 새 폴더 — 기존 리포트·폴더 덮어쓰기/삭제 없음
+    root = run_dir / "state-root"
+    root.mkdir(parents=True)
 
     clock = WeekClock(WEEK_START)
     web = WeekWeb(clock)
@@ -598,23 +636,34 @@ async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C90
         f"키 있는 글 {len(keyed)}건 중 중복 {len(dupes)}종"
         + (f" {[(k, [p['at'][5:16] + ' ' + (p.get('text') or '')[:24] for p in posts if _post_key(p) == k]) for k in list(dupes)[:3]]}" if dupes else ""))
 
-    # 12. 알림 유실 0 — 기대 키 모두 전달 흔적
+    # 12. 알림 유실 0 — 기대 알림의 **실제 게시 ID** 대조 + 종료 시 폴백 큐 잔존(queued·ambiguous·dead) 0
     expected_delivered = list(BRIEFING_KEYS) + [
         "budget:2026-12-28:50", "budget:2026-12-28:80", "budget:2026-12-30:50",
         WEEKLY_KEY, dup_ts or "",
     ]
-    missing = [k for k in expected_delivered if k and k not in done]
-    add("알림 유실 0 — 기대 알림 키 모두 done 에 기록", not missing,
-        f"기대 {len(expected_delivered)}종 · 누락 {missing or 0}")
+    expected_ids = {k: _key_id(k) for k in expected_delivered if k}
+    posted_ids = {_post_key(p) for p in posts}
+    delivered_entry_ids = {e.get("id") for e in app.notifier.entries if e.get("status") == "delivered"}
+    missing_posts = [k for k, i in expected_ids.items() if i not in posted_ids]
+    lost = [k for k in missing_posts if expected_ids[k] not in delivered_entry_ids]
+    queue_residue = [e.get("id") for e in app.notifier.entries
+                     if e.get("status") in {"queued", "ambiguous", "dead"}]
+    add("알림 유실 0 — 기대 알림의 실제 게시 ID 대조 일치 · 종료 시 폴백 큐 잔존(queued/ambiguous/dead) 0",
+        not lost and not missing_posts and not queue_residue and not jobs,
+        f"기대 {len(expected_ids)}종 · 게시 ID 일치 {len(expected_ids) - len(missing_posts)}종"
+        + (f" · 미게시(폴백 delivered) {missing_posts}" if missing_posts else "")
+        + f" · 유실 {lost or 0} · 폴백 큐 잔존 {len(queue_residue)}건 · 남은 jobs {len(jobs)}건")
 
     # 13. 종료 시 미처리 작업 없음
     add("종료(월 00:00 KST) 시 미처리 작업 없음", not jobs, f"남은 jobs {len(jobs)}건" + (f" {list(jobs)[:3]}" if jobs else ""))
 
     # 14. 외부 요청·유료 호출 0 · 실제 원장 쓰기 0 — 실측
-    add("외부 요청 0 · 유료 호출 0 — 실측(외부 HTTP 차단 0회 · 사용 로그 유료 0행 · USD 0 · 실제 시트 쓰기 0)",
-        net["blocked"] == 0 and usage["paid_rows"] == 0 and Decimal(usage["usd"]) == 0 and usage["rows"] > 0,
-        f"차단된 외부 HTTP {net['blocked']}회 · 사용 로그 {usage['rows']}행(유료 {usage['paid_rows']}행 · USD {usage['usd']}) · "
-        f"원장 sync 스텁 호출 {ledger.calls}회(LedgerSpy 카운터만 — 실제 Google 시트 쓰기 0)")
+    add("외부 요청 0 · 유료 호출 0 — 실측(외부 HTTP 차단 0회 · 사용 로그 유효 행만 · 유료 0행 · USD 0 · 실제 시트 쓰기 0)",
+        net["blocked"] == 0 and usage["paid_rows"] == 0 and Decimal(usage["usd"]) == 0
+        and usage["rows"] > 0 and usage["corrupt_rows"] == 0,
+        f"차단된 외부 HTTP {net['blocked']}회 · 사용 로그 유효 {usage['rows']}행 · 손상 {usage['corrupt_rows']}행 · "
+        f"유료 {usage['paid_rows']}행 · USD {usage['usd']} · 원장 sync 스텁 호출 {ledger.calls}회"
+        f"(LedgerSpy 카운터만 — 실제 Google 시트 쓰기 0)")
 
     result = {"ok": all(a["ok"] for a in assertions), "passed": sum(1 for a in assertions if a["ok"]),
               "total": len(assertions)}
@@ -639,10 +688,11 @@ async def _run_week(out_dir: Path | str | None, net: dict) -> dict:  # noqa: C90
                   for p in posts],
         "state_root": str(root), "ran_at_real": real_now.isoformat(),
     }
-    md_path, js_path = out / "replay-week-report.md", out / "replay-week-report.json"
+    md_path, js_path = run_dir / "replay-week-report.md", run_dir / "replay-week-report.json"
     report["files"] = {"markdown": str(md_path), "json": str(js_path)}
-    js_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
-    md_path.write_text(render_markdown(report), encoding="utf8")
+    report["run_dir"] = str(run_dir)
+    archive._atomic_text(js_path, json.dumps(report, ensure_ascii=False, indent=2))
+    archive._atomic_text(md_path, render_markdown(report))
     return report
 
 
