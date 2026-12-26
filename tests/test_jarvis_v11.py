@@ -450,3 +450,148 @@ async def test_replay_v11_fails_on_external_request_inside_v11_scenario(tmp_path
     final = report["assertions"][-1]
     assert final["ok"] is False and "차단된 외부 HTTP 1회" in final["detail"]
     assert report["v11_result"]["ok"] is False
+
+
+# ── v11 리뷰 지적 회귀 테스트 ──────────────────────────────────────────────────
+class _ChannelWeb(FlakyBlockWeb):
+    """실패 시도에서도 channel 을 기록하는 web."""
+
+    async def post(self, channel, text, **kwargs):
+        self.attempts.append({"channel": channel, "text": text, **kwargs})
+        if self.fail:
+            raise RuntimeError(self.error)
+        self.posts.append({"ts": f"{1000 + len(self.posts)}.000100", "channel": channel, "text": text, **kwargs})
+        return {"ok": True, "ts": self.posts[-1]["ts"]}
+
+
+async def test_same_key_repost_reuses_first_payload_immutable(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "9", "FALLBACK_COOLDOWN_S": "300"}, clock=clock)
+    b1 = [{"type": "section", "text": {"type": "mrkdwn", "text": "원본"}}]
+    b2 = [{"type": "section", "text": {"type": "mrkdwn", "text": "바뀐 본문"}}]
+    await notifier.post("C-ORIG", "원본 미리보기", key="job-1", blocks=b1, fallback_text="# 원본")
+    await notifier.post("C-OTHER", "바뀐 미리보기", key="job-1", blocks=b2, fallback_text="# 바뀜")
+    entry = notifier.entries[0]
+    assert len(notifier.entries) == 1
+    assert entry["channel"] == "C-ORIG" and entry["text"] == "원본 미리보기"
+    assert entry["blocks"] == b1 and entry["fallback_text"] == "# 원본"
+    # 두 번째 시도도 최초 payload 그대로 나갔다(새 인자로 바꾸지 않음)
+    second = web.attempts[1]
+    assert second["channel"] == "C-ORIG" and second["text"] == "원본 미리보기" and second["blocks"] == b1
+
+    web.fail = False
+    clock.now += timedelta(seconds=301)
+    await notifier.flush_pending("C-ORIG", clock.now)
+    sent = web.posts[0]
+    assert sent["channel"] == "C-ORIG" and sent["text"] == "원본 미리보기" and sent["blocks"] == b1
+
+
+async def test_different_keys_with_identical_preview_text_do_not_merge(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await notifier.post("C1", "같은 미리보기", key="job-A")
+    await notifier.post("C1", "같은 미리보기", key="job-B")
+    assert len(notifier.entries) == 2 and notifier.status()["queued"] == 2
+    web.fail = False
+    clock.now += timedelta(minutes=5)
+    await notifier.flush_pending("C1", clock.now)
+    assert len([p for p in web.posts if p["text"] == "같은 미리보기"]) == 2
+    # 키 없는 알림은 기존처럼 같은 내용끼리 하나로 합친다
+    web.fail = True
+    notifier2 = FallbackNotifier(_ChannelWeb(), tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await notifier2.post("C2", "키 없는 알림")
+    await notifier2.post("C2", "키 없는 알림")
+    fresh = [e for e in notifier2.entries if e["text"] == "키 없는 알림"]
+    assert len(fresh) == 1
+
+
+async def test_slackweb_history_requests_include_all_metadata():
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "messages": [
+            {"ts": "1.1", "text": "t", "metadata": {"event_type": "jarvis_alert", "event_payload": {"id": "abc"}}},
+        ]})
+
+    web = SlackWeb("xoxb-test", transport=httpx.MockTransport(handler), sleep=lambda _s: None)
+    try:
+        messages = await web.history("C1", limit=10, oldest="1.0")
+    finally:
+        await web.aclose()
+    assert seen[0]["include_all_metadata"] is True and seen[0]["oldest"] == "1.0"
+    assert messages[0]["metadata"]["event_payload"]["id"] == "abc"
+
+
+async def test_malformed_calendar_rows_do_not_crash_digest_tick(tmp_path):
+    web = RecordingWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    _write_snapshots(tmp_path)
+    rows = [{"summary": "나이트"}]                      # start/end 없는 깨진 행 → 정규화 단계에서 실패
+    app = Daemon(tmp_path, web, Demo(), _env(), True, calendar_source=_Calendar(rows), clock=clock)
+    with pytest.raises(RuntimeError):
+        await app.tick()
+    assert web.posts == [] and app.state["done"] == [] and "briefing:2026-12-27:나이트" not in app.state["jobs"]
+    # 다음 틱에 정상 캘린더가 오면 그때 브리핑이 정상 발행된다(오류가 상태에 남지 않는다)
+    good = Daemon(tmp_path, web, Demo(), _env(), True, calendar_source=_Calendar(_night_rows()), clock=clock)
+    await good.tick()
+    assert len(_digest_posts(web)) == 1
+
+
+async def test_fallback_recovery_respects_quiet_hours_and_priority(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 28, 7, 0, tzinfo=KST))
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await notifier.post("C1", "P0 브리핑", key="briefing:2026-12-28:데이", priority="P0")
+    await notifier.post("C1", "P1 예산 경고", key="budget:2026-12-28:80", priority="P1")
+    assert notifier.status()["queued"] == 2
+    web.fail = False
+    clock.now += timedelta(minutes=1)
+    # 07:00 은 23:00~07:30 조용한 시간 — P0 만 허용
+    notifier.set_policy(lambda entry: entry.get("priority") in {"P0"} or not entry.get("priority"))
+    await notifier.flush_pending("C1", clock.now)
+    texts = [p["text"] for p in web.posts if "복구" not in p["text"]]
+    assert texts == ["P0 브리핑"] and notifier.status()["queued"] == 1
+    entry_p1 = next(e for e in notifier.entries if e["text"] == "P1 예산 경고")
+    assert entry_p1["status"] == "queued" and entry_p1["priority"] == "P1"
+    # 조용한 시간이 끝나면(07:31) 이어서 전달된다
+    clock.now = datetime(2026, 12, 28, 7, 31, tzinfo=KST)
+    notifier.set_policy(lambda entry: True)
+    await notifier.flush_pending("C1", clock.now)
+    assert "P1 예산 경고" in [p["text"] for p in web.posts] and notifier.status()["queued"] == 0
+
+
+async def test_fallback_expired_entry_is_not_sent(tmp_path):
+    web = _ChannelWeb()
+    clock = Clock(datetime(2026, 12, 27, 21, 0, tzinfo=KST))
+    notifier = FallbackNotifier(web, tmp_path, {"FALLBACK_AFTER": "9"}, clock=clock)
+    await notifier.post("C1", "임박 일정 알림", key="urgent-1",
+                        expires=datetime(2026, 12, 27, 22, 0, tzinfo=KST).isoformat())
+    web.fail = False
+    clock.now = datetime(2026, 12, 27, 22, 30, tzinfo=KST)       # 기한 지남
+    out = await notifier.flush_pending("C1", clock.now)
+    assert web.posts == [] and notifier.entries[0]["status"] == "expired"
+    assert notifier.status()["queued"] == 0 and notifier.status()["expired"] == 1
+    assert out is None or out["delivered"] == 0
+
+
+async def test_digest_agenda_restores_shift_collision_warning_and_order(tmp_path):
+    web = RecordingWeb()
+    clock = Clock(datetime(2026, 12, 27, 19, 0, tzinfo=KST))
+    _write_snapshots(tmp_path)
+    rows = _night_rows() + [
+        _row("치과", datetime(2026, 12, 28, 10, 0, tzinfo=KST), 1),          # 충돌 없음
+        _row("주간 회의", datetime(2026, 12, 27, 21, 0, tzinfo=KST), 1),     # 나이트 20:00~08:00 과 충돌
+    ]
+    app = Daemon(tmp_path, web, Demo(), _env(), True, calendar_source=_Calendar(rows), clock=clock)
+    await app.tick()
+    posts = _digest_posts(web)
+    assert len(posts) == 1
+    agenda = [b["text"]["text"] for b in posts[0]["blocks"][1:] if "다음 일정" in b["text"]["text"]]
+    assert agenda, "다음 일정 섹션이 있어야 한다"
+    body = agenda[0]
+    assert "⚠ 근무 충돌 12/27 21:00~12/27 22:00 주간 회의" in body
+    assert body.index("근무 충돌") < body.index("치과")               # 충돌 일정이 앞에
+    assert "나이트 12/27 20:00" not in body.split("다음 일정", 1)[1]   # 근무 블록은 일정 섹션에 중복하지 않는다

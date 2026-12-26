@@ -383,14 +383,16 @@ class Daemon:
             raise RuntimeError("incomplete debate")
         action(job, ts, result.result.consensus, self.channel, self.allowed)
 
-    async def post(self, channel, text, *, thread_ts=None, key=None, blocks=None, fallback_text=None):
+    async def post(self, channel, text, *, thread_ts=None, key=None, blocks=None, fallback_text=None,
+                   priority=None, expires=None):
         """Slack 게시. 실패하면 FallbackNotifier 가 로컬 요약·이메일 초안으로 보관하고 fallback 응답을 돌려준다.
 
         blocks 는 선택(Block Kit) — 폴백 큐에도 함께 보관돼 복구 뒤 같은 블록으로 전송된다.
         fallback_text 는 폴백 요약·이메일 초안에만 쓰는 본문(Markdown).
+        priority·expires 는 폴백 큐에 저장돼 복구(flush) 때도 조용한 시간 정책·만료를 적용한다.
         """
         return await self.notifier.post(channel, text, thread_ts=thread_ts, key=key, blocks=blocks,
-                                        fallback_text=fallback_text)
+                                        fallback_text=fallback_text, priority=priority, expires=expires)
 
     # ── v11: 통합 출근 브리핑(daily_digest) 자동 배선 ───────────────────────────
     def _digest_snapshot(self, name):
@@ -418,12 +420,19 @@ class Daemon:
 
     @staticmethod
     def _digest_agenda(events, now):
-        out = []
-        for start, end, title, _shift, _row in events:
+        """앞으로 24시간 일정 — v3 briefing.render 처럼 근무와 겹치면 '⚠ 근무 충돌 '을 붙이고 충돌을 앞에 둔다."""
+        shifts = [(a, b) for a, b, _t, kind, _r in events if kind]
+        items = []
+        for start, end, title, kind, _row in events:
+            if kind:                                  # 근무 블록은 '근무 (3교대)' 섹션이 따로 보여준다
+                continue
             if end <= now or start >= now + timedelta(hours=24):
                 continue
-            out.append(f"{start:%m/%d %H:%M}~{end:%m/%d %H:%M} {title[:80]}")
-        return out[:5]
+            collision = any(start < b and a < end for a, b in shifts)
+            warning = "⚠ 근무 충돌 " if collision else ""
+            items.append((not collision, f"{warning}{start:%m/%d %H:%M}~{end:%m/%d %H:%M} {title[:100]}"))
+        items.sort(key=lambda pair: pair[0])
+        return [line for _, line in items[:5]]
 
     def compose_digest_briefing(self, now, calendar_rows, events=(), mail=None):
         """통합 브리핑 → (Markdown 본문, Slack Block Kit 페이로드). 입력 오류는 DigestInputError.
@@ -471,6 +480,16 @@ class Daemon:
         except daily_digest.DigestInputError as exc:
             # 스냅샷이 깨졌다 — 필드 경로만 담긴 안전한 이유를 남기고 기존 브리핑으로 계속한다.
             self.digest_last_error = str(exc)[:160]
+            body = briefing.render(
+                work, events, now, mail or ["감지 꺼짐"], self.budget,
+                shifts=notify.normalize_shifts(notify.shifts_from_state(s)),
+                cost=monitor.usage_line(self.root, self.budget, now), processed=len(s["done"]),
+            )
+            body += f"\n⚠ 통합 브리핑 입력 오류({self.digest_last_error}) — 기본 출근 브리핑으로 대체"
+            s["jobs"][key] = dict(notice="briefing", thread=None, body=body)
+        except (KeyError, ValueError, TypeError) as exc:
+            # 스냅샷 모양이 예상 밖(예: 캘린더 행 키 누락)일 때도 틱을 죽이지 않고 기본 브리핑으로 대체한다.
+            self.digest_last_error = f"스냅샷 형식: {type(exc).__name__}"[:160]
             body = briefing.render(
                 work, events, now, mail or ["감지 꺼짐"], self.budget,
                 shifts=notify.normalize_shifts(notify.shifts_from_state(s)),
@@ -562,7 +581,8 @@ class Daemon:
             job["sending"] = True
             self.save()
             reply = await self.post(self.channel, job["body"], thread_ts=job["thread"], key=ts,
-                                    blocks=job.get("blocks"), fallback_text=job.get("fallback_text"))
+                                    blocks=job.get("blocks"), fallback_text=job.get("fallback_text"),
+                                    priority=notify.priority(job), expires=job.get("expires"))
             if reply.get("fallback"):
                 # Slack 에 못 보냈지만 폴백 큐에 보관됐다 — 게시된 것으로 처리하고 posted 는 비워 둔다.
                 job["posted"] = None
@@ -759,8 +779,8 @@ class Daemon:
                 elif name == "calendar":
                     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
                     rows = await source.events(midnight - timedelta(days=1), now + timedelta(hours=48))
+                    events = briefing.schedule(rows)       # 정규화가 성공한 뒤에만 브리핑 입력으로 넘긴다
                     calendar_rows = rows
-                    events = briefing.schedule(rows)
                     shifts = notify.normalize_shifts([(a, b, sh) for a, b, _, sh, _ in events if sh])
                     s["last_shifts"] = notify.shifts_to_state(shifts)
                     items = calendar.detect(events, now)
@@ -824,8 +844,9 @@ class Daemon:
             if calendar_rows is not None:
                 try:
                     due_list = daily_digest.due_keys(calendar_rows, now, lead_minutes=self.lead)
-                except daily_digest.DigestInputError as exc:
-                    self.digest_last_error = str(exc)[:160]
+                except (daily_digest.DigestInputError, KeyError, ValueError, TypeError) as exc:
+                    # 캘린더 응답 모양이 이상해도 틱을 중단하지 않는다 — 이번 틱은 브리핑을 건넌다.
+                    self.digest_last_error = f"calendar: {type(exc).__name__}"[:160]
             for key, next_shift in due_list:
                 if key not in seen:
                     seen.add(key)
@@ -845,6 +866,11 @@ class Daemon:
         self.queue_budget_alerts(now)
         await self.alert()
         quiet = notify.evaluate(now, shifts, self.quiet)
+        # 복구(flush) 때도 조용한 시간과 우선순위를 지킨다: P0 브리핑 복구가 P1 까지 함께 내보내지 않도록.
+        self.notifier.set_policy(
+            lambda entry: not (self.quiet.enabled and quiet["quiet"] and entry.get("priority")
+                               and entry.get("priority") not in quiet["allowed"])
+        )
         if s.get("filter_logs") and not quiet["quiet"]:
             try:
                 while s["filter_logs"]:

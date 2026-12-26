@@ -450,7 +450,9 @@ class SlackWeb:
 
     async def history(self, channel: str, *, limit: int = 50,
                       oldest: str | None = None) -> list[dict]:
-        payload: dict[str, Any] = {"channel": channel, "limit": max(1, min(200, limit))}
+        payload: dict[str, Any] = {"channel": channel, "limit": max(1, min(200, limit)),
+                                   # 불명 게시를 이력에서 대조하려면 metadata(event_payload.id)가 필요하다.
+                                   "include_all_metadata": True}
         if oldest:
             payload["oldest"] = oldest
         body = await self._call("conversations.history", payload)
